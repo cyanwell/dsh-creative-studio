@@ -6,7 +6,7 @@ This document describes the implemented loopback HTTP routes. Rust Core owns val
 
 - Default origin: http://127.0.0.1:47321; Core binds only to loopback. The server port is selected with CREATIVE_STUDIO_PORT; the DSH adapter origin is separate configuration.
 - The plain-text GET / route and GET /health are unauthenticated. All other routes require Authorization: Bearer <token>. Normal routes accept the Core API bearer token; profile administration routes require the distinct Core admin bearer token. The Core provisions these in Windows Credential Manager.
-- Do not place bearer values in command examples, tool arguments, logs, source control, or DSH plugin metadata. The desktop client can use a masked, in-process token override; otherwise its Windows credential provider supplies the Core token.
+- The desktop Profiles page provides **Copy for DSH**. An explicit click copies the locally provisioned Core API pairing token to the clipboard. Save it under `CREATIVE_STUDIO_PAIRING_TOKEN` in DSH Host Credentials and clear the clipboard afterward. Profile administration uses the separate admin bearer.
 - Provider API keys are managed by Studio Profiles and resolved by Core just in time through Windows Credential Manager. The DSH bridge cannot create or overwrite provider credentials.
 - Image edit uses bounded multipart/form-data (one JSON metadata field and ordered images parts). It does not use base64-in-JSON. Request bodies have fixed limits in the server; the bridge also applies configured request/response bounds.
 - JSON responses include a requestId. A valid X-Request-Id UUID is used when present; otherwise Core generates one. Job-creating image requests may also carry a requestId in the JSON body. Reusing it with the same operation is idempotent; reusing it for different input is rejected.
@@ -33,7 +33,7 @@ Stable API error codes are service_unavailable, unauthorized, invalid_request, p
 ## Health, Capabilities, and Profiles
 
 - GET /health is unauthenticated and reports Core version, ready state, storage state, and observation time.
-- GET /api/v1/capabilities returns provider profiles, Prompt Workbench import counts, ComfyUI, video, and WD14 capability states. Unknown measurements are represented as absent/null with a reason, not fabricated zeroes.
+- GET /api/v1/capabilities returns provider profiles, Prompt Workbench import counts, ComfyUI, video, and WD14 capability states. ComfyUI configured reflects its loaded local config; `available` remains null because this endpoint does not probe ComfyUI. Video configured reflects route/service initialization, while `available` reports the existing `allowExport` setting. Unknown measurements remain absent/null with a reason, not fabricated zeroes.
 - GET /api/v1/profiles returns profile IDs/labels, provider, endpoint, image/text model, per-model capability tables, and a boolean credentialConfigured. It never returns secret values.
 - PUT /api/v1/profiles/{id} updates profile metadata and per-model capabilities. It requires the Core admin bearer token.
 - PUT /api/v1/profiles/{id}/credential accepts { credential } and stores the value in the OS credential store. DELETE /api/v1/profiles/{id}/credential clears it. Both require the Core admin bearer token; responses report only credentialConfigured.

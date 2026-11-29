@@ -1469,6 +1469,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local ffmpeg and ffprobe with H.264, VP9, AAC and Opus encoders"]
+    fn synthetic_video_exports_in_both_formats() {
+        let dir = std::env::temp_dir().join(format!("studio-video-smoke-{}", Uuid::new_v4()));
+        let service = VideoService::open_at(&dir, VideoConfig::default()).unwrap();
+        let input = dir.join("synthetic.mp4");
+        let mut args: Vec<OsString> = [
+            "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=c=blue:s=160x120:r=30:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ].into_iter().map(OsString::from).collect();
+        args.push(input.as_os_str().to_owned());
+        run_tool(&service.ffmpeg_path(), &args, 30_000).unwrap();
+        let media = service.import_media("synthetic.mp4", fs::File::open(input).unwrap()).unwrap();
+        let project = service.create_project("Synthetic export").unwrap();
+        let project = service.add_clip(&project.id, &media.media_id).unwrap();
+        assert_eq!(project.clips.len(), 1);
+        for (format, expected_mime) in [("mp4", "video/mp4"), ("webm", "video/webm")] {
+            let (job, created) = service.enqueue_export(Uuid::new_v4(), &project.id, format).unwrap();
+            assert!(created);
+            let receipt = service.run_export_job(job.job_id).unwrap();
+            assert_eq!(receipt.state, JobState::Succeeded, "{format}: {:?}", receipt.error);
+            let artifact = &receipt.artifacts[0];
+            let id = Uuid::parse_str(&artifact.asset_id).unwrap();
+            let (path, mime) = service.video_asset_path(id).unwrap().unwrap();
+            assert_eq!(mime, expected_mime);
+            assert_eq!(fs::metadata(&path).unwrap().len(), artifact.bytes);
+            let probe = service.probe_media(&path).unwrap();
+            assert_eq!((probe.width, probe.height), (160, 120));
+            assert!((950..=1100).contains(&probe.duration_ms));
+        }
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn filters_are_built_from_validated_numeric_timing_not_shell_text() {
         let clip = VideoClip {
             id: Uuid::new_v4().to_string(),

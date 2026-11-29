@@ -10,8 +10,8 @@ use axum::{
 use serde::Serialize;
 use std::{path::Path as FsPath, sync::Arc};
 use studio_api::{
-    ApiError, ApiErrorCode, ComfyUiAction, ComfyUiActionRequest, ComfyUiStatus, ErrorEnvelope,
-    SuccessEnvelope,
+    ApiError, ApiErrorCode, CapabilityStatus, ComfyUiAction, ComfyUiActionRequest, ComfyUiStatus,
+    ErrorEnvelope, SuccessEnvelope,
 };
 use studio_core::{
     StudioCore,
@@ -28,7 +28,7 @@ const MAX_BODY_BYTES: usize = 32 * 1024;
 type Authorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone)]
-struct ComfyRouteState {
+pub struct ComfyRouteState {
     config: ComfyConfigState,
     authorize: Authorizer,
 }
@@ -37,7 +37,24 @@ struct ComfyRouteState {
 enum ComfyConfigState {
     Missing,
     Invalid(String),
-    Ready(Arc<ComfyService>),
+    Ready { service: Arc<ComfyService>, configured: bool },
+}
+
+impl ComfyRouteState {
+    pub fn capability_status(&self) -> CapabilityStatus {
+        let (configured, reason) = match &self.config {
+            ComfyConfigState::Missing => (false, "comfyui.json is missing; ComfyUI is unconfigured".to_owned()),
+            ComfyConfigState::Invalid(message) => (false, message.clone()),
+            ComfyConfigState::Ready { configured: true, .. } => (true, "ComfyUI is configured; availability has not been probed".to_owned()),
+            ComfyConfigState::Ready { configured: false, .. } => (false, "ComfyUI baseUrl is not configured".to_owned()),
+        };
+        CapabilityStatus {
+            configured,
+            available: None,
+            reason: Some(reason),
+            observed_at: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -201,16 +218,23 @@ struct ComfyHistoryState {
     completed: Option<bool>,
 }
 
-/// Standalone authenticated subrouter for the locally configured ComfyUI service.
-pub fn router(core: Arc<StudioCore>) -> Router {
+/// Loads one configuration snapshot shared by capabilities and the HTTP router.
+pub fn state_from_core(core: Arc<StudioCore>) -> ComfyRouteState {
     let config_path = core.data_dir().join(CONFIG_FILE);
     let core_for_auth = core;
     let authorize: Authorizer = Arc::new(move |token| core_for_auth.authorize_bearer(token));
-    let state = ComfyRouteState {
+    ComfyRouteState {
         config: load_config(&config_path),
         authorize,
-    };
+    }
+}
 
+/// Standalone authenticated subrouter for the locally configured ComfyUI service.
+pub fn router(core: Arc<StudioCore>) -> Router {
+    router_with_state(state_from_core(core))
+}
+
+pub fn router_with_state(state: ComfyRouteState) -> Router {
     Router::new()
         .route("/api/v1/comfyui/status", get(status))
         .route("/api/v1/comfyui/actions", post(action))
@@ -246,8 +270,9 @@ fn load_config(path: &FsPath) -> ComfyConfigState {
             ));
         }
     };
+    let configured = config.base_url.is_some();
     match ComfyService::new(config) {
-        Ok(service) => ComfyConfigState::Ready(Arc::new(service)),
+        Ok(service) => ComfyConfigState::Ready { service: Arc::new(service), configured },
         Err(error) => ComfyConfigState::Invalid(config_error_message(error)),
     }
 }
@@ -312,7 +337,7 @@ fn configured_service(
     request_id: Uuid,
 ) -> Result<&Arc<ComfyService>, ComfyHttpError> {
     match &state.config {
-        ComfyConfigState::Ready(service) => Ok(service),
+        ComfyConfigState::Ready { service, .. } => Ok(service),
         ComfyConfigState::Missing => Err(ComfyHttpError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             request_id,
@@ -336,7 +361,7 @@ async fn status(
         ComfyConfigState::Invalid(message) => {
             Err(ComfyHttpError::config_invalid(id, message.clone()))
         }
-        ComfyConfigState::Ready(service) => {
+        ComfyConfigState::Ready { service, .. } => {
             Ok(success(id, normalize_status(service.status().await)))
         }
     }

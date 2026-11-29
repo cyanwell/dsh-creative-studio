@@ -49,9 +49,9 @@ Core 默认只监听 127.0.0.1:47321；可用 CREATIVE_STUDIO_PORT 改端口。�
 
 ## 可选 DSH pairing
 
-DSH 集成是可选的 Host-only adapter：安装/启用 adapters/dsh-host-bridge 后，将 apiOrigin 指向 Core 的 loopback 地址（默认 http://127.0.0.1:47321），并在 DSH Host 的 Credentials 管理界面配置凭据引用 CREATIVE_STUDIO_PAIRING_TOKEN。适配器只通过 Host Credentials API 解析它；不会要求把密钥写入插件配置或工具参数。Core pairing/admin token 由应用写入 Windows Credential Manager，桌面端可在当前进程中使用手动输入覆盖值。
+安装并启用 [DSH Host 适配器](adapters/dsh-host-bridge)，把 `apiOrigin` 指向本地 Core（默认 `http://127.0.0.1:47321`）。启动 Core 后，在同一 Windows 账户下打开桌面端的 Profiles，点击 **Copy for DSH**。该操作只复制 Core 的普通配对令牌。把它粘贴到 DSH Host Credentials 中的 `CREATIVE_STUDIO_PAIRING_TOKEN`，随后清理剪贴板。
 
-不要用命令行打印、读取或复制机器上真实的 token/key。只在应用或 DSH 提供的凭据输入界面中处理凭据。provider key 仍只配置在 Studio Profiles，由 Core 保存；不要填入 DSH Credentials。
+管理员令牌由桌面端用于管理渠道。Provider key 只在 Studio Profiles 中配置，由 Core 保存。
 
 DSH 插件暴露 studio_status、studio_generate_image、studio_edit_image、studio_prompt、studio_comfyui、studio_video、studio_job_status。图像编辑只接收 DSH image attachment refs，不接收文件路径或 inline base64。图像生成、扩写和视频导出可能产生服务商费用或本机资源消耗，应由用户明确请求后再执行。
 
@@ -124,4 +124,5 @@ Cargo tests 覆盖 Core/API/GUI 逻辑与 mock HTTP 路径，Node tests 覆盖 D
 ## 更新记录
 
 - 2026-11-29：补充项目定位、设置说明、尺寸/GIF 能力边界、本地 ComfyUI 与视频配置样例、开发和验证边界；新增顶层 MIT 许可及第三方声明。没有发布版本号；端到端服务验证未在本次完成。
+- 2026-11-29：Profiles 新增 DSH 配对入口，`/api/v1/capabilities` 返回实际加载的 ComfyUI 和视频配置。通过 FFmpeg 验证合成视频导入和 MP4、WebM 导出。
 - 0.1.0 · Windows 原生版。加入独立 Core、比例和档位尺寸表、GIF 生成、具名 OpenAI 兼容渠道、Prompt Workbench、本地 ComfyUI、视频项目和可选 DSH Host 适配器。Windows 通过 61 项 Rust 测试、10 项宿主桥接模拟测试以及 PowerShell 打包测试。

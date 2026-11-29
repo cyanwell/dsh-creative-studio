@@ -23,6 +23,8 @@ const ACCENT: Color32 = Color32::from_rgb(151, 190, 112);
 const OK: Color32 = Color32::from_rgb(133, 194, 144);
 const WARN: Color32 = Color32::from_rgb(230, 174, 96);
 const ERR: Color32 = Color32::from_rgb(227, 109, 102);
+const CORE_API_TOKEN_PREFIX: &str = "studio_";
+const CORE_API_TOKEN_SUFFIX_LEN: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
@@ -109,8 +111,8 @@ struct GeneratedAsset {
 struct VolatileCredentialStore(Mutex<Zeroizing<String>>);
 
 #[cfg(windows)]
-fn windows_core_admin_token() -> Option<Zeroizing<String>> {
-    keyring::Entry::new("dsh-creative-studio", "core-admin-token")
+fn windows_studio_token(account: &str) -> Option<Zeroizing<String>> {
+    keyring::Entry::new("dsh-creative-studio", account)
         .ok()?
         .get_password()
         .ok()
@@ -118,7 +120,7 @@ fn windows_core_admin_token() -> Option<Zeroizing<String>> {
 }
 
 #[cfg(not(windows))]
-fn windows_core_admin_token() -> Option<Zeroizing<String>> {
+fn windows_studio_token(_account: &str) -> Option<Zeroizing<String>> {
     None
 }
 
@@ -139,7 +141,7 @@ impl CredentialProvider for VolatileCredentialStore {
         let manual = self.0.lock().ok()
             .map(|stored| Zeroizing::new(stored.to_string()))
             .filter(|token| !token.trim().is_empty());
-        manual.or_else(windows_core_admin_token)
+        manual.or_else(|| windows_studio_token("core-admin-token"))
     }
 }
 
@@ -147,6 +149,7 @@ pub struct StudioApp {
     selected: Section,
     api_origin: String,
     pairing_token: String,
+    pairing_feedback: Option<&'static str>,
     credentials: Arc<VolatileCredentialStore>,
     provider_credential: String,
     work_tx: mpsc::Sender<WorkItem>,
@@ -232,6 +235,7 @@ impl StudioApp {
             selected: Section::CloudImage,
             api_origin: DEFAULT_ORIGIN.to_owned(),
             pairing_token: String::new(),
+            pairing_feedback: None,
             credentials,
             provider_credential: String::new(),
             work_tx,
@@ -1527,7 +1531,30 @@ impl StudioApp {
             });
     }
 
+    fn draw_dsh_pairing(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Copy for DSH").on_hover_text("Copy the Core API pairing token").clicked() {
+                let mut pairing_token = windows_studio_token("core-api-token")
+                    .map(|mut token| std::mem::take(&mut *token))
+                    .unwrap_or_default();
+                self.pairing_feedback = Some(match take_core_api_pairing_token(&mut pairing_token) {
+                    Some(token) => {
+                        ui.ctx().copy_text(token.to_string());
+                        "Copied. Paste into DSH Host Credentials, then clear the clipboard."
+                    }
+                    None => "Start Studio Core under this Windows account first.",
+                });
+            }
+            if let Some(feedback) = self.pairing_feedback {
+                ui.label(feedback);
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+    }
+
     fn draw_profiles(&mut self, ui: &mut egui::Ui) {
+        self.draw_dsh_pairing(ui);
         ui.horizontal(|ui| {
             if ui.button("Load profiles").clicked() {
                 self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
@@ -1963,6 +1990,21 @@ impl Drop for StudioApp {
     }
 }
 
+fn take_core_api_pairing_token(input: &mut String) -> Option<Zeroizing<String>> {
+    let token = {
+        let candidate = input.trim();
+        candidate
+            .strip_prefix(CORE_API_TOKEN_PREFIX)
+            .filter(|suffix| {
+                suffix.len() == CORE_API_TOKEN_SUFFIX_LEN
+                    && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .map(|_| Zeroizing::new(candidate.to_owned()))
+    };
+    input.zeroize();
+    token
+}
+
 fn valid_comfy_prompt_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -2236,6 +2278,24 @@ fn redacted_json(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_handoff_only_accepts_generated_api_tokens_and_clears_input() {
+        let expected = "studio_0123456789abcdef0123456789abcdef";
+        let mut api_token = expected.to_owned();
+        let copied = take_core_api_pairing_token(&mut api_token).unwrap();
+        assert_eq!(copied.as_str(), expected);
+        assert!(api_token.is_empty());
+
+        for mut rejected in [
+            "studio-admin_0123456789abcdef0123456789abcdef".to_owned(),
+            "provider-secret".to_owned(),
+            "studio_0123456789abcdef".to_owned(),
+        ] {
+            assert!(take_core_api_pairing_token(&mut rejected).is_none());
+            assert!(rejected.is_empty());
+        }
+    }
 
     #[test]
     fn terminal_states_stop_automatic_job_polling() {

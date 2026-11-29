@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use studio_api::{ApiError, ApiErrorCode, ErrorEnvelope, JobReceipt, SuccessEnvelope};
+use studio_api::{ApiError, ApiErrorCode, CapabilityStatus, ErrorEnvelope, JobReceipt, SuccessEnvelope};
 pub use studio_core::video_service::{
     AddVideoClipRequest, VideoConfig, VideoEdit, VideoExportRequest, VideoMediaRef, VideoProject,
     VideoProjectCreateRequest, VideoService, VideoServiceError,
@@ -37,6 +37,21 @@ pub struct VideoRouteState {
     pub video: Arc<VideoService>,
     pub export_enabled: bool,
     pub max_media_bytes: u64,
+}
+
+impl VideoRouteState {
+    pub fn capability_status(&self) -> CapabilityStatus {
+        CapabilityStatus {
+            configured: true,
+            available: Some(self.export_enabled),
+            reason: Some(if self.export_enabled {
+                "Video service is ready; export is enabled".into()
+            } else {
+                "Video service is ready; export is disabled by allowExport".into()
+            }),
+            observed_at: None,
+        }
+    }
 }
 
 #[derive(Debug)]

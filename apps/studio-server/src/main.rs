@@ -14,7 +14,7 @@ use axum::{
 use serde::Serialize;
 use std::{net::SocketAddr, sync::Arc};
 use studio_api::{
-    ApiError, ApiErrorCode, CapabilitiesResponse, ErrorEnvelope, HealthResponse, ImageEditMetadata,
+    ApiError, ApiErrorCode, CapabilitiesResponse, CapabilityStatus, ErrorEnvelope, HealthResponse, ImageEditMetadata,
     ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, ProfileListResponse,
     ProfileUpsertRequest, ProviderCredentialRequest, SuccessEnvelope, validate_gif_options,
 };
@@ -25,6 +25,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct AppState {
     core: Arc<StudioCore>,
+    comfy: comfy_routes::ComfyRouteState,
     video: Option<video_routes::VideoRouteState>,
 }
 
@@ -182,7 +183,20 @@ async fn capabilities(
     state
         .core
         .capabilities()
-        .map(|value| success(id, value))
+        .map(|mut value| {
+            value.comfyui = state.comfy.capability_status();
+            value.video = state
+                .video
+                .as_ref()
+                .map(video_routes::VideoRouteState::capability_status)
+                .unwrap_or(CapabilityStatus {
+                    configured: false,
+                    available: None,
+                    reason: Some("Video service is unavailable".into()),
+                    observed_at: None,
+                });
+            success(id, value)
+        })
         .map_err(|e| map_core_error(e, id))
 }
 
@@ -563,7 +577,7 @@ fn app_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
         .with_state::<()>(state.clone())
         .merge(prompt_routes::router(state.core.clone()))
-        .merge(comfy_routes::router(state.core));
+        .merge(comfy_routes::router_with_state(state.comfy.clone()));
     match video {
         Some(state) => router.merge(video_routes::router_with_state(state)),
         None => router,
@@ -579,11 +593,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let core = Arc::new(StudioCore::open_default()?);
+    let comfy = comfy_routes::state_from_core(core.clone());
     let video = match video_routes::state_from_core(core.clone()) {
         Ok(state) => Some(state),
         Err(error) => { tracing::warn!(%error, "Video service is unavailable"); None }
     };
-    let state = AppState { core, video };
+    let state = AppState { core, comfy, video };
     let app = app_router(state);
     let port = std::env::var("CREATIVE_STUDIO_PORT")
         .ok()
@@ -613,13 +628,47 @@ mod tests {
             StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
                 .unwrap(),
         );
-        let app = app_router(AppState { core: core.clone(), video: None });
+        let app = app_router(AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: None,
+        });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         (address, task, core)
+    }
+
+    #[tokio::test]
+    async fn capabilities_reflect_shared_local_state_without_probing_comfyui() {
+        let dir = std::env::temp_dir().join(format!("studio-server-capabilities-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("comfyui.json"),
+            r#"{"baseUrl":"http://127.0.0.1:9","timeoutMs":1000,"launch":null,"selectedWorkflow":null,"workflows":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("video.json"), r#"{"allowExport":true}"#).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let state = AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: Some(video_routes::state_from_core(core.clone()).unwrap()),
+        };
+
+        let response = capabilities(State(state), HeaderMap::new()).await.unwrap();
+        assert!(response.0.data.comfyui.configured);
+        assert_eq!(response.0.data.comfyui.available, None);
+        assert_eq!(response.0.data.video.available, Some(true));
+        assert!(response.0.data.video.reason.as_deref().unwrap().contains("export is enabled"));
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn request(
