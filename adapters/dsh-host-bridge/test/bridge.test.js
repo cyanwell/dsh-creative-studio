@@ -277,24 +277,40 @@ test('generic JSON routes and extraBody reject unsafe or non-JSON values', async
   assert.equal(calls, 0)
 })
 
-test('local model history and video media use fixed API paths', async () => {
+test('local model history, import, and video media use fixed API paths', async () => {
   const observed = []
+  const importedBytes = new Uint8Array([137, 80, 78, 71])
+  const savedImages = []
   const bridge = createStudioBridge({
     credentials: credentialsFor([], 'test-pairing-secret'),
+    attachments: {
+      imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 2, maxMessageImageBytes: 2048, mediaTypes: ['image/png'] },
+      async saveImage(input) { savedImages.push(input); return { attachmentId: 'import-preview', mediaType: input.mediaType, bytes: input.data.byteLength } },
+    },
     fetchImpl: async (url, init) => {
       const request = new Request(url, init)
-      observed.push([request.method, new URL(url).pathname, request.method === 'POST' ? await request.json() : null])
+      const path = new URL(url).pathname
+      if (path === '/api/v1/jobs/' + JOB_ID + '/assets/' + ASSET_ID) return new Response(importedBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+      observed.push([request.method, path, request.method === 'POST' ? await request.json().catch(() => null) : null])
+      if (path === '/api/v1/comfyui/import/comfy-1') return jsonResponse({ status: 'succeeded', jobId: JOB_ID, data: { state: 'succeeded', artifacts: [{ assetId: ASSET_ID, mediaType: 'image/png', bytes: importedBytes.byteLength, width: 1, height: 1 }] } })
       return jsonResponse({ status: 'succeeded', data: {} })
     },
   })
   const promptId = 'comfy-1'
   const mediaId = ASSET_ID
   assert.equal((await bridge.invoke('studio_comfyui', { operation: 'history', promptId })).ok, true)
+  const imported = await bridge.invoke('studio_comfyui', { operation: 'import', promptId })
+  assert.equal(imported.ok, true)
+  assert.equal(imported.jobId, JOB_ID)
+  assert.equal(imported.data.previewAttachments[0].attachment.attachmentId, 'import-preview')
+  assert.deepEqual(savedImages.map((image) => image.data), [importedBytes])
   assert.equal((await bridge.invoke('studio_video', { operation: 'get', projectId: JOB_ID })).ok, true)
   assert.equal((await bridge.invoke('studio_video', { operation: 'attach', projectId: JOB_ID, mediaId })).ok, true)
   assert.equal((await bridge.invoke('studio_comfyui', { operation: 'history', promptId: '../outside' })).status, 'invalid_request')
+  assert.equal((await bridge.invoke('studio_comfyui', { operation: 'import', promptId: '../outside' })).status, 'invalid_request')
   assert.deepEqual(observed, [
     ['GET', '/api/v1/comfyui/history/' + promptId, null],
+    ['POST', '/api/v1/comfyui/import/' + promptId, null],
     ['GET', '/api/v1/video/projects/' + JOB_ID, null],
     ['POST', '/api/v1/video/projects/' + JOB_ID + '/clips', { mediaId }],
   ])

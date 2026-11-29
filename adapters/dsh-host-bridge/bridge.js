@@ -616,12 +616,14 @@ export function createStudioBridge(options = {}) {
             const result = await fixedJson('POST', '/api/v1/comfyui/generate', body, signal, args.requestId)
             return attachAssetPreviews(result, signal)
           }
-          if (operation === 'history') {
+          if (operation === 'history' || operation === 'import') {
             const promptId = requireString(args, 'promptId', 128)
             if (!/^[A-Za-z0-9_-]+$/.test(promptId)) throw new BridgeIssue('invalid_request', 'promptId contains unsupported characters.')
-            return await fixedJson('GET', '/api/v1/comfyui/history/' + promptId, undefined, signal)
+            if (operation === 'history') return await fixedJson('GET', '/api/v1/comfyui/history/' + promptId, undefined, signal)
+            const result = await fixedJson('POST', '/api/v1/comfyui/import/' + promptId, undefined, signal, args.requestId)
+            return attachAssetPreviews(result, signal)
           }
-          throw new BridgeIssue('invalid_request', 'operation must be status, action, generate, or history.')
+          throw new BridgeIssue('invalid_request', 'operation must be status, action, generate, history, or import.')
         }
         case 'studio_video': {
           const operation = requireString(args, 'operation', 16)

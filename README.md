@@ -6,6 +6,7 @@ Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API�
 
 ## 最近更新（未发布）
 
+- 重新组织云端生图、提示词工坊、本地丹房、视频剪辑和渠道设置的操作区域。原生丹房可选用从 `dsh-comfyui-panel` 移植的内置文生图工作流，并按 Image Gen 的 ComfyUI 取图流程将已完成任务的首张成品收入 Studio 作品库。
 - 原生桌面端界面统一为简体中文。首页以 Core 中最近生成的图片/GIF 或视频封面作主视觉，按完成时间排序；没有历史时显示空态，不使用假作品占位，下方提供五个工作区入口。
 - Core 新增受保护的 Gallery 列表与缩略图路由。图片/GIF 封面为 PNG 首帧，视频封面由受限 FFmpeg 生成 JPEG；失败时返回错误，不伪造封面。
 - DSH Host bridge 新增 studio_gallery_recent，GIF 原件以文件附件传递，图片首帧预览单独作为 image attachment。

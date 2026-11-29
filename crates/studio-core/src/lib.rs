@@ -1,4 +1,5 @@
 pub mod comfy_service;
+pub mod danfang;
 pub mod gallery_service;
 pub mod prompt_service;
 pub mod video_service;
@@ -379,6 +380,59 @@ impl StudioCore {
         request: &ImageEditRequest,
     ) -> Result<(JobReceipt, bool), CoreError> {
         self.enqueue_payload(request_id, &ImageJobPayload::Edit(request.clone()))
+    }
+
+    /// Persist one already-downloaded ComfyUI output as a completed Studio image job.
+    pub fn import_comfy_image(
+        &self,
+        request_id: Uuid,
+        prompt_id: &str,
+        bytes: &[u8],
+    ) -> Result<(JobReceipt, bool), CoreError> {
+        if prompt_id.is_empty() || prompt_id.len() > 128 || !prompt_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err(CoreError::InvalidProfile("invalid ComfyUI prompt id".into()));
+        }
+        let origin = format!("comfyui:{prompt_id}");
+        let (bytes, media_type, width, height) = validate_provider_image(bytes.to_vec(), None, None)
+            .map_err(|_| CoreError::InvalidProfile("ComfyUI output is not a supported image".into()))?;
+        let db = self.db.lock().map_err(|_| CoreError::InvalidProfile("job store lock poisoned".into()))?;
+        // Prompt identity is the stable idempotency key for ComfyUI imports.
+        // A caller may accidentally reuse a request id for another prompt; that
+        // must never return the first prompt's receipt.
+        let existing_prompt = db.query_row(
+            "SELECT receipt_json FROM jobs WHERE payload_json=?1 LIMIT 1",
+            [&origin],
+            |row| row.get::<_, Option<String>>(0),
+        );
+        match existing_prompt {
+            Ok(Some(encoded)) => return Ok((serde_json::from_str(&encoded)?, false)),
+            Ok(None) => return Err(CoreError::InvalidProfile("stored job receipt is missing".into())),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let reused_request = db.query_row(
+            "SELECT payload_json FROM jobs WHERE request_id=?1 LIMIT 1",
+            [request_id.to_string()],
+            |row| row.get::<_, String>(0),
+        );
+        match reused_request {
+            Ok(_) => return Err(CoreError::InvalidProfile("request id is already used by another job".into())),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let job_id = Uuid::new_v4();
+        let artifact = self.write_image_asset(job_id, &bytes, &media_type, width, height)?;
+        let now = Utc::now().to_rfc3339();
+        let receipt = JobReceipt {
+            request_id, job_id, state: JobState::Succeeded,
+            created_at: now.clone(), updated_at: now.clone(), progress_percent: Some(100),
+            error: None, artifacts: vec![artifact],
+        };
+        db.execute(
+            "INSERT INTO jobs(id,request_id,state,payload_json,receipt_json,created_at,updated_at) VALUES(?1,?2,'succeeded',?3,?4,?5,?5)",
+            params![job_id.to_string(), request_id.to_string(), origin, serde_json::to_string(&receipt)?, now],
+        )?;
+        Ok((receipt, true))
     }
 
     fn enqueue_payload(

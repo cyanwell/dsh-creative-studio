@@ -31,6 +31,7 @@ type Authorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct ComfyRouteState {
     config: ComfyConfigState,
     authorize: Authorizer,
+    core: Option<Arc<StudioCore>>,
 }
 
 #[derive(Clone)]
@@ -155,7 +156,7 @@ impl ComfyHttpError {
                 "ComfyUI rejected the request",
                 true,
             ),
-            ComfyError::InvalidResponse | ComfyError::MissingPromptId => (
+            ComfyError::InvalidResponse | ComfyError::MissingPromptId | ComfyError::MissingOutputImage | ComfyError::ResponseTooLarge | ComfyError::WorkflowFailed => (
                 StatusCode::BAD_GATEWAY,
                 ApiErrorCode::UpstreamError,
                 "ComfyUI returned an invalid response",
@@ -221,11 +222,12 @@ struct ComfyHistoryState {
 /// Loads one configuration snapshot shared by capabilities and the HTTP router.
 pub fn state_from_core(core: Arc<StudioCore>) -> ComfyRouteState {
     let config_path = core.data_dir().join(CONFIG_FILE);
-    let core_for_auth = core;
+    let core_for_auth = core.clone();
     let authorize: Authorizer = Arc::new(move |token| core_for_auth.authorize_bearer(token));
     ComfyRouteState {
         config: load_config(&config_path),
         authorize,
+        core: Some(core),
     }
 }
 
@@ -240,6 +242,7 @@ pub fn router_with_state(state: ComfyRouteState) -> Router {
         .route("/api/v1/comfyui/actions", post(action))
         .route("/api/v1/comfyui/generate", post(generate))
         .route("/api/v1/comfyui/history/{prompt_id}", get(history))
+        .route("/api/v1/comfyui/import/{prompt_id}", post(import_output))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             authorize_request,
@@ -429,6 +432,22 @@ async fn generate(
     ))
 }
 
+async fn import_output(
+    State(state): State<ComfyRouteState>,
+    headers: HeaderMap,
+    Path(prompt_id): Path<String>,
+) -> Result<(StatusCode, Json<SuccessEnvelope<studio_api::JobReceipt>>), ComfyHttpError> {
+    let id = request_id(&headers);
+    if !valid_prompt_id(&prompt_id) {
+        return Err(ComfyHttpError::new(StatusCode::BAD_REQUEST, id, ApiErrorCode::InvalidRequest, "promptId must contain only ASCII letters, digits, hyphens, or underscores", false));
+    }
+    let service = configured_service(&state, id)?;
+    let output = service.completed_output(&prompt_id).await.map_err(|error| ComfyHttpError::from_service(error, id))?;
+    let core = state.core.as_ref().ok_or_else(|| ComfyHttpError::new(StatusCode::INTERNAL_SERVER_ERROR, id, ApiErrorCode::InternalError, "Studio job storage is unavailable", false))?;
+    let (receipt, _) = core.import_comfy_image(id, &prompt_id, &output.bytes).map_err(|_| ComfyHttpError::new(StatusCode::BAD_GATEWAY, id, ApiErrorCode::UpstreamError, "ComfyUI output could not be decoded or stored", false))?;
+    Ok((StatusCode::OK, success(id, receipt)))
+}
+
 async fn history(
     State(state): State<ComfyRouteState>,
     headers: HeaderMap,
@@ -534,6 +553,7 @@ mod tests {
         ComfyRouteState {
             config: load_config(path),
             authorize: Arc::new(|token| token == "test-token"),
+            core: None,
         }
     }
 
@@ -579,6 +599,44 @@ mod tests {
         (format!("http://{address}"), task)
     }
 
+    fn mock_history_and_view_server() -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = thread::spawn(move || {
+            let mut paths = Vec::new();
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let path = request.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_owned();
+                paths.push(path.clone());
+                let body: Vec<u8> = if path.starts_with("/history/") {
+                    let prompt_id = path.trim_start_matches("/history/");
+                    let status = if prompt_id == "prompt-failed" {
+                        serde_json::json!({"status_str": "error", "completed": false})
+                    } else {
+                        serde_json::json!({"status_str": "success", "completed": true})
+                    };
+                    serde_json::json!({(prompt_id): {
+                        "status": status,
+                        "outputs": {"1": {"images": [
+                            {"filename": "preview.png", "type": "temp"},
+                            {"filename": "missing-type.png"},
+                            {"filename": "final.png", "type": "output"}
+                        ]}}
+                    }}).to_string().into_bytes()
+                } else {
+                    vec![137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,96,248,207,240,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130]
+                };
+                let content_type = if path.starts_with("/history/") { "application/json" } else { "image/png" };
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            paths
+        });
+        (format!("http://{address}"), task)
+    }
+
     fn read_request(stream: &mut TcpStream) -> String {
         let mut request = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -610,6 +668,74 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn loopback_http_request(address: std::net::SocketAddr, method: &str, path: &str) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test-token\r\nX-Request-Id: 00000000-0000-4000-8000-000000000001\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let split = response.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8_lossy(&response[..split]);
+        let status = headers.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body: Value = serde_json::from_slice(&response[split + 4..]).unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn loopback_router_imports_only_completed_output_and_is_idempotent() {
+        let (base_url, comfy_task) = mock_history_and_view_server();
+        let dir = temp_dir();
+        let config_path = write_config(&dir, base_url);
+        let core = Arc::new(StudioCore::open_at_with_test_tokens(dir.join("core"), "test-token", "admin-test-token").unwrap());
+        let mut state = test_state(&config_path);
+        state.core = Some(core.clone());
+        let gallery_core = core.clone();
+        let app = Router::new()
+            .route("/api/v1/gallery/recent", get(move || {
+                let core = gallery_core.clone();
+                async move { Json(core.gallery_recent(12, None).unwrap()) }
+            }))
+            .merge(router_with_state(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let (history_status, history_body) = loopback_http_request(address, "GET", "/api/v1/comfyui/history/prompt-one").await;
+        assert_eq!(history_status, 200);
+        assert_eq!(history_body["data"]["state"], "succeeded");
+        let (first_status, first) = loopback_http_request(address, "POST", "/api/v1/comfyui/import/prompt-one").await;
+        assert_eq!(first_status, 200);
+        let (again_status, again) = loopback_http_request(address, "POST", "/api/v1/comfyui/import/prompt-one").await;
+        assert_eq!(again_status, 200);
+        assert_eq!(first["data"]["jobId"], again["data"]["jobId"]);
+        let (collision_status, collision) = loopback_http_request(address, "POST", "/api/v1/comfyui/import/prompt-two").await;
+        assert_eq!(collision_status, 502);
+        assert_eq!(collision["error"]["code"], "upstream_error");
+        let (failed_status, _) = loopback_http_request(address, "POST", "/api/v1/comfyui/import/prompt-failed").await;
+        assert_eq!(failed_status, 502);
+        let (gallery_status, gallery) = loopback_http_request(address, "GET", "/api/v1/gallery/recent").await;
+        assert_eq!(gallery_status, 200);
+        assert_eq!(gallery["items"].as_array().unwrap().len(), 1);
+
+        let upstream_paths = comfy_task.join().unwrap();
+        assert_eq!(upstream_paths.len(), 8);
+        assert!(upstream_paths[0].starts_with("/history/prompt-one"));
+        assert!(upstream_paths[1].starts_with("/history/prompt-one"));
+        assert!(upstream_paths[2].starts_with("/view?filename=final.png"));
+        assert!(upstream_paths[3].starts_with("/history/prompt-one"));
+        assert!(upstream_paths[4].starts_with("/view?filename=final.png"));
+        assert!(upstream_paths[5].starts_with("/history/prompt-two"));
+        assert!(upstream_paths[6].starts_with("/view?filename=final.png"));
+        assert!(upstream_paths[7].starts_with("/history/prompt-failed"));
+        server.abort();
+        let _ = server.await;
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

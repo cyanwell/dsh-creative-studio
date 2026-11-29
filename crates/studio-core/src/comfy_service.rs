@@ -15,6 +15,8 @@ use uuid::Uuid;
 const MIB: u64 = 1024 * 1024;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 120_000;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ComfyError {
@@ -52,6 +54,12 @@ pub enum ComfyError {
     EmptyPrompt,
     #[error("ComfyUI did not return a prompt_id")]
     MissingPromptId,
+    #[error("ComfyUI completed without an output image")]
+    MissingOutputImage,
+    #[error("ComfyUI response exceeded the configured byte limit")]
+    ResponseTooLarge,
+    #[error("ComfyUI workflow failed")]
+    WorkflowFailed,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +139,42 @@ pub enum ComfyAction {
 pub struct HttpReply {
     pub status: u16,
     pub json: Option<Value>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComfyOutputImage {
+    pub filename: String,
+    pub media_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct OutputImageRef { filename: String, subfolder: String, kind: String }
+
+fn first_output_image(outputs: Option<&Value>) -> Option<OutputImageRef> {
+    for node in outputs?.as_object()?.values() {
+        let Some(images) = node.get("images").and_then(Value::as_array) else { continue; };
+        for image in images {
+            let Some(filename) = image.get("filename").and_then(Value::as_str) else { continue; };
+            // ComfyUI preview images may omit metadata or be marked as temp.
+            // Archive only entries explicitly declared as final output images.
+            let Some(kind) = image.get("type").and_then(Value::as_str) else { continue; };
+            if kind != "output" || filename.is_empty() || filename.len() > 255 || filename.contains('/') || filename.contains('\\') || filename.chars().any(char::is_control) { continue; }
+            let subfolder = image.get("subfolder").and_then(Value::as_str).unwrap_or("");
+            if subfolder.len() > 1024 || subfolder.starts_with('/') || subfolder.starts_with('\\') || subfolder.split('/').any(|part| part == "..") || subfolder.split('\\').any(|part| part == "..") || subfolder.chars().any(char::is_control) { continue; }
+            return Some(OutputImageRef { filename: filename.to_owned(), subfolder: subfolder.to_owned(), kind: kind.to_owned() });
+        }
+    }
+    None
+}
+
+fn image_media_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+    else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
+    else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { "image/webp" }
+    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { "image/gif" }
+    else { "application/octet-stream" }
 }
 
 pub trait ComfyTransport: Send + Sync {
@@ -170,12 +214,19 @@ impl ComfyTransport for ReqwestTransport {
                 }
             })?;
             let status = response.status().as_u16();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|_| "response read failed".to_owned())?;
+            if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
+                return Err("response exceeded byte limit".to_owned());
+            }
+            let mut response = response;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| "response read failed".to_owned())? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                    return Err("response exceeded byte limit".to_owned());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             let json = serde_json::from_slice(&bytes).ok();
-            Ok(HttpReply { status, json })
+            Ok(HttpReply { status, json, bytes })
         })
     }
 }
@@ -198,6 +249,7 @@ impl ComfyService {
             .transpose()?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.timeout_ms))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ComfyError::Transport(error.to_string()))?;
         Ok(Self::with_transport_and_url(
@@ -438,12 +490,24 @@ impl ComfyService {
             .workflow
             .or_else(|| self.config.selected_workflow.clone())
             .ok_or(ComfyError::WorkflowNotSelected)?;
-        let workflow = self
-            .config
-            .workflows
-            .get(&workflow_id)
-            .ok_or_else(|| ComfyError::WorkflowNotFound(workflow_id.clone()))?;
-        let graph = apply_prompt_binding(&workflow.graph, &workflow.positive_prompt, prompt)?;
+        let graph = if workflow_id == crate::danfang::WORKFLOW_ID
+            && !self.config.workflows.contains_key(&workflow_id)
+        {
+            let params = crate::danfang::DanfangParams {
+                prompt: prompt.to_owned(),
+                ..Default::default()
+            };
+            crate::danfang::graph(&params, None, None)
+                .map_err(|message| ComfyError::InvalidWorkflow(message.into()))?
+                .0
+        } else {
+            let workflow = self
+                .config
+                .workflows
+                .get(&workflow_id)
+                .ok_or_else(|| ComfyError::WorkflowNotFound(workflow_id.clone()))?;
+            apply_prompt_binding(&workflow.graph, &workflow.positive_prompt, prompt)?
+        };
         let url = self.endpoint("prompt").ok_or(ComfyError::NotConfigured)?;
         let client_id = Uuid::new_v4().to_string();
         let reply = self
@@ -502,7 +566,40 @@ impl ComfyService {
         if !(200..300).contains(&reply.status) {
             return Err(ComfyError::HttpStatus(reply.status));
         }
+        if reply.bytes.len() > MAX_HISTORY_BYTES {
+            return Err(ComfyError::ResponseTooLarge);
+        }
         reply.json.ok_or(ComfyError::InvalidResponse)
+    }
+
+    /// Waits for the completed history entry and downloads only its first output image.
+    pub async fn completed_output(&self, prompt_id: &str) -> Result<ComfyOutputImage, ComfyError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.config.timeout_ms);
+        loop {
+            let history = self.history(prompt_id).await?;
+            if let Some(entry) = history.get(prompt_id) {
+                let status = entry.get("status");
+                if status.and_then(|s| s.get("status_str")).and_then(Value::as_str) == Some("error") {
+                    return Err(ComfyError::WorkflowFailed);
+                }
+                if status.and_then(|s| s.get("completed")).and_then(Value::as_bool) == Some(true) {
+                    let Some(output) = first_output_image(entry.get("outputs")) else {
+                        return Err(ComfyError::MissingOutputImage);
+                    };
+                    let mut url = self.endpoint("view").ok_or(ComfyError::NotConfigured)?;
+                    url.query_pairs_mut()
+                        .append_pair("filename", &output.filename)
+                        .append_pair("subfolder", &output.subfolder)
+                        .append_pair("type", &output.kind);
+                    let reply = self.transport.send("GET", url, None).await.map_err(ComfyError::Transport)?;
+                    if !(200..300).contains(&reply.status) { return Err(ComfyError::HttpStatus(reply.status)); }
+                    if reply.bytes.is_empty() || reply.bytes.len() > MAX_RESPONSE_BYTES { return Err(ComfyError::ResponseTooLarge); }
+                    return Ok(ComfyOutputImage { filename: output.filename, media_type: image_media_type(&reply.bytes), bytes: reply.bytes });
+                }
+            }
+            if tokio::time::Instant::now() >= deadline { return Err(ComfyError::Transport("workflow result timed out".into())); }
+            tokio::time::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+        }
     }
 
     fn endpoint(&self, path: &str) -> Option<Url> {
@@ -738,6 +835,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_history_is_not_an_importable_output() {
+        let history = json!({
+            "failed-prompt": {
+                "status": {"status_str": "error", "completed": false},
+                "outputs": {"1": {"images": [{"filename": "must-not-import.png", "type": "output"}]}}
+            }
+        });
+        let service = ComfyService::with_transport(
+            ComfyConfig { base_url: Some("http://127.0.0.1:8188".into()), ..config() },
+            Arc::new(MockTransport { reply: HttpReply { status: 200, bytes: history.to_string().into_bytes(), json: Some(history) } }),
+        ).unwrap();
+        assert!(matches!(service.completed_output("failed-prompt").await, Err(ComfyError::WorkflowFailed)));
+    }
+
+    #[test]
+    fn output_selection_rejects_previews_and_missing_type() {
+        let outputs = json!({
+            "1": {"images": [
+                {"filename": "preview.png", "type": "temp"},
+                {"filename": "unknown.png"},
+                {"filename": "final.png", "type": "output"}
+            ]}
+        });
+        let output = first_output_image(Some(&outputs)).unwrap();
+        assert_eq!(output.filename, "final.png");
+        assert_eq!(output.kind, "output");
+        assert!(first_output_image(Some(&json!({"1": {"images": [{"filename": "preview.png", "type": "temp"}]}}))).is_none());
+    }
+
+    #[tokio::test]
     async fn status_uses_mock_transport_without_network() {
         let service = ComfyService::with_transport(
             config(),
@@ -745,6 +872,7 @@ mod tests {
                 reply: HttpReply {
                     status: 200,
                     json: Some(json!({"devices":[{"vram_total":2*MIB,"vram_free":MIB}]})),
+                    bytes: br#"{"devices":[{"vram_total":2097152,"vram_free":1048576}]}"#.to_vec(),
                 },
             }),
         )

@@ -271,6 +271,7 @@ pub enum ApiCall {
     },
     ComfyGenerate(ComfyGenerateRequest),
     ComfyHistory { prompt_id: String },
+    ComfyImport { prompt_id: String },
     VideoProjects,
     VideoCreate(VideoProjectCreateRequest),
     VideoUpload { file: PathBuf },
@@ -457,6 +458,12 @@ impl ApiClient {
             ApiCall::ComfyHistory { prompt_id } => self.json(
                 Method::GET,
                 &format!("/api/v1/comfyui/history/{}", path_segment(&prompt_id)),
+                None,
+                true,
+            ),
+            ApiCall::ComfyImport { prompt_id } => self.json(
+                Method::POST,
+                &format!("/api/v1/comfyui/import/{}", path_segment(&prompt_id)),
                 None,
                 true,
             ),

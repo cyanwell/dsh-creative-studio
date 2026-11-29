@@ -92,6 +92,8 @@ The repository does not include the Prompt Workbench character/tag/style corpus.
 
 Authenticated routes are GET /api/v1/comfyui/status, POST /api/v1/comfyui/actions, POST /api/v1/comfyui/generate, and GET /api/v1/comfyui/history/{promptId}. Actions are status, start, idle, and stop. Generate accepts { prompt, workflow? }; it queues the selected ComfyUI API-format graph after replacing its configured positive-prompt node/input. Its receipt indicates queue acceptance; query history for task state.
 
+Set `workflow` to `danfang` to select the built-in text-to-image graph when there is no custom workflow with that name. `POST /api/v1/comfyui/import/{promptId}` retrieves the first output image of a completed task and returns a Studio `JobReceipt`. The imported asset is available through the standard jobs/assets and recent gallery routes.
+
 Configuration is read from the user's Studio data directory's comfyui.json, not from an HTTP write endpoint. It contains a loopback baseUrl, timeoutMs (100–120000), an optional launch spec, selectedWorkflow, and named workflows with an API graph and positivePrompt: { nodeId, inputName } binding. Missing or invalid local config is reported as unconfigured/unavailable. Studio does not invoke DSH model-statusbar routes.
 
 ## Local Video Projects
@@ -116,7 +118,7 @@ The Host-only adapter exposes:
 - studio_generate_image -> POST /api/v1/images/generate.
 - studio_edit_image -> multipart POST /api/v1/images/edit; the Host resolves DSH image attachment refs and stores result previews through its attachment service.
 - studio_prompt -> Prompt Workbench parse/compile/expand.
-- studio_comfyui -> status/actions/generate/history.
+- studio_comfyui -> status/actions/generate/history/import. Import uses `promptId` and returns the Studio receipt with attachment previews when available.
 - studio_video -> fixed video project/media routes.
 - studio_gallery_recent -> GET /api/v1/gallery/recent and authorized asset downloads; GIF/video originals use DSH file attachment refs, with optional image previews.
 - studio_job_status -> GET /api/v1/jobs/{jobId}; completed GIF/video artifacts use file attachment refs.

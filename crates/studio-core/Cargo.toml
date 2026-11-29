@@ -16,6 +16,7 @@ studio-api = { path = "../studio-api" }
 prompt-workbench = { path = "../prompt-workbench" }
 subtle = "2"
 thiserror = "2"
+tokio = { version = "1", features = ["time"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]

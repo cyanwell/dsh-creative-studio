@@ -278,6 +278,7 @@ test('imports the Host entry, registers tools, executes against mock Core, and d
   assert.deepEqual(mounted.definitions.get('studio_edit_image').parameters.required, ['profileId', 'prompt', 'images'])
   assert.deepEqual(mounted.definitions.get('studio_prompt').parameters.required, ['operation'])
   assert.deepEqual(mounted.definitions.get('studio_comfyui').parameters.required, ['operation'])
+  assert.deepEqual(mounted.definitions.get('studio_comfyui').parameters.properties.operation.enum, ['status', 'action', 'generate', 'history', 'import'])
   assert.deepEqual(mounted.definitions.get('studio_video').parameters.required, ['operation'])
   assert.deepEqual(mounted.definitions.get('studio_job_status').parameters.required, ['jobId'])
   assert.equal(mounted.definitions.get('studio_gallery_recent').parameters.properties.limit.maximum, 20)

@@ -95,9 +95,9 @@ const TOOLS = [
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        operation: { type: 'string', enum: ['status', 'action', 'generate', 'history'] }, action: { type: 'string', enum: ['start', 'idle', 'stop'] },
+        operation: { type: 'string', enum: ['status', 'action', 'generate', 'history', 'import'] }, action: { type: 'string', enum: ['start', 'idle', 'stop'] },
         generation: { type: 'object', additionalProperties: false, properties: { prompt: { ...STRING, maxLength: 16000 }, workflow: { ...STRING, maxLength: 128 } }, required: ['prompt'] },
-        promptId: { ...STRING, maxLength: 128, description: 'Required for history.' }, requestId: REQUEST_ID,
+        promptId: { ...STRING, maxLength: 128, description: 'Required for history or import.' }, requestId: REQUEST_ID,
       },
       required: ['operation'],
     },
