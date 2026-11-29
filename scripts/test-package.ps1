@@ -193,7 +193,7 @@ try {
     Remove-Item -LiteralPath (Join-Path $repo '.env.local') -Force
 
     $credentialMarker = 'SUSPECT_CREDENTIAL_MUST_NOT_BE_PRINTED_992A'
-    Write-FixtureText -Root $repo -RelativePath 'src/credential.rs' -Text ('api_key = "' + $credentialMarker + '"' + "`n")
+    Write-FixtureText -Root $repo -RelativePath 'src/credential.rs' -Text ((@{ api_key = $credentialMarker } | ConvertTo-Json -Compress) + "`n")
     Invoke-LocalGit -Repository $repo -Arguments @('add', '--', 'src/credential.rs') | Out-Null
     Invoke-LocalGit -Repository $repo -Arguments @('commit', '--quiet', '-m', 'credential rejection fixture') | Out-Null
     $credentialOutput = Join-Path $testRoot 'credential-output'

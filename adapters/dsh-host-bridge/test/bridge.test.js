@@ -236,10 +236,10 @@ test('job polling stores Core GIF artifacts as Host attachment refs', async () =
 test('generic JSON routes and extraBody reject unsafe or non-JSON values', async () => {
   let calls = 0
   const bridge = createStudioBridge({ fetchImpl: async () => { calls += 1; return jsonResponse({}) } })
-  const secretField = await bridge.invoke('studio_video', { operation: 'create', project: { apiKey: 'provider-key' } }, new AbortController().signal)
+  const secretField = await bridge.invoke('studio_video', { operation: 'create', project: { apiKey: 'EXAMPLE_PROVIDER_KEY' } }, new AbortController().signal)
   const encoded = await bridge.invoke('studio_comfyui', { operation: 'generate', generation: { image: 'data:image/png;base64,QUJD' } }, new AbortController().signal)
   const base = { profileId: 'profile-1', prompt: 'a scene', size: 'auto' }
-  const unsafeExtra = await bridge.invoke('studio_generate_image', { ...base, extraBody: { apiKey: 'provider-key' } }, new AbortController().signal)
+  const unsafeExtra = await bridge.invoke('studio_generate_image', { ...base, extraBody: { apiKey: 'EXAMPLE_PROVIDER_KEY' } }, new AbortController().signal)
   const pathExtra = await bridge.invoke('studio_generate_image', { ...base, extraBody: { outputPath: 'local/output' } }, new AbortController().signal)
   const encodedExtra = await bridge.invoke('studio_generate_image', { ...base, extraBody: { image: 'data:image/gif;base64,R0lGODlh' } }, new AbortController().signal)
   const nonJsonExtra = await bridge.invoke('studio_generate_image', { ...base, extraBody: { value: Number.NaN } }, new AbortController().signal)

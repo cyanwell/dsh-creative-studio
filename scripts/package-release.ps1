@@ -7,8 +7,9 @@ param(
     [string]$DesktopExe,
     [ValidateRange(1, 65535)][int]$ServerPort = 47321,
     [switch]$RequireLicense,
-    [string]$RepositoryRoot = (Join-Path $PSScriptRoot '..')
+    [string]$RepositoryRoot
 )
+if (-not $RepositoryRoot) { $RepositoryRoot = Join-Path $PSScriptRoot '..' }
 $ErrorActionPreference = 'Stop'
 try { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop } catch { throw 'Required .NET System.IO.Compression support could not be loaded.' }
 $script:GitPath = $null
@@ -144,7 +145,7 @@ function Test-SuspectedCredential {
     $patterns = @(
         '-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----',
         '\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b',
-        '(?im)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\b\s*[:=]\s*(?:"(?!YOUR_|REPLACE_|CHANGE_ME|CHANGEME|EXAMPLE|PLACEHOLDER|<)[^"]{8,}"|''(?!YOUR_|REPLACE_|CHANGE_ME|CHANGEME|EXAMPLE|PLACEHOLDER|<)[^'']{8,}'')',
+        '(?im)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\b["'']?\s*[:=]\s*(?:"(?!YOUR_|REPLACE_|CHANGE_ME|CHANGEME|EXAMPLE|PLACEHOLDER|<)[^"]{8,}"|''(?!YOUR_|REPLACE_|CHANGE_ME|CHANGEME|EXAMPLE|PLACEHOLDER|<)[^'']{8,}'')',
         '(?im)\bBearer\s+[A-Za-z0-9._~+/-]{24,}'
     )
     foreach ($pattern in $patterns) { if ([System.Text.RegularExpressions.Regex]::IsMatch($Text, $pattern)) { return $true } }
