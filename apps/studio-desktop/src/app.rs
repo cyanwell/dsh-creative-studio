@@ -194,6 +194,9 @@ pub struct StudioApp {
     profiles: Vec<Profile>,
     selected_profile_id: String,
     profile_draft: Profile,
+    image_gen_import_json: String,
+    image_gen_import_error: Option<&'static str>,
+    image_gen_import_source: Option<bool>,
     new_model_id: String,
     model_sizes: HashMap<String, String>,
     model_qualities: HashMap<String, String>,
@@ -298,6 +301,9 @@ impl StudioApp {
                 label: "默认渠道".to_owned(),
                 ..Profile::default()
             },
+            image_gen_import_json: String::new(),
+            image_gen_import_error: None,
+            image_gen_import_source: None,
             new_model_id: String::new(),
             model_sizes: HashMap::new(),
             model_qualities: HashMap::new(),
@@ -1961,16 +1967,65 @@ impl StudioApp {
         ui.separator();
     }
 
+    fn draw_image_gen_import(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("从 DSH Image Gen 导入渠道")
+            .id_salt("image_gen_profile_import")
+            .show(ui, |ui| {
+                ui.label(RichText::new("粘贴 studio_preview_image_gen_profile 返回的 JSON。填入草稿后，使用「保存渠道信息」提交。凭据不会导入。请在 Studio 单独保存服务商密钥到 Windows Credential Manager。").small().color(MUTED));
+                if ui.add(egui::TextEdit::multiline(&mut self.image_gen_import_json)
+                    .password(true)
+                    .desired_width(ui.available_width())
+                    .desired_rows(5)
+                    .char_limit(256 * 1024)
+                    .hint_text("粘贴预览 JSON（内容隐藏）")).changed() {
+                    self.image_gen_import_error = None;
+                }
+                if ui.add_enabled(!self.image_gen_import_json.trim().is_empty(), egui::Button::new("填入渠道草稿")).clicked() {
+                    let json = Zeroizing::new(std::mem::take(&mut self.image_gen_import_json));
+                    match parse_image_gen_profile(&json) {
+                        Ok((mut draft, source_configured)) => {
+                            draft.credential_configured = self.profiles.iter()
+                                .find(|saved| saved.id == draft.id && saved.base_url == draft.base_url)
+                                .and_then(|saved| saved.credential_configured);
+                            self.selected_profile_id = draft.id.clone();
+                            self.image_model = draft.model.clone();
+                            self.profile_draft = draft;
+                            self.provider_credential.zeroize();
+                            self.new_model_id.clear();
+                            self.model_sizes.clear();
+                            self.model_qualities.clear();
+                            self.model_formats.clear();
+                            self.model_size_tables.clear();
+                            self.model_extra_bodies.clear();
+                            self.invalid_model_json.clear();
+                            self.image_gen_import_source = Some(source_configured);
+                            self.image_gen_import_error = None;
+                        }
+                        Err(message) => self.image_gen_import_error = Some(message),
+                    }
+                }
+                if let Some(message) = self.image_gen_import_error {
+                    ui.colored_label(ERR, message);
+                }
+            });
+        if let Some(source) = self.image_gen_import_source {
+            let status = if source { "已配置" } else { "未配置" };
+            ui.label(RichText::new(format!("已填入草稿 · DSH 源密钥状态 {status}")).small().color(MUTED));
+        }
+    }
+
     fn draw_profiles(&mut self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("渠道与连接设置").strong().color(TEXT));
         ui.label(RichText::new("连接配对、服务渠道和模型能力分区管理。密钥仅写入 Core，不在界面回显。").color(MUTED));
         ui.add_space(6.0);
         self.draw_dsh_pairing(ui);
-        ui.horizontal(|ui| {
+        self.draw_image_gen_import(ui);
+        ui.horizontal_wrapped(|ui| {
             if ui.button("加载渠道").clicked() {
                 self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
             }
             if ui.button("新建渠道").clicked() {
+                self.image_gen_import_source = None;
                 self.profile_draft = Profile {
                     id: "new-profile".to_owned(),
                     label: String::new(),
@@ -2006,6 +2061,7 @@ impl StudioApp {
                         .selectable_label(self.selected_profile_id == profile.id, label)
                         .clicked()
                     {
+                        self.image_gen_import_source = None;
                         self.selected_profile_id = profile.id.clone();
                         self.profile_draft = profile.clone();
                         self.provider_credential.zeroize();
@@ -2253,8 +2309,16 @@ impl StudioApp {
                 if !self.invalid_model_json.is_empty() {
                     ui.colored_label(ERR, "保存前请修正错误的 sizeTable 或 extraBody JSON。");
                 }
+                let imported_endpoint_conflict = self.image_gen_import_source.is_some()
+                    && self.profiles.iter().any(|saved| {
+                        saved.id == self.profile_draft.id.trim()
+                            && parse_image_gen_profile_url(&saved.base_url) != Some(self.profile_draft.base_url.clone())
+                    });
+                if imported_endpoint_conflict {
+                    ui.colored_label(WARN, "同名渠道已绑定其他服务地址。请为导入草稿填写新的渠道 ID。");
+                }
                 if ui
-                    .add_enabled(self.invalid_model_json.is_empty(), egui::Button::new("保存渠道信息"))
+                    .add_enabled(self.invalid_model_json.is_empty() && !imported_endpoint_conflict, egui::Button::new("保存渠道信息"))
                     .clicked() {
                     let id = self.profile_draft.id.trim().to_owned();
                     if !id.is_empty() {
@@ -2404,6 +2468,7 @@ impl eframe::App for StudioApp {
 
 impl Drop for StudioApp {
     fn drop(&mut self) {
+        self.image_gen_import_json.zeroize();
         self.pairing_token.zeroize();
         self.provider_credential.zeroize();
         for asset in &self.generated_assets {
@@ -2701,6 +2766,200 @@ fn localized_result_label(key: &str) -> String {
     base
 }
 
+fn parse_image_gen_profile(input: &str) -> Result<(Profile, bool), &'static str> {
+    use std::collections::BTreeMap;
+
+    const PROFILE_ID: &str = "image-gen-openai-compat";
+    const INVALID_PREVIEW: &str = "请粘贴成功的预览 JSON，仅接受工具返回的安全配置字段。";
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Preview {
+        profile_id: String,
+        profile_update: Update,
+        source_credential_configured: bool,
+        imported: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Envelope {
+        ok: Option<bool>,
+        status: Option<String>,
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        job_id: String,
+        #[serde(default)]
+        error: EmptyError,
+        data: Preview,
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyError {}
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Import {
+        Direct(Preview),
+        Wrapped(Envelope),
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Update {
+        label: String,
+        provider: String,
+        base_url: String,
+        model: String,
+        models: BTreeMap<String, Capability>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Capability {
+        size_table: BTreeMap<String, BTreeMap<String, String>>,
+        edit_support: bool,
+        edit_format: String,
+    }
+
+    if input.len() > 256 * 1024 {
+        return Err("渠道配置 JSON 超出大小限制。");
+    }
+    let preview = match serde_json::from_str::<Import>(input) {
+        Ok(Import::Direct(preview)) => preview,
+        Ok(Import::Wrapped(result))
+            if result.ok != Some(false)
+                && result.status.as_deref().is_none_or(|status| status == "succeeded")
+                && result.request_id.is_empty()
+                && result.job_id.is_empty() => {
+            let _ = result.error;
+            result.data
+        }
+        _ => return Err(INVALID_PREVIEW),
+    };
+    if preview.imported || preview.profile_id != PROFILE_ID {
+        return Err(INVALID_PREVIEW);
+    }
+    let id = preview.profile_id;
+    let update = preview.profile_update;
+    if update.provider != "openai-compat" {
+        return Err("只支持导入 openai-compat 渠道。");
+    }
+    if update.label.trim().is_empty() || update.label.len() > 256 || update.label.chars().any(char::is_control)
+        || !image_gen_safe_identifier(&update.model, 256, b"._:/@-") {
+        return Err("渠道名称或模型名格式无效。");
+    }
+    let base_url = parse_image_gen_profile_url(&update.base_url)
+        .ok_or("服务地址须为 HTTPS 或 HTTP 回环地址，且不能包含凭据、查询或片段。")?;
+    if update.models.len() != 1 || !update.models.contains_key(&update.model) {
+        return Err("模型配置须与预览中的默认模型一致。");
+    }
+    let mut models = BTreeMap::new();
+    for (name, capability) in update.models {
+        if !image_gen_safe_identifier(&name, 256, b"._:/@-")
+            || !valid_image_gen_size_table(&capability.size_table)
+            || !matches!(capability.edit_format.as_str(), "multipart" | "jsonImageUrlArray" | "formReferenceImages")
+        {
+            return Err("模型能力包含无效的模型名、尺寸表或编辑格式。");
+        }
+        models.insert(name, api::ModelCapabilities {
+            size_table: capability.size_table,
+            edit_support: capability.edit_support,
+            edit_format: Some(capability.edit_format),
+            ..Default::default()
+        });
+    }
+    Ok((Profile {
+        id,
+        label: update.label,
+        provider: update.provider,
+        base_url,
+        model: update.model,
+        models,
+        ..Default::default()
+    }, preview.source_credential_configured))
+}
+
+fn image_gen_safe_identifier(value: &str, max_len: usize, punctuation: &[u8]) -> bool {
+    value.len() <= max_len
+        && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+        && !value.split('/').any(image_gen_key_prefix)
+}
+
+fn image_gen_key_prefix(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    ["sk-", "aiza", "ghp_", "github_pat_", "xai-"].iter().any(|prefix| lower.starts_with(*prefix))
+}
+
+fn parse_image_gen_profile_url(value: &str) -> Option<String> {
+    if value.len() > 2048 || value.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '!' | '\\' | '%')) {
+        return None;
+    }
+    let (_, rest) = value.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    let host_name = host.trim_end_matches('.').to_ascii_lowercase();
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
+    let loopback = host == "localhost" || host.ends_with(".localhost")
+        || ip.is_some_and(|address| address.is_loopback());
+    if !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || ip.is_some_and(image_gen_private_address)
+        || (!loopback && ip.is_none()
+            && (!host_name.contains('.') || host_name.ends_with(".local")
+                || host_name.ends_with(".internal") || host_name.ends_with(".localhost")))
+        || url.path().bytes().any(|b| !b.is_ascii_alphanumeric() && !b"/._~-".contains(&b))
+        || rest.split('/').skip(1).any(image_gen_key_prefix) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn image_gen_private_address(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match address {
+        IpAddr::V4(ip) => {
+            let [first, second, _, _] = ip.octets();
+            ip.is_private() || ip.is_link_local() || ip.is_multicast()
+                || first == 0 || first >= 240 || (first == 100 && (64..=127).contains(&second))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return mapped.is_loopback() || image_gen_private_address(IpAddr::V4(mapped));
+            }
+            ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_unspecified() || ip.is_multicast()
+        }
+    }
+}
+
+fn valid_image_gen_size_table(table: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>) -> bool {
+    fn digits(value: &str, max: usize) -> bool {
+        !value.is_empty() && value.len() <= max && value.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn dimension(value: &str) -> Option<u32> {
+        (digits(value, 4) && !value.starts_with('0')).then(|| value.parse().ok()).flatten()
+    }
+    table.len() <= 64 && table.iter().all(|(ratio, tiers)| {
+        ratio.split_once(':').is_some_and(|(w, h)| digits(w, 8) && digits(h, 8))
+            && !tiers.is_empty() && tiers.len() <= 32
+            && tiers.iter().all(|(tier, size)| {
+                image_gen_safe_identifier(tier, 64, b"._-")
+                    && !["token", "secret", "password", "credential", "apikey", "api_key", "authorization", "cookie"]
+                        .iter().any(|word| tier.to_ascii_lowercase().contains(*word))
+                    && size.split_once('x').and_then(|(w, h)| Some((dimension(w)?, dimension(h)?)))
+                        .is_some_and(|(w, h)| w <= 8192 && h <= 8192 && w * h <= 33_554_432)
+            })
+    })
+}
+
 fn decode_profiles(body: &Value) -> Option<Vec<Profile>> {
     let data = body.get("data").unwrap_or(body);
     let rows = data
@@ -2853,6 +3112,85 @@ fn redacted_json(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_gen_preview_fixture() -> Value {
+        serde_json::json!({
+            "profileId": "image-gen-openai-compat",
+            "profileUpdate": {
+                "label": "DSH Image Gen · OpenAI-compatible",
+                "provider": "openai-compat",
+                "baseUrl": "https://relay.example/v1",
+                "model": "vendor/gpt-image-2",
+                "models": {"vendor/gpt-image-2": {
+                    "sizeTable": {"1:1": {"1K": "1024x1024"}},
+                    "editSupport": true,
+                    "editFormat": "jsonImageUrlArray"
+                }}
+            },
+            "sourceCredentialConfigured": true,
+            "imported": false
+        })
+    }
+
+    #[test]
+    fn image_gen_import_preserves_tool_projection() {
+        let direct = image_gen_preview_fixture();
+        let wrapped = serde_json::json!({"ok":true,"status":"succeeded","requestId":"","jobId":"","error":{},"data":direct.clone()});
+        for input in [direct.clone(), wrapped, serde_json::json!({"data": direct})] {
+            let (draft, source) = parse_image_gen_profile(&input.to_string()).unwrap();
+            assert!(source);
+            assert_eq!(draft.credential_configured, None);
+            assert_eq!(draft.id, "image-gen-openai-compat");
+            assert_eq!(draft.base_url, "https://relay.example/v1");
+            assert_eq!(draft.model, "vendor/gpt-image-2");
+            let model = &draft.models[&draft.model];
+            assert_eq!(model.size_table["1:1"]["1K"], "1024x1024");
+            assert_eq!(model.edit_format.as_deref(), Some("jsonImageUrlArray"));
+            assert!(model.edit_support);
+        }
+    }
+
+    #[test]
+    fn image_gen_import_rejects_untrusted_metadata() {
+        let fixture = image_gen_preview_fixture();
+        for url in ["http://relay.example/v1", "https://user:placeholder@relay.example/v1", "https://192.168.1.1/v1", "https://[fd00::1]/v1", "https://[::ffff:10.0.0.1]/v1", "https://169.254.169.254/v1", "https://relay.internal/v1", "https://relay.example/v1?key=value", "https://relay.example/sk-placeholder/v1", "https://relay.example/%73k-placeholder"] {
+            let mut input = fixture.clone();
+            input["profileUpdate"]["baseUrl"] = Value::String(url.to_owned());
+            assert!(parse_image_gen_profile(&input.to_string()).is_err());
+        }
+        for value in [
+            serde_json::json!({"provider":"openai"}),
+            serde_json::json!({"model":"  "}),
+            serde_json::json!({"apiKey":"synthetic-field"}),
+            serde_json::json!({"models":{"model":{"extraBody":{"authorization":"synthetic-field"}}}}),
+            serde_json::json!({"models":{"model":{"sizeTable":{"1:1":{"1K":"8192x8192"}}}}}),
+        ] {
+            let mut input = fixture.clone();
+            input["profileUpdate"].as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
+            assert!(parse_image_gen_profile(&input.to_string()).is_err());
+        }
+        let mut input = fixture;
+        input["profileUpdate"]["baseUrl"] = serde_json::json!("http://127.0.0.1:8080/v1");
+        input["sourceCredentialConfigured"] = serde_json::json!(false);
+        assert!(!parse_image_gen_profile(&input.to_string()).unwrap().1);
+    }
+
+    #[test]
+    fn image_gen_import_rejects_unknown_fields_without_echoing_values() {
+        let mut input = image_gen_preview_fixture();
+        let marker = "fixture-private-marker";
+        for field in ["apiKey", "headers"] {
+            input["profileUpdate"][field] = serde_json::json!(marker);
+            let message = parse_image_gen_profile(&input.to_string()).unwrap_err();
+            assert!(!message.contains(marker));
+            input["profileUpdate"].as_object_mut().unwrap().remove(field);
+        }
+        input["profileId"] = serde_json::json!("other-profile");
+        assert!(parse_image_gen_profile(&input.to_string()).is_err());
+        input["profileId"] = serde_json::json!("image-gen-openai-compat");
+        input["imported"] = serde_json::json!(true);
+        assert!(parse_image_gen_profile(&input.to_string()).is_err());
+    }
 
     #[test]
     fn gallery_parser_distinguishes_empty_results_from_invalid_envelopes() {
