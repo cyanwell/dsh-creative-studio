@@ -1716,7 +1716,7 @@ mod tests {
     #[test]
     fn extra_body_rejects_nested_credential_fields() {
         let mut body = json!({});
-        let options = json!({"providerOptions": {"auth": {"api_key": "test-only"}}});
+        let options = json!({"providerOptions": {"auth": {"api_key": "EXAMPLE_MOCK_KEY"}}});
         assert!(merge_extra_body(&mut body, None, Some(&options)).is_err());
     }
 
