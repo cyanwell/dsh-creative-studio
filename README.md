@@ -6,13 +6,14 @@ Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API�
 
 ## 最近更新（未发布）
 
-- 重新组织云端生图、提示词工坊、本地丹房、视频剪辑和渠道设置的操作区域。原生丹房可选用从 `dsh-comfyui-panel` 移植的内置文生图工作流，并按 Image Gen 的 ComfyUI 取图流程将已完成任务的首张成品收入 Studio 作品库。
-- 原生桌面端界面统一为简体中文。首页以 Core 中最近生成的图片/GIF 或视频封面作主视觉，按完成时间排序；没有历史时显示空态，不使用假作品占位，下方提供五个工作区入口。
-- Core 新增受保护的 Gallery 列表与缩略图路由。图片/GIF 封面为 PNG 首帧，视频封面由受限 FFmpeg 生成 JPEG；失败时返回错误，不伪造封面。
-- DSH Host bridge 新增 studio_gallery_recent，GIF 原件以文件附件传递，图片首帧预览单独作为 image attachment。
-- Windows x64 包提供 start-studio.cmd：检测/启动独立 Core 后打开桌面端，并将选定端口传给 GUI。桌面端关闭不会停止 Core。
+- 云端生图工作区参考 Image Gen 的左侧最近作品 / 中央预览与任务 / 右侧参数分栏；窄窗纵向堆叠。丹房顶端保留引擎操作条，宽窗分出任务历史、结果预览与工作流参数，视频页分开素材和时间线。
+- 提示词工坊、渠道设置和首页使用原生中文界面；首页以 Core 的最近图像/GIF 或视频封面为主视觉，空态不放占位作品。
+- 丹房内置文生图 graph 移植自 `dsh-comfyui-panel`。完成任务可通过授权导入端点下载首张已完成输出并收入 Studio Gallery；history 仍保留状态投影。
+- OpenAI-compatible image edits 保留原 multipart，并支持 Image Gen 的 `jsonImageUrlArray` 和 `formReferenceImages` 请求形状。profile 能力逐模型选择格式，extraBody 和尺寸继续由 Core 校验。
+- DSH Host bridge 新增 `studio_preview_image_gen_profile`：用户明确触发后，只预览 Image Gen 配置里的非秘密模型、URL、尺寸表和 credential configured 状态；不写 profile、不读取或转移 key。
+- Windows x64 包提供启动脚本，分别运行独立 Core 和原生桌面端。桌面端关闭不会停止 Core。
 
-本轮验证：cargo test --workspace --locked --offline 全部通过（1 项依赖本机 FFmpeg 的测试被忽略）；DSH bridge 的 Node 测试 13/13 通过；插件包 dry-run 通过。真实 Sunburst provider、ComfyUI 工作流和 DSH 重载后的 live tools 尚未完成端到端验证。
+本轮验证：`cargo test --workspace --locked --offline --jobs 1` 为 77 passed、0 failed、1 ignored（需要本机 FFmpeg 的测试）；`studio-server` 和 `dsh-creative-studio-desktop` release build 成功；DSH bridge Node 测试 15/15 通过。另从 Image Gen 当前已配置的 OpenAI-compatible provider 成功生成 1 张 PNG（模型 `gpt-image-2.6-sunburst`）。该调用经过 Image Gen 插件，不是 Studio Core Profile 的 provider 请求。ComfyUI 当前未运行，未做真实 ComfyUI 生成；Host bridge 源码已更新安装目录，但插件状态仍 inactive，需宿主重新加载后才能 live 调用。原生窗口启动请求被审批拒绝，未做窗口截图验收。
 
 ## 功能
 

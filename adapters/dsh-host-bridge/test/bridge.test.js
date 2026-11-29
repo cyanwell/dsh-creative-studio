@@ -30,6 +30,69 @@ function credentialsFor(refs, secret) {
   }
 }
 
+test('Image Gen preview projects the ProfileUpsert payload and credential presence only', async () => {
+  const calls = []
+  const tool = 'studio_preview_image_gen_profile'
+  const bridge = createStudioBridge({
+    configEditor: {
+      configuration() {
+        calls.push('configuration')
+        return [
+          { entry: { name: 'other' }, override: { openaiCompatBaseURL: 'https://wrong.example' } },
+          { entry: { name: 'dsh-image-gen' }, inherited: {
+            openaiCompatBaseURL: 'https://relay.example/v1',
+            openaiCompatModel: 'inherited-model',
+            openaiCompatEditFormat: 'jsonImageUrlArray',
+          }, override: {
+            openaiCompatModel: 'gpt-image-2',
+            openaiCompatSizes: { '1:1': { '1K': '1024x1024', apiKey: '1024x1024', '2K': 'private-marker', huge: '8192x8192' } },
+            openaiCompatEditExtra: { headers: { Authorization: 'private-marker' } },
+            get apiKey() { assert.fail('private config must never be read') },
+          } },
+        ]
+      },
+    },
+    credentials: {
+      async describe(ref) { calls.push(ref); return { configured: false, source: 'private-marker', writable: true } },
+      async resolve() { assert.fail('preview must never resolve a credential') },
+      async readRecord() { assert.fail('preview must never read a credential record') },
+    },
+    fetchImpl: async () => { assert.fail('preview must not make an HTTP request') },
+  })
+  assert.equal((await bridge.invoke(tool, {})).status, 'invalid_request')
+  assert.deepEqual(calls, [])
+  const result = await bridge.invoke(tool, { confirm: true })
+  assert.equal(result.ok, true)
+  assert.deepEqual(calls, ['configuration', 'DSH_IMAGE_GEN_OPENAI_COMPAT_KEY'])
+  assert.deepEqual(result.data, {
+    profileId: 'image-gen-openai-compat',
+    profileUpdate: {
+      label: 'DSH Image Gen · OpenAI-compatible', provider: 'openai-compat',
+      baseUrl: 'https://relay.example/v1', model: 'gpt-image-2',
+      models: { 'gpt-image-2': { sizeTable: { '1:1': { '1K': '1024x1024' } }, editSupport: true, editFormat: 'jsonImageUrlArray' } },
+    },
+    sourceCredentialConfigured: false, imported: false,
+  })
+  assert.equal(JSON.stringify(result).includes('private-marker'), false)
+})
+
+test('Image Gen preview rejects missing configuration and unsafe URLs', async () => {
+  let rows = []
+  const bridge = createStudioBridge({
+    configEditor: { configuration: () => rows },
+    credentials: { async describe() { assert.fail('invalid metadata must not trigger credential inspection') } },
+    fetchImpl: async () => { assert.fail('preview must not make an HTTP request') },
+  })
+  const preview = () => bridge.invoke('studio_preview_image_gen_profile', { confirm: true })
+  assert.equal((await preview()).status, 'profile_not_found')
+  for (const url of ['https://relay.example/v1?key=private-marker', 'https://user:private-marker@relay.example/v1', 'http://relay.example/v1', 'https://relay.example/sk-private-marker/v1']) {
+    rows = [{ entry: { name: 'dsh-image-gen' }, override: { openaiCompatBaseURL: url, openaiCompatModel: 'gpt-image-2' } }]
+    const result = await preview()
+    assert.equal(result.status, 'invalid_request')
+    assert.equal(JSON.stringify(result).includes('private-marker'), false)
+  }
+})
+
 test('offline Core returns a structured service_unavailable result', async () => {
   const refs = []
   const bridge = createStudioBridge({

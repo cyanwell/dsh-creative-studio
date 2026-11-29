@@ -70,7 +70,7 @@ POST /api/v1/images/edit is multipart: exactly one JSON metadata part and one or
 { "profileId": "provider-profile", "model": "image-model", "prompt": "edit request", "size": "1536x1024", "requestId": "optional-uuid" }
 ~~~
 
-Reference images must be PNG, JPEG, or WebP. Core checks the selected model edit capability. GIF output is rejected for edits.
+Reference images must be PNG, JPEG, or WebP. Core checks the selected model edit capability. GIF output is rejected for edits. Model capabilities may declare `editFormat` as `multipart` (default), `jsonImageUrlArray` (JSON image_url data URLs), or `formReferenceImages` (multipart JSON base64 array). Core validates the selected format and emits the corresponding request body.
 
 Completed job receipts contain artifact IDs, media types, byte lengths, and optional dimensions. Authorized clients download bytes from GET /api/v1/jobs/{jobId}/assets/{assetId}. The route streams the artifact and does not expose its absolute storage path.
 ## Recent Works Gallery
@@ -118,6 +118,7 @@ The Host-only adapter exposes:
 - studio_generate_image -> POST /api/v1/images/generate.
 - studio_edit_image -> multipart POST /api/v1/images/edit; the Host resolves DSH image attachment refs and stores result previews through its attachment service.
 - studio_prompt -> Prompt Workbench parse/compile/expand.
+- studio_preview_image_gen_profile -> reads only safe OpenAI-compatible settings from DSH Image Gen; returns a ProfileUpsert-shaped preview and credential-presence boolean, never a secret or write.
 - studio_comfyui -> status/actions/generate/history/import. Import uses `promptId` and returns the Studio receipt with attachment previews when available.
 - studio_video -> fixed video project/media routes.
 - studio_gallery_recent -> GET /api/v1/gallery/recent and authorized asset downloads; GIF/video originals use DSH file attachment refs, with optional image previews.

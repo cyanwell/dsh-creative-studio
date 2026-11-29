@@ -104,7 +104,7 @@ function makeAttachments() {
   return { service, savedImages, savedFiles, imageRef }
 }
 
-function mountPlugin({ origin, paired = true, attachments = makeAttachments().service }) {
+function mountPlugin({ origin, paired = true, attachments = makeAttachments().service, imageGenRows }) {
   const definitions = new Map()
   const effects = []
   const config = {
@@ -116,7 +116,15 @@ function mountPlugin({ origin, paired = true, attachments = makeAttachments().se
   }
   const ctx = {
     config: { ...config, apiOrigin: 'http://127.0.0.1:1' },
+    get(service) {
+      assert.equal(service, 'configEditor')
+      return imageGenRows && { configuration: () => imageGenRows }
+    },
     credentials: {
+      async describe(ref) {
+        assert.equal(ref, 'DSH_IMAGE_GEN_OPENAI_COMPAT_KEY')
+        return { configured: false, writable: true }
+      },
       async resolve(ref) {
         assert.equal(ref, PAIRING_REF)
         return paired ? { value: TEST_TOKEN, source: 'mock' } : undefined
@@ -266,7 +274,7 @@ test('imports the Host entry, registers tools, executes against mock Core, and d
   t.after(() => mounted.dispose())
 
   const expectedNames = [
-    'studio_status', 'studio_generate_image', 'studio_edit_image', 'studio_prompt',
+    'studio_preview_image_gen_profile', 'studio_status', 'studio_generate_image', 'studio_edit_image', 'studio_prompt',
     'studio_comfyui', 'studio_video', 'studio_gallery_recent', 'studio_job_status',
   ]
   assert.deepEqual([...mounted.definitions.keys()].sort(), expectedNames.sort())
@@ -286,6 +294,18 @@ test('imports the Host entry, registers tools, executes against mock Core, and d
   assert.deepEqual(mounted.definitions.get('studio_video').parameters.properties.project.required, ['name'])
 
   const execute = (toolName, args = {}, signal = new AbortController().signal) => mounted.definitions.get(toolName).execute(args, { signal })
+  const missing = await execute('studio_preview_image_gen_profile', { confirm: true })
+  assert.equal(missing.status, 'service_unavailable')
+  const configured = mountPlugin({ origin: 'http://127.0.0.1:' + port, paired: false, imageGenRows: [{
+    entry: { name: 'dsh-image-gen' },
+    override: { openaiCompatBaseURL: 'https://relay.example/v1', openaiCompatModel: 'gpt-image-2' },
+  }] })
+  t.after(() => configured.dispose())
+  const profilePreview = await configured.definitions.get('studio_preview_image_gen_profile').execute({ confirm: true }, { signal: new AbortController().signal })
+  assert.equal(profilePreview.data.profileId, 'image-gen-openai-compat')
+  assert.equal(profilePreview.data.sourceCredentialConfigured, false)
+  assert.equal(profilePreview.data.imported, false)
+  assert.equal(mock.requests.length, 0)
   const status = await execute('studio_status')
   assert.equal(status.ok, true)
   assert.equal(status.data.health.ready, true)

@@ -97,6 +97,8 @@ pub struct ModelCapabilities {
     #[serde(default)]
     pub edit_support: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<Value>,
 }
 

@@ -85,6 +85,15 @@ pub enum OutputFormat {
     Gif,
 }
 
+/// Edit request body for OpenAI-compatible image channels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CompatEditFormat {
+    Multipart,
+    JsonImageUrlArray,
+    FormReferenceImages,
+}
+
 impl OutputFormat {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -284,6 +293,9 @@ pub struct ModelCapability {
     pub gif_support: bool,
     #[serde(default, alias = "editSupport")]
     pub edit_support: bool,
+    /// Channel edit payload shape; absent means the standard multipart format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_format: Option<CompatEditFormat>,
     #[serde(default)]
     pub extra_body: Option<Value>,
 }
@@ -573,6 +585,19 @@ mod tests {
         let capability: ModelCapability =
             serde_json::from_value(json!({"sizes": ["auto"]})).unwrap();
         assert!(capability.size_table.is_empty());
+        assert_eq!(capability.edit_format, None);
+    }
+
+    #[test]
+    fn edit_format_uses_plugin_compatible_camel_case_values() {
+        let capability: ModelCapability = serde_json::from_value(json!({
+            "editFormat": "jsonImageUrlArray"
+        })).unwrap();
+        assert_eq!(capability.edit_format, Some(CompatEditFormat::JsonImageUrlArray));
+        assert_eq!(serde_json::to_value(capability).unwrap()["editFormat"], "jsonImageUrlArray");
+        assert_eq!(serde_json::from_value::<ModelCapability>(json!({
+            "editFormat": "formReferenceImages"
+        })).unwrap().edit_format, Some(CompatEditFormat::FormReferenceImages));
     }
 
     #[test]

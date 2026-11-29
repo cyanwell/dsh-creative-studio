@@ -196,6 +196,44 @@ function apiFailure(response, envelope, requestId, secret, isJobPath) {
   return failure(code, message, requestId)
 }
 
+const IMAGE_GEN_PROFILE_ID = 'image-gen-openai-compat'
+const IMAGE_GEN_COMPAT_REF = 'DSH_IMAGE_GEN_OPENAI_COMPAT_KEY'
+const IMAGE_GEN_EDIT_FORMATS = new Set(['multipart', 'jsonImageUrlArray', 'formReferenceImages'])
+
+function profileBaseUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[?#!\s\\]/.test(value.trim())) return undefined
+  try {
+    const url = new URL(value.trim())
+    if (url.username || url.password || url.search || url.hash) return undefined
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && validLoopback(url.hostname))) return undefined
+    // Encoded path segments and conventional key prefixes are not valid import metadata.
+    if (!/^\/[A-Za-z0-9._~/-]*$/.test(url.pathname) || /(?:^|\/)(?:sk-|AIza|ghp_|github_pat_|xai-)/i.test(url.pathname)) return undefined
+    return url.toString()
+  } catch {
+    return undefined
+  }
+}
+
+function profileSizeTable(value) {
+  if (!isObject(value)) return {}
+  const rows = []
+  for (const ratio of Object.keys(value).slice(0, 64)) {
+    if (!/^\d{1,8}:\d{1,8}$/.test(ratio) || !isObject(value[ratio])) continue
+    const tiers = []
+    for (const tier of Object.keys(value[ratio]).slice(0, 32)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(tier) || SENSITIVE_KEY.test(tier) || PATH_KEY.test(tier)) continue
+      const size = value[ratio][tier]
+      if (typeof size !== 'string') continue
+      const match = /^([1-9]\d{0,3})x([1-9]\d{0,3})$/.exec(size)
+      if (match && Number(match[1]) <= 8192 && Number(match[2]) <= 8192 && Number(match[1]) * Number(match[2]) <= 33_554_432) {
+        tiers.push([tier, size])
+      }
+    }
+    if (tiers.length) rows.push([ratio, Object.fromEntries(tiers)])
+  }
+  return Object.fromEntries(rows)
+}
+
 export function createStudioBridge(options = {}) {
   const credentials = options.credentials
   const attachments = options.attachments
@@ -556,12 +594,64 @@ export function createStudioBridge(options = {}) {
     return attachAssetPreviews(result, signal)
   }
 
+  async function previewImageGenProfile(args, signal) {
+    if (args.confirm !== true || Object.keys(args).some((key) => key !== 'confirm')) {
+      throw new BridgeIssue('invalid_request', 'Explicit confirmation is required to preview Image Gen metadata.')
+    }
+    const configuration = options.configEditor?.configuration
+    if (typeof configuration !== 'function') throw new BridgeIssue('service_unavailable', 'Host configuration is unavailable.')
+    let matches
+    try {
+      const rows = configuration.call(options.configEditor)
+      matches = Array.isArray(rows) ? rows.filter((row) => row?.entry?.name === 'dsh-image-gen') : []
+    } catch {
+      throw new BridgeIssue('service_unavailable', 'Host configuration is unavailable.')
+    }
+    if (matches.length !== 1) throw new BridgeIssue('profile_not_found', 'Exactly one Image Gen configuration entry is required.')
+    const { inherited, override } = matches[0]
+    const field = (key) => Object.hasOwn(override ?? {}, key) ? override[key] : inherited?.[key]
+    const baseUrl = profileBaseUrl(field('openaiCompatBaseURL'))
+    const rawModel = field('openaiCompatModel')
+    const model = typeof rawModel === 'string' ? rawModel.trim() : ''
+    if (!baseUrl || !/^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/.test(model) || /^(?:sk-|AIza|ghp_|github_pat_|xai-)/i.test(model)) {
+      throw new BridgeIssue('invalid_request', 'Image Gen requires a safe OpenAI-compatible base URL and model.')
+    }
+    const sizeTable = profileSizeTable(field('openaiCompatSizes'))
+    const rawEditFormat = field('openaiCompatEditFormat')
+    const editFormat = IMAGE_GEN_EDIT_FORMATS.has(rawEditFormat) ? rawEditFormat : 'multipart'
+    if (typeof credentials?.describe !== 'function') throw new BridgeIssue('service_unavailable', 'Host credential status is unavailable.')
+    const describe = await credentials.describe(IMAGE_GEN_COMPAT_REF).catch(() => undefined)
+    if (signal?.aborted) throw new BridgeIssue('cancelled', 'Request cancelled.')
+    if (typeof describe?.configured !== 'boolean') throw new BridgeIssue('service_unavailable', 'Host credential status is unavailable.')
+    return {
+      ok: true,
+      status: 'succeeded',
+      requestId: '',
+      jobId: '',
+      data: {
+        profileId: IMAGE_GEN_PROFILE_ID,
+        profileUpdate: {
+          label: 'DSH Image Gen · OpenAI-compatible',
+          provider: 'openai-compat',
+          baseUrl,
+          model,
+          models: { [model]: { sizeTable, editSupport: true, editFormat } },
+        },
+        sourceCredentialConfigured: describe.configured,
+        imported: false,
+      },
+      error: {},
+    }
+  }
+
   async function invoke(name, args = {}, signal) {
     let requestId = ''
     try {
       if (!isObject(args)) throw new BridgeIssue('invalid_request', 'Tool arguments must be an object.')
       if (signal && signal.aborted) return failure('cancelled', 'Request cancelled.')
       switch (name) {
+        case 'studio_preview_image_gen_profile':
+          return await previewImageGenProfile(args, signal)
         case 'studio_status': {
           const health = await requestJson({ method: 'GET', path: '/health', auth: false, signal })
           if (!health.ok) return health

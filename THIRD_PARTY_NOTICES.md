@@ -14,7 +14,10 @@ The Prompt Workbench crate adapts prompt parsing and compilation algorithms from
 
 The ComfyUI result retrieval in `crates/studio-core/src/comfy_service.rs` follows the history and output download protocol implemented by [dsh-image-gen](https://github.com/shanliuling/dsh-image-gen) 0.8.5, whose package declares Apache-2.0. Studio implements this flow in Rust.
 
-An earlier image-generation upstream was described to the project as Apache-2.0 and used as a protocol/reference point. This documentation review did not identify a confirmed copied upstream file or code segment, and does not establish that any source files are derived from that project. No third-party Apache-2.0 license text or copyright grant is reproduced here, and no Apache-2.0 permission is extended to this repository. If a concrete copied source is identified, record the upstream project, exact files/segments, copyright and license notice, and applicable Apache-2.0 terms before distribution.
+The OpenAI-compatible edit request encoder in `crates/studio-core/src/lib.rs` adapts the request shapes implemented by `generateOpenAICompatibleImage` and `editOpenAICompatibleImage` in `dsh-image-gen` 0.8.5 (`lib/index.js`, lines 7971–8076), with the corresponding format type in `lib/types/openai-compatible.d.ts`. Copyright © 2026 shanliuling. The package is licensed under Apache-2.0; its original license text is retained in [`dsh-image-gen-APACHE-2.0-LICENSE.txt`](dsh-image-gen-APACHE-2.0-LICENSE.txt). Studio's Rust implementation is modified from the JavaScript source shape.
+
+A separate, earlier image-generation upstream was described to the project as Apache-2.0 and used as a protocol/reference point. This documentation review did not identify a confirmed copied source file or code segment from that separate upstream. This paragraph does not cover the explicitly identified dsh-image-gen adaptation above.
+
 
 ## Dependencies
 

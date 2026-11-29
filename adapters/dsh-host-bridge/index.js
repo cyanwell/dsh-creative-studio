@@ -2,7 +2,7 @@ import z from '@deepseek-ai/schemastery'
 import { createStudioBridge, DEFAULT_ORIGIN } from './bridge.js'
 
 export const name = 'dsh-creative-studio-host-bridge'
-export const inject = ['tools', 'credentials', 'attachments']
+export const inject = ['tools', 'credentials', 'attachments', 'configEditor']
 
 export const Config = z.object({
   apiOrigin: z.string().default(DEFAULT_ORIGIN).description('Creative Studio Core 的 HTTP loopback 源地址，只允许 localhost、127.0.0.0/8 或 ::1。'),
@@ -44,6 +44,15 @@ const ANY_OBJECT = { type: 'object', additionalProperties: true }
 const REQUEST_ID = { type: 'string', maxLength: 128, description: 'Optional UUID or stable caller id for retrying a job-creating request.' }
 
 const TOOLS = [
+  {
+    name: 'studio_preview_image_gen_profile',
+    description: 'Preview the non-secret OpenAI-compatible channel metadata configured in DSH Image Gen. Use only after an explicit user request. Returns the Studio Profiles payload and source credential configuration status. Does not write a profile.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: { confirm: { type: 'boolean', const: true } },
+      required: ['confirm'],
+    },
+  },
   {
     name: 'studio_status',
     description: 'Read the dsh-creative-studio Core health and enabled capabilities. Does not start or stop Core.',
@@ -158,6 +167,7 @@ export function apply(ctx, config) {
     maxResponseBytes: config.maxResponseBytes,
     maxAssetBytes: config.maxAssetBytes,
     credentials: ctx.credentials,
+    configEditor: ctx.get?.('configEditor'),
     attachments: ctx.attachments,
   })
   ctx.effect(() => {

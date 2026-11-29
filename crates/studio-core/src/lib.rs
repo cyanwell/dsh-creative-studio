@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use studio_api::{
-    ApiError, ApiErrorCode, ArtifactRef, CapabilitiesResponse, CapabilityStatus, HealthResponse,
-    ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, JobState, ModelCapability,
-    OutputFormat, ProfileSummary, ProfileUpsertRequest, PromptCatalogStatus,
+    ApiError, ApiErrorCode, ArtifactRef, CapabilitiesResponse, CapabilityStatus, CompatEditFormat,
+    HealthResponse, ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, JobState,
+    ModelCapability, OutputFormat, ProfileSummary, ProfileUpsertRequest, PromptCatalogStatus,
 };
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -783,43 +783,75 @@ impl StudioCore {
             context.capability.extra_body.as_ref(),
             metadata.extra_body.as_ref(),
         )?;
-        let mut form = reqwest::multipart::Form::new()
-            .text("model", context.model)
-            .text("prompt", metadata.prompt.clone());
-        if let Some(size) = &metadata.size {
-            form = form.text("size", size.clone());
-        }
-        if let Some(quality) = metadata
-            .quality
-            .as_deref()
-            .filter(|quality| !quality.trim().is_empty() && *quality != "__default__")
-        {
-            form = form.text("quality", quality.to_owned());
-        }
-        if let Some(format) = metadata.output_format {
-            form = form.text("output_format", format.as_str().to_owned());
-        }
-        for image in &request.images {
-            let part = reqwest::multipart::Part::bytes(image.bytes.clone())
-                .file_name(safe_filename(&image.filename))
-                .mime_str(&image.media_type)
-                .map_err(|_| ApiError::invalid("reference image content type is invalid"))?;
-            form = form.part("image[]", part);
-        }
-        if let Some(extra) = extras.as_object() {
-            for (key, value) in extra {
-                form = form.text(key.clone(), form_value(value));
-            }
-        }
+        // Adapted from dsh-image-gen 0.8.5 lib/index.js (generateOpenAICompatibleImage/editOpenAICompatibleImage; Apache-2.0, Copyright (c) 2026 shanliuling); this Rust request encoder is modified for Studio.
         let endpoint = provider_endpoint(&context.base_url, "edits");
         let client = image_http_client()?;
-        let response = client
-            .post(endpoint)
-            .bearer_auth(context.api_key)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|_| provider_unreachable())?;
+        let response = match context.capability.edit_format.unwrap_or(CompatEditFormat::Multipart) {
+            CompatEditFormat::JsonImageUrlArray => {
+                let images = request.images.iter().map(|image| {
+                    json!({"image_url": format!("data:{};base64,{}", image.media_type, BASE64.encode(&image.bytes))})
+                }).collect::<Vec<_>>();
+                let mut body = json!({
+                    "model": context.model,
+                    "images": images,
+                    "prompt": metadata.prompt,
+                    "n": 1,
+                    "size": "auto",
+                    "response_format": "url"
+                });
+                if let Some(quality) = metadata.quality.as_deref().filter(|quality| !quality.trim().is_empty() && *quality != "__default__") {
+                    body["quality"] = json!(quality);
+                }
+                merge_extra_body(&mut body, Some(&extras), None)?;
+                client.post(endpoint).bearer_auth(context.api_key).json(&body).send().await.map_err(|_| provider_unreachable())?
+            }
+            CompatEditFormat::FormReferenceImages => {
+                let mut form = reqwest::multipart::Form::new()
+                    .text("model", context.model.clone())
+                    .text("prompt", metadata.prompt.clone());
+                if let Some(size) = metadata.size.as_deref().filter(|size| !size.is_empty()) {
+                    form = form.text("size", size.to_owned());
+                }
+                if let Some(quality) = metadata.quality.as_deref().filter(|quality| !quality.trim().is_empty() && *quality != "__default__") {
+                    form = form.text("quality", quality.to_owned());
+                }
+                if let Some(extra) = extras.as_object() {
+                    for (key, value) in extra {
+                        form = form.text(key.clone(), compatible_form_value(value));
+                    }
+                }
+                let references = request.images.iter().map(|image| BASE64.encode(&image.bytes)).collect::<Vec<_>>();
+                form = form.text("response_format", "b64_json").text("reference_images", serde_json::to_string(&references).map_err(|_| ApiError::invalid("reference images could not be encoded"))?);
+                client.post(endpoint).bearer_auth(context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
+            }
+            CompatEditFormat::Multipart => {
+                let mut form = reqwest::multipart::Form::new()
+                    .text("model", context.model.clone())
+                    .text("prompt", metadata.prompt.clone());
+                if let Some(size) = &metadata.size {
+                    form = form.text("size", size.clone());
+                }
+                if let Some(quality) = metadata.quality.as_deref().filter(|quality| !quality.trim().is_empty() && *quality != "__default__") {
+                    form = form.text("quality", quality.to_owned());
+                }
+                if let Some(format) = metadata.output_format {
+                    form = form.text("output_format", format.as_str().to_owned());
+                }
+                for image in &request.images {
+                    let part = reqwest::multipart::Part::bytes(image.bytes.clone())
+                        .file_name(safe_filename(&image.filename))
+                        .mime_str(&image.media_type)
+                        .map_err(|_| ApiError::invalid("reference image content type is invalid"))?;
+                    form = form.part("image[]", part);
+                }
+                if let Some(extra) = extras.as_object() {
+                    for (key, value) in extra {
+                        form = form.text(key.clone(), form_value(value));
+                    }
+                }
+                client.post(endpoint).bearer_auth(context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
+            }
+        };
         read_provider_image(
             response,
             &client,
@@ -1168,6 +1200,17 @@ fn form_value(value: &Value) -> String {
         Value::Bool(value) => value.to_string(),
         Value::Number(value) => value.to_string(),
         Value::Array(_) | Value::Object(_) => value.to_string(),
+    }
+}
+
+fn compatible_form_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "null".into(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(values) => values.iter().map(compatible_form_value).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".into(),
     }
 }
 
@@ -1696,6 +1739,7 @@ mod tests {
                     output_formats: vec!["png".into(), "gif".into()],
                     gif_support: true,
                     edit_support: true,
+                    edit_format: None,
                     extra_body: Some(json!({"background": "transparent"})),
                 },
             )]),
@@ -1722,10 +1766,15 @@ mod tests {
     }
 
     fn open_mock_core(base_url: String) -> (StudioCore, PathBuf) {
+        open_mock_core_with_edit_format(base_url, None)
+    }
+
+    fn open_mock_core_with_edit_format(base_url: String, format: Option<CompatEditFormat>) -> (StudioCore, PathBuf) {
         let dir = std::env::temp_dir().join(format!("studio-core-mock-{}", Uuid::new_v4()));
         let core = StudioCore::open_at_for_test(&dir).unwrap();
-        core.upsert_profile("mock-profile", profile(base_url))
-            .unwrap();
+        let mut profile = profile(base_url);
+        profile.models.get_mut("test-image").unwrap().edit_format = format;
+        core.upsert_profile("mock-profile", profile).unwrap();
         (core, dir)
     }
 
@@ -1739,6 +1788,7 @@ mod tests {
             output_formats: Vec::new(),
             gif_support: false,
             edit_support: false,
+            edit_format: None,
             extra_body: None,
         };
         assert!(validate_model_size(&capability, "gpt-image-2.1", "3:2").is_ok());
@@ -1759,6 +1809,7 @@ mod tests {
             output_formats: Vec::new(),
             gif_support: false,
             edit_support: false,
+            edit_format: None,
             extra_body: None,
         };
         assert!(validate_model_size(&capability, "mock-image", "1024x1024").is_ok());
@@ -1871,6 +1922,69 @@ mod tests {
         let _ = server.join().unwrap();
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatible_edit_formats_encode_synthetic_images_over_loopback() {
+        for format in [CompatEditFormat::JsonImageUrlArray, CompatEditFormat::FormReferenceImages] {
+            let (base_url, server) = spawn_provider(200, response_image(&png_bytes()));
+            let (core, dir) = open_mock_core_with_edit_format(base_url, Some(format));
+            let request_id = Uuid::new_v4();
+            let png = png_bytes();
+            let edit = ImageEditRequest {
+                metadata: studio_api::ImageEditMetadata {
+                    profile_id: "mock-profile".into(),
+                    model: Some("test-image".into()),
+                    prompt: "synthetic edit".into(),
+                    size: Some("1536x1024".into()),
+                    quality: Some("high".into()),
+                    output_format: Some(OutputFormat::Png),
+                    extra_body: Some(json!({"watermark": false})),
+                    request_id: Some(request_id),
+                },
+                images: vec![
+                    ImageInput { filename: "one.png".into(), media_type: "image/png".into(), bytes: png.clone() },
+                    ImageInput { filename: "two.png".into(), media_type: "image/png".into(), bytes: png.clone() },
+                ],
+            };
+            let (queued, _) = core.enqueue_image_edit_job(request_id, &edit).unwrap();
+            assert_eq!(core.run_image_job(queued.job_id).await.unwrap().state, JobState::Succeeded);
+            let raw = server.join().unwrap();
+            let headers_end = raw.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&raw[..headers_end]).to_ascii_lowercase();
+            assert!(headers.contains("post /v1/images/edits http/1.1"));
+            let payload = body_of(&raw);
+            match format {
+                CompatEditFormat::JsonImageUrlArray => {
+                    assert!(headers.contains("content-type: application/json"));
+                    let body: Value = serde_json::from_slice(payload).unwrap();
+                    assert_eq!(body["images"].as_array().unwrap().len(), 2);
+                    assert_eq!(body["images"][0]["image_url"], format!("data:image/png;base64,{}", BASE64.encode(&png)));
+                    assert_eq!(body["n"], 1);
+                    assert_eq!(body["size"], "auto");
+                    assert_eq!(body["response_format"], "url");
+                    assert_eq!(body["quality"], "high");
+                    assert_eq!(body["watermark"], false);
+                }
+                CompatEditFormat::FormReferenceImages => {
+                    assert!(headers.contains("content-type: multipart/form-data;"));
+                    let body = String::from_utf8_lossy(payload);
+                    assert!(body.contains("name=\"response_format\""));
+                    assert!(body.contains("b64_json"));
+                    let field = body.find("name=\"reference_images\"").unwrap();
+                    let encoded = &body[field..];
+                    let json_start = encoded.find("[\"").unwrap();
+                    let json_end = encoded[json_start..].find("]").unwrap() + json_start + 1;
+                    let refs: Vec<String> = serde_json::from_str(&encoded[json_start..json_end]).unwrap();
+                    assert_eq!(refs, vec![BASE64.encode(&png), BASE64.encode(&png)]);
+                    assert!(body.contains("name=\"quality\""));
+                    assert!(body.contains("name=\"watermark\""));
+                }
+                CompatEditFormat::Multipart => unreachable!(),
+            }
+            drop(core);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

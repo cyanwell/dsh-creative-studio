@@ -1274,6 +1274,69 @@ impl StudioApp {
     }
 
     fn draw_cloud_image(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        if width < 900.0 {
+            ui.vertical(|ui| {
+                self.draw_cloud_image_controls(ui);
+                ui.add_space(8.0);
+                self.draw_generated_assets(ui);
+            });
+            return;
+        }
+        let height = ui.available_height();
+        let content_width = ui.available_width();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(164.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
+                    ui.label(RichText::new("最近作品").strong().color(ACCENT));
+                    ui.add_space(6.0);
+                    if self.gallery_loading { ui.label(RichText::new("正在同步…").small().color(MUTED)); }
+                    let mut chosen = None;
+                    egui::ScrollArea::vertical().max_height(ui.available_height()).show(ui, |ui| {
+                        for (index, entry) in self.gallery_items.iter().enumerate() {
+                            let label = format!("{}\n{}", media_type_label(&entry.item.media_type), gallery_created_at(&entry.item.created_at));
+                            if ui.selectable_label(self.gallery_selected == index, label).clicked() { chosen = Some(index); }
+                        }
+                        if self.gallery_items.is_empty() && !self.gallery_loading { ui.label(RichText::new("暂无作品").small().color(MUTED)); }
+                    });
+                    if let Some(index) = chosen {
+                        if index != self.gallery_selected {
+                            self.gallery_thumbnail_requested.clear();
+                            for (entry_index, entry) in self.gallery_items.iter_mut().enumerate() {
+                                if entry_index != index { entry.texture = None; entry.thumbnail_loading = false; }
+                            }
+                            self.gallery_selected = index;
+                            self.queue_gallery_thumbnail(index);
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let preview_width = (content_width - 536.0).max(280.0);
+            let preview = self.gallery_items.get(self.gallery_selected).and_then(|entry| entry.texture.clone());
+            ui.allocate_ui_with_layout(Vec2::new(preview_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
+                    ui.label(RichText::new("成品预览与任务状态").strong().color(ACCENT));
+                    if let Some(texture) = preview {
+                        ui.add_space(8.0);
+                        ui.add(egui::Image::new((texture.id(), texture.size_vec2())).max_size(Vec2::new(preview_width - 28.0, height * 0.62)));
+                        if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+                            ui.label(RichText::new(format!("{} · {}", media_type_label(&entry.item.media_type), gallery_created_at(&entry.item.created_at))).small().color(MUTED));
+                        }
+                    } else if self.gallery_loading {
+                        ui.label(RichText::new("正在读取最近作品…").color(MUTED));
+                    } else {
+                        ui.label(RichText::new("暂无可预览成品").color(MUTED));
+                    }
+                    self.draw_generated_assets(ui);
+                });
+            });
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(Vec2::new(340.0, height), egui::Layout::top_down(egui::Align::Min), |ui| { self.draw_cloud_image_controls(ui); });
+        });
+    }
+
+    fn draw_cloud_image_controls(&mut self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("云端影像创作").strong().color(TEXT));
         ui.label(RichText::new("先配置渠道与画面参数，再提交任务；完成后在作品区预览和另存原图。").color(MUTED));
         ui.add_space(8.0);
@@ -1410,11 +1473,6 @@ impl StudioApp {
             ui.label(RichText::new("参考图会以多部分表单上传；请求结果不会显示本地路径。").small().color(MUTED));
             self.draw_result(ui, "image_edit");
         }
-        });
-        ui.add_space(10.0);
-        egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
-        ui.label(RichText::new("任务结果与作品预览").strong().color(ACCENT));
-        self.draw_generated_assets(ui);
         });
     }
 
@@ -1737,314 +1795,98 @@ impl StudioApp {
     }
 
     fn draw_comfy(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("本地丹房").strong().color(TEXT));
-        ui.label(RichText::new("先确认引擎状态，再提交本地任务；状态控制与任务查询分开操作。").color(MUTED));
-        ui.add_space(6.0);
-        egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
-        ui.label(RichText::new("引擎状态与操作").strong().color(ACCENT));
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("刷新状态").clicked() {
-                self.queue(Section::ComfyUi, "comfy_status", ApiCall::ComfyStatus);
-            }
-            ui.separator();
-            for (label, action) in [
-                ("启动", ComfyAction::Start),
-                ("静息", ComfyAction::Idle),
-                ("停止", ComfyAction::Stop),
-            ] {
-                if ui.button(label).clicked() {
-                    self.queue(
-                        Section::ComfyUi,
-                        "comfy_action",
-                        ApiCall::ComfyAction { action },
-                    );
-                }
-            }
-            if ui.button("模型与能力状态").clicked() {
-                self.queue(Section::Profiles, "capabilities", ApiCall::Capabilities);
-            }
-        });
-        self.draw_result(ui, "comfy_status");
-        self.draw_result(ui, "comfy_action");
-        self.draw_result(ui, "capabilities");
-        });
-        ui.add_space(10.0);
-        egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
-        ui.label(RichText::new("本地任务").strong().color(ACCENT));
-        ui.add_space(8.0);
-        ui.label(RichText::new("新建任务").strong().color(TEXT));
-        ui.label(RichText::new("提交后由 ComfyUI 处理；任务 ID 可用于查看执行历史。").small().color(MUTED));
-        ui.horizontal_wrapped(|ui| {
-            ui.label("工作流");
-            ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::CoreSelected, "Core 当前选定（默认）");
-            ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::BuiltinDanfang, "内置丹房");
-            ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::Custom, "配置指定工作流");
-        });
-        if self.comfy_workflow_choice == ComfyWorkflowChoice::Custom {
-            ui.horizontal(|ui| {
-                ui.label("工作流 ID");
-                ui.add_sized([320.0, 26.0], egui::TextEdit::singleline(&mut self.comfy_custom_workflow).hint_text("输入 Core 已配置的工作流 ID"));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.heading(RichText::new("本地丹房").strong().color(TEXT));
+            ui.label(RichText::new("本地生成工作台 · 任务预览与历史").color(MUTED));
+            egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("引擎").strong().color(ACCENT));
+                    if ui.button("刷新状态").clicked() { self.queue(Section::ComfyUi, "comfy_status", ApiCall::ComfyStatus); }
+                    for (label, action) in [("启动", ComfyAction::Start), ("静息", ComfyAction::Idle), ("停止", ComfyAction::Stop)] { if ui.button(label).clicked() { self.queue(Section::ComfyUi, "comfy_action", ApiCall::ComfyAction { action }); } }
+                    if ui.button("模型与能力状态").clicked() { self.queue(Section::Profiles, "capabilities", ApiCall::Capabilities); }
+                });
+                self.draw_result(ui, "comfy_status"); self.draw_result(ui, "comfy_action"); self.draw_result(ui, "capabilities");
             });
-        }
-        ui.add(
-            egui::TextEdit::multiline(&mut self.comfy_prompt)
-                .desired_rows(5)
-                .hint_text("输入 ComfyUI 工作流提示词"),
-        );
-        let workflow = match self.comfy_workflow_choice {
-            ComfyWorkflowChoice::CoreSelected => None,
-            ComfyWorkflowChoice::BuiltinDanfang => Some("danfang".to_owned()),
-            ComfyWorkflowChoice::Custom => Some(self.comfy_custom_workflow.trim().to_owned()),
-        };
-        let workflow_ready = self.comfy_workflow_choice != ComfyWorkflowChoice::Custom || !self.comfy_custom_workflow.trim().is_empty();
-        if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && workflow_ready, egui::Button::new("提交本地生成任务")).clicked() {
-            self.queue(
-                Section::ComfyUi,
-                "comfy_generate",
-                ApiCall::ComfyGenerate(api::ComfyGenerateRequest {
-                    prompt: self.comfy_prompt.clone(),
-                    workflow,
-                }),
-            );
-        }
-        if self.comfy_prompt.trim().is_empty() {
-            ui.label(RichText::new("请输入提示词后再提交。").small().color(WARN));
-        }
-        self.draw_result(ui, "comfy_generate");
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("任务状态与历史").strong().color(ACCENT));
-        ui.horizontal_wrapped(|ui| {
-            ui.label("提示词任务 ID");
-            ui.add_sized([310.0, 26.0], egui::TextEdit::singleline(&mut self.comfy_prompt_id));
-            if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("查询任务历史")).clicked() {
-                self.comfy_history_polls_left = 1;
-                self.comfy_history_next_poll = Some(Instant::now());
-            }
-            if ui.add_enabled(
-                valid_comfy_prompt_id(&self.comfy_prompt_id) && !self.comfy_import_in_flight,
-                egui::Button::new("导入到作品库"),
-            ).clicked() {
-                self.comfy_import_in_flight = true;
-                self.comfy_import_job_id = None;
-                self.queue(Section::ComfyUi, "comfy_import", ApiCall::ComfyImport { prompt_id: self.comfy_prompt_id.clone() });
-            }
-            if ui.button("返回首页看作品").clicked() {
-                self.selected = Section::Home;
-                if !self.gallery_loading {
-                    self.gallery_loading = true;
-                    self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
-                }
-            }
-            if self.comfy_import_in_flight {
-                let text = if self.comfy_import_job_id.is_some() { "导入任务处理中…" } else { "正在提交导入…" };
-                ui.label(RichText::new(text).color(WARN));
-            }
-            if self.comfy_history_in_flight {
-                ui.label(RichText::new("正在查询").color(WARN));
-            }
-        });
-        self.draw_result(ui, "comfy_history");
-        self.draw_result(ui, "comfy_import");
+            ui.add_space(8.0);
+            let wide = ui.available_width() >= 850.0;
+            if wide {
+                let panel_style = ui.style().clone();
+                ui.columns(3, |c| {
+                egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[0], |ui| {
+                    ui.label(RichText::new("任务与历史").strong().color(ACCENT));
+                    ui.label(RichText::new("提交本地生成任务后，在中间查看结果；输入任务 ID 查询历史或导入作品库。").color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.comfy_prompt_id).hint_text("ComfyUI prompt ID"));
+                    if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("查询任务历史")).clicked() { self.comfy_history_polls_left = 1; self.comfy_history_next_poll = Some(Instant::now()); }
+                    if ui.add_enabled(valid_comfy_prompt_id(&self.comfy_prompt_id) && !self.comfy_import_in_flight, egui::Button::new("导入到作品库")).clicked() { self.comfy_import_in_flight = true; self.comfy_import_job_id = None; self.queue(Section::ComfyUi, "comfy_import", ApiCall::ComfyImport { prompt_id: self.comfy_prompt_id.clone() }); }
+                    if ui.button("返回首页看作品").clicked() { self.selected = Section::Home; if !self.gallery_loading { self.gallery_loading = true; self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 }); } }
+                    if self.comfy_import_in_flight { ui.label(RichText::new(if self.comfy_import_job_id.is_some() { "导入任务处理中…" } else { "正在提交导入…" }).color(WARN)); }
+                    if self.comfy_history_in_flight { ui.label(RichText::new("正在查询").color(WARN)); }
+                    self.draw_result(ui, "comfy_history"); self.draw_result(ui, "comfy_import");
+                });
+                egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| {
+                    ui.label(RichText::new("任务结果 / 缩略图预览").strong().color(ACCENT));
+                    egui::Frame::group(ui.style()).fill(PANEL_ALT).show(ui, |ui| { ui.set_min_height(190.0); ui.vertical_centered(|ui| { ui.add_space(48.0); ui.label(RichText::new("生成结果预览").size(20.0).strong().color(TEXT)); ui.label(RichText::new("ComfyUI 返回的任务内容显示在下方").color(MUTED)); ui.add_space(48.0); }); });
+                    self.draw_result(ui, "comfy_generate");
+                });
+                egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[2], |ui| {
+                    ui.label(RichText::new("工作流与提示词").strong().color(ACCENT));
+                    ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::CoreSelected, "Core 当前选定（默认）");
+                    ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::BuiltinDanfang, "内置丹房");
+                    ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::Custom, "配置指定工作流");
+                    if self.comfy_workflow_choice == ComfyWorkflowChoice::Custom { ui.add(egui::TextEdit::singleline(&mut self.comfy_custom_workflow).hint_text("Core 已配置的工作流 ID")); }
+                    ui.label(RichText::new("提示词").color(TEXT));
+                    ui.add(egui::TextEdit::multiline(&mut self.comfy_prompt).desired_rows(6).hint_text("输入 ComfyUI 工作流提示词"));
+                    let workflow = match self.comfy_workflow_choice { ComfyWorkflowChoice::CoreSelected => None, ComfyWorkflowChoice::BuiltinDanfang => Some("danfang".to_owned()), ComfyWorkflowChoice::Custom => Some(self.comfy_custom_workflow.trim().to_owned()) };
+                    let ready = self.comfy_workflow_choice != ComfyWorkflowChoice::Custom || !self.comfy_custom_workflow.trim().is_empty();
+                    if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() { self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow })); }
+                    if self.comfy_prompt.trim().is_empty() { ui.label(RichText::new("请输入提示词后再提交。").small().color(WARN)); }
+                });
+                });
+            } else { ui.vertical(|ui| {
+                ui.label(RichText::new("工作流与提示词").strong().color(ACCENT));
+                ui.horizontal_wrapped(|ui| { ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::CoreSelected, "Core 当前选定（默认）"); ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::BuiltinDanfang, "内置丹房"); ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::Custom, "配置指定工作流"); });
+                if self.comfy_workflow_choice == ComfyWorkflowChoice::Custom { ui.add(egui::TextEdit::singleline(&mut self.comfy_custom_workflow).hint_text("Core 已配置的工作流 ID")); }
+                ui.add(egui::TextEdit::multiline(&mut self.comfy_prompt).desired_rows(5).hint_text("输入 ComfyUI 工作流提示词"));
+                let workflow = match self.comfy_workflow_choice { ComfyWorkflowChoice::CoreSelected => None, ComfyWorkflowChoice::BuiltinDanfang => Some("danfang".to_owned()), ComfyWorkflowChoice::Custom => Some(self.comfy_custom_workflow.trim().to_owned()) };
+                let ready = self.comfy_workflow_choice != ComfyWorkflowChoice::Custom || !self.comfy_custom_workflow.trim().is_empty();
+                if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() { self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow })); }
+                if self.comfy_prompt.trim().is_empty() { ui.label(RichText::new("请输入提示词后再提交。").small().color(WARN)); }
+                ui.separator(); ui.label(RichText::new("任务结果 / 缩略图预览").strong().color(ACCENT));
+                egui::Frame::group(ui.style()).fill(PANEL_ALT).show(ui, |ui| { ui.set_min_height(100.0); ui.vertical_centered(|ui| { ui.add_space(20.0); ui.label("生成结果预览"); ui.add_space(20.0); }); }); self.draw_result(ui, "comfy_generate");
+                ui.horizontal_wrapped(|ui| { ui.add_sized([200.0, 26.0], egui::TextEdit::singleline(&mut self.comfy_prompt_id).hint_text("ComfyUI prompt ID")); if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("查询任务历史")).clicked() { self.comfy_history_polls_left = 1; self.comfy_history_next_poll = Some(Instant::now()); } if ui.add_enabled(valid_comfy_prompt_id(&self.comfy_prompt_id) && !self.comfy_import_in_flight, egui::Button::new("导入到作品库")).clicked() { self.comfy_import_in_flight = true; self.comfy_import_job_id = None; self.queue(Section::ComfyUi, "comfy_import", ApiCall::ComfyImport { prompt_id: self.comfy_prompt_id.clone() }); } if ui.button("返回首页看作品").clicked() { self.selected = Section::Home; if !self.gallery_loading { self.gallery_loading = true; self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 }); } } }); self.draw_result(ui, "comfy_history"); self.draw_result(ui, "comfy_import");
+                if self.comfy_import_in_flight { ui.label(RichText::new(if self.comfy_import_job_id.is_some() { "导入任务处理中…" } else { "正在提交导入…" }).color(WARN)); } if self.comfy_history_in_flight { ui.label(RichText::new("正在查询").color(WARN)); }
+            }); }
         });
     }
 
     fn draw_video(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("视频剪辑工作区").strong().color(TEXT));
-        ui.label(RichText::new("项目与素材、时间线编辑、导出设置依次排列。").color(MUTED));
-        ui.add_space(6.0);
-        ui.label(RichText::new("项目与素材").strong().color(ACCENT));
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("刷新项目").clicked() {
-                self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
-            }
-            ui.separator();
-            ui.add_sized(
-                [220.0, 28.0],
-                egui::TextEdit::singleline(&mut self.new_project_name)
-                    .hint_text("输入项目名称"),
-            );
-            if ui.button("新建项目").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_create",
-                    ApiCall::VideoCreate(VideoProjectCreateRequest {
-                        name: self.new_project_name.clone(),
-                    }),
-                );
-            }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.heading(RichText::new("视频剪辑工作区").strong().color(TEXT));
+            ui.label(RichText::new("项目与素材浏览 · 时间线编辑").color(MUTED));
+            let projects = project_rows(&self.video_projects);
+            let wide = ui.available_width() >= 760.0;
+            let mut left_panel = |ui: &mut egui::Ui, this: &mut Self| {
+                ui.label(RichText::new("项目与素材").strong().color(ACCENT));
+                ui.horizontal_wrapped(|ui| { if ui.button("刷新项目").clicked() { this.queue(Section::Video, "video_projects", ApiCall::VideoProjects); } ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut this.new_project_name).hint_text("输入项目名称")); if ui.button("新建项目").clicked() { this.queue(Section::Video, "video_create", ApiCall::VideoCreate(VideoProjectCreateRequest { name: this.new_project_name.clone() })); } });
+                this.draw_result(ui, "video_projects"); this.draw_result(ui, "video_create");
+                egui::ComboBox::from_id_salt("video_project").selected_text(projects.iter().find(|(id, _)| *id == this.selected_project_id).map(|(_, name)| name.clone()).unwrap_or_else(|| "尚未加载项目".to_owned())).show_ui(ui, |ui| { for (id, name) in &projects { if ui.selectable_label(this.selected_project_id == *id, format!("{name} · {id}")).clicked() { this.selected_project_id = id.clone(); } } });
+                ui.label(RichText::new(&this.selected_project_id).monospace().color(MUTED));
+                if ui.button("选择视频…").clicked() { this.video_file = rfd::FileDialog::new().add_filter("视频文件", &["mp4", "mov", "mkv", "webm", "avi", "m4v"]).pick_file(); }
+                let selected_name = this.video_file.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("尚未选择视频"); ui.label(RichText::new(selected_name).color(MUTED));
+                if this.video_file.is_some() && ui.small_button("清空").clicked() { this.video_file = None; }
+                let file = this.video_file.clone(); if ui.add_enabled(file.is_some() && !this.selected_project_id.is_empty(), egui::Button::new("上传并添加片段")).clicked() { if let Some(file) = file { this.queue(Section::Video, "video_upload", ApiCall::VideoUpload { file }); } }
+                this.draw_result(ui, "video_upload"); this.draw_result(ui, "video_clip_attach");
+            };
+            let mut right_panel = |ui: &mut egui::Ui, this: &mut Self| {
+                ui.label(RichText::new("时间线与片段编辑").strong().color(ACCENT)); this.draw_timeline(ui);
+                ui.horizontal_wrapped(|ui| { ui.label("片段 ID"); ui.add_sized([130.0, 26.0], egui::TextEdit::singleline(&mut this.clip_id)); ui.label("缩放"); ui.add(egui::Slider::new(&mut this.timeline_zoom, 0.5..=3.0).step_by(0.1)); if ui.button("应用缩放").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Zoom { scale: this.timeline_zoom } }); } });
+                ui.horizontal_wrapped(|ui| { ui.label("入点（毫秒）"); ui.add(egui::DragValue::new(&mut this.trim_start_ms).speed(100.0)); ui.label("出点（毫秒）"); ui.add(egui::DragValue::new(&mut this.trim_end_ms).speed(100.0)); if ui.button("裁切片段").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Trim { clip_id: this.clip_id.clone(), start_ms: this.trim_start_ms, end_ms: this.trim_end_ms } }); } ui.label("分割位置（毫秒）"); ui.add(egui::DragValue::new(&mut this.split_at_ms).speed(100.0)); if ui.button("分割").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Split { clip_id: this.clip_id.clone(), at_ms: this.split_at_ms } }); } });
+                ui.horizontal_wrapped(|ui| { ui.label("移动到序号"); ui.add(egui::DragValue::new(&mut this.reorder_index).range(0..=10000)); if ui.button("调整顺序").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Reorder { clip_id: this.clip_id.clone(), to_index: this.reorder_index } }); } if ui.button("删除片段").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Delete { clip_id: this.clip_id.clone() } }); } });
+                ui.horizontal_wrapped(|ui| { egui::ComboBox::from_id_salt("video_export_format").selected_text(this.export_format.clone()).show_ui(ui, |ui| { for f in ["mp4", "webm"] { if ui.selectable_label(this.export_format == f, f).clicked() { this.export_format = f.to_owned(); } } }); if ui.button("导出").clicked() { this.queue(Section::Video, "video_export", ApiCall::VideoExport { project_id: this.selected_project_id.clone(), format: this.export_format.clone() }); } });
+                this.draw_result(ui, "video_edit"); this.draw_result(ui, "video_export"); this.draw_generated_assets(ui); ui.label(RichText::new("导入使用 Core 管理的媒体引用。导出任务会在后台查询，完成后可另存到本地。").small().color(MUTED));
+            };
+            if wide { let panel_style = ui.style().clone(); ui.columns(2, |c| { egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[0], |ui| left_panel(ui, self)); egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| right_panel(ui, self)); }); } else { egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| left_panel(ui, self)); ui.add_space(8.0); egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| right_panel(ui, self)); }
         });
-        self.draw_result(ui, "video_projects");
-        self.draw_result(ui, "video_create");
-        let projects = project_rows(&self.video_projects);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("项目").color(MUTED));
-            egui::ComboBox::from_id_salt("video_project")
-                .selected_text(
-                    projects
-                        .iter()
-                        .find(|(id, _)| *id == self.selected_project_id)
-                        .map(|(_, name)| name.clone())
-                        .unwrap_or_else(|| "尚未加载项目".to_owned()),
-                )
-                .show_ui(ui, |ui| {
-                    for (id, name) in &projects {
-                        if ui
-                            .selectable_label(
-                                self.selected_project_id == *id,
-                                format!("{name} · {id}"),
-                            )
-                            .clicked()
-                        {
-                            self.selected_project_id = id.clone();
-                        }
-                    }
-                });
-            ui.label(
-                RichText::new(&self.selected_project_id)
-                    .monospace()
-                    .color(MUTED),
-            );
-        });
-        ui.horizontal(|ui| {
-            if ui.button("选择视频…").clicked() {
-                self.video_file = rfd::FileDialog::new()
-                    .add_filter("视频文件", &["mp4", "mov", "mkv", "webm", "avi", "m4v"])
-                    .pick_file();
-            }
-            let selected_name = self.video_file.as_ref()
-                .and_then(|path| path.file_name())
-                .and_then(|name| name.to_str())
-                .unwrap_or("尚未选择视频");
-            ui.label(RichText::new(selected_name).color(MUTED));
-            if self.video_file.is_some() && ui.small_button("清空").clicked() {
-                self.video_file = None;
-            }
-            let selected_file = self.video_file.clone();
-            if ui.add_enabled(selected_file.is_some() && !self.selected_project_id.is_empty(), egui::Button::new("上传并添加片段")).clicked() {
-                if let Some(file) = selected_file {
-                    self.queue(Section::Video, "video_upload", ApiCall::VideoUpload { file });
-                }
-            }
-        });
-        self.draw_result(ui, "video_upload");
-        self.draw_result(ui, "video_clip_attach");
-        ui.add_space(10.0);
-        ui.separator();
-        ui.label(RichText::new("时间线预览").strong().color(ACCENT));
-        self.draw_timeline(ui);
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("片段编辑与导出").strong().color(ACCENT));
-        ui.horizontal(|ui| {
-            ui.label("片段 ID");
-            ui.add_sized([180.0, 26.0], egui::TextEdit::singleline(&mut self.clip_id));
-            ui.label("时间线缩放");
-            ui.add(egui::Slider::new(&mut self.timeline_zoom, 0.5..=3.0).step_by(0.1));
-            if ui.button("应用缩放").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_edit",
-                    ApiCall::VideoEdit {
-                        project_id: self.selected_project_id.clone(),
-                        edit: VideoEdit::Zoom {
-                            scale: self.timeline_zoom,
-                        },
-                    },
-                );
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("入点（毫秒）");
-            ui.add(egui::DragValue::new(&mut self.trim_start_ms).speed(100.0));
-            ui.label("出点（毫秒）");
-            ui.add(egui::DragValue::new(&mut self.trim_end_ms).speed(100.0));
-            if ui.button("裁切片段").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_edit",
-                    ApiCall::VideoEdit {
-                        project_id: self.selected_project_id.clone(),
-                        edit: VideoEdit::Trim {
-                            clip_id: self.clip_id.clone(),
-                            start_ms: self.trim_start_ms,
-                            end_ms: self.trim_end_ms,
-                        },
-                    },
-                );
-            }
-            ui.label("分割位置（毫秒）");
-            ui.add(egui::DragValue::new(&mut self.split_at_ms).speed(100.0));
-            if ui.button("分割").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_edit",
-                    ApiCall::VideoEdit {
-                        project_id: self.selected_project_id.clone(),
-                        edit: VideoEdit::Split {
-                            clip_id: self.clip_id.clone(),
-                            at_ms: self.split_at_ms,
-                        },
-                    },
-                );
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("移动到序号");
-            ui.add(egui::DragValue::new(&mut self.reorder_index).range(0..=10000));
-            if ui.button("调整顺序").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_edit",
-                    ApiCall::VideoEdit {
-                        project_id: self.selected_project_id.clone(),
-                        edit: VideoEdit::Reorder {
-                            clip_id: self.clip_id.clone(),
-                            to_index: self.reorder_index,
-                        },
-                    },
-                );
-            }
-            if ui.button("删除片段").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_edit",
-                    ApiCall::VideoEdit {
-                        project_id: self.selected_project_id.clone(),
-                        edit: VideoEdit::Delete {
-                            clip_id: self.clip_id.clone(),
-                        },
-                    },
-                );
-            }
-            ui.separator();
-            egui::ComboBox::from_id_salt("video_export_format")
-                .selected_text(self.export_format.clone())
-                .show_ui(ui, |ui| {
-                    for format in ["mp4", "webm"] {
-                        if ui
-                            .selectable_label(self.export_format == format, format)
-                            .clicked()
-                        {
-                            self.export_format = format.to_owned();
-                        }
-                    }
-                });
-            if ui.button("导出").clicked() {
-                self.queue(
-                    Section::Video,
-                    "video_export",
-                    ApiCall::VideoExport {
-                        project_id: self.selected_project_id.clone(),
-                        format: self.export_format.clone(),
-                    },
-                );
-            }
-        });
-        self.draw_result(ui, "video_edit");
-        self.draw_result(ui, "video_export");
-        self.draw_generated_assets(ui);
-        ui.label(RichText::new("导入使用 Core 管理的媒体引用。导出任务会在后台查询，完成后可另存到本地。").small().color(MUTED));
     }
 
     fn draw_timeline(&self, ui: &mut egui::Ui) {
@@ -2323,6 +2165,17 @@ impl StudioApp {
                             }
                         });
                         ui.collapsing(format!("{model} 能力配置（JSON）"), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("编辑请求格式");
+                                let selected = cap.edit_format.as_deref().unwrap_or("multipart（默认）");
+                                egui::ComboBox::from_id_salt(("edit-format", &model))
+                                    .selected_text(selected)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut cap.edit_format, None, "multipart（默认）");
+                                        ui.selectable_value(&mut cap.edit_format, Some("jsonImageUrlArray".to_owned()), "jsonImageUrlArray");
+                                        ui.selectable_value(&mut cap.edit_format, Some("formReferenceImages".to_owned()), "formReferenceImages");
+                                    });
+                            });
                             ui.label(RichText::new("sizeTable · 宽高比 → 规格 → 实际尺寸").color(MUTED));
                             let size_key = format!("{model}:sizeTable");
                             let size_json = self.model_size_tables.entry(model.clone()).or_insert_with(|| {
