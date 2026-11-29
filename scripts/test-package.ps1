@@ -36,7 +36,7 @@ function Invoke-Package {
         [string]$DesktopExe,
         [switch]$RequireLicense
     )
-    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:PackageScript,
+    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', $script:PackageScript,
         '-RepositoryRoot', $Repository, '-OutputDirectory', $OutputDirectory, '-PackageType', $PackageType)
     if ($ServerExe) { $arguments += @('-ServerExe', $ServerExe) }
     if ($DesktopExe) { $arguments += @('-DesktopExe', $DesktopExe) }
@@ -110,6 +110,7 @@ try {
     Write-FixtureText -Root $repo -RelativePath 'src/lib.rs' -Text "pub fn fixture() -> bool { true }`n"
     Write-FixtureText -Root $repo -RelativePath 'plain.txt' -Text "Not a PE executable.`n"
     Write-FixtureText -Root $repo -RelativePath 'LICENSE' -Text "Fixture license text.`n"
+    Write-FixtureText -Root $repo -RelativePath 'scripts/start-studio.ps1' -Text "# Synthetic launcher fixture`n"
     Invoke-LocalGit -Repository $repo -Arguments @('add', '--all') | Out-Null
     Invoke-LocalGit -Repository $repo -Arguments @('commit', '--quiet', '-m', 'fixture') | Out-Null
     Assert-True ((Invoke-LocalGit -Repository $repo -Arguments @('remote')).Trim().Length -eq 0) 'The isolated Git fixture unexpectedly has a remote.'
@@ -157,9 +158,15 @@ try {
 
     $binaryEntries = Read-ZipEntries -Path $binaryZip.FullName
     $binaryPrefix = [System.IO.Path]::GetFileNameWithoutExtension($binaryZip.Name)
-    foreach ($entryName in @('studio-server.exe', 'dsh-creative-studio.exe', 'run-studio-server.cmd', 'release-config.json', 'LICENSE')) {
+    foreach ($entryName in @('studio-server.exe', 'dsh-creative-studio.exe', 'run-studio-server.cmd', 'start-studio.ps1', 'start-studio.cmd', 'release-config.json', 'LICENSE')) {
         Assert-True ($binaryEntries.ContainsKey($binaryPrefix + '/' + $entryName)) ('Binary ZIP is missing ' + $entryName)
     }
+    $cmdText = [System.Text.Encoding]::ASCII.GetString($binaryEntries[$binaryPrefix + '/start-studio.cmd'])
+    Assert-True ([regex]::Matches($cmdText, '(?<!\r)\n').Count -eq 0) 'Windows launcher must use CRLF line endings.'
+    Assert-True ($cmdText.Contains('-ExecutionPolicy RemoteSigned')) 'Windows launcher must use a process-scoped RemoteSigned policy.'
+    Assert-True (-not $cmdText.Contains('-ExecutionPolicy Bypass')) 'Windows launcher must not bypass script execution policy.'
+    $psBytes = $binaryEntries[$binaryPrefix + '/start-studio.ps1']
+    Assert-True ($psBytes.Length -ge 3 -and $psBytes[0] -eq 0xef -and $psBytes[1] -eq 0xbb -and $psBytes[2] -eq 0xbf) 'Packaged launcher must carry a UTF-8 BOM for Windows PowerShell 5.1.'
     $sourceExeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $packagedExeHash = Get-BytesSha256 -Bytes $binaryEntries[$binaryPrefix + '/studio-server.exe']
     Assert-True ($packagedExeHash -ceq $sourceExeHash) 'Explicitly supplied executable was not packaged byte-for-byte.'

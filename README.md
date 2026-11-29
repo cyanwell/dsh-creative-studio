@@ -4,6 +4,15 @@ Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API�
 
 项目处于开发阶段。源码与契约测试不等于真实 provider、ComfyUI 或 FFmpeg 的端到端验证；当前不承诺可直接用于生产。
 
+## 最近更新（未发布）
+
+- 原生桌面端界面统一为简体中文。首页以 Core 中最近生成的图片/GIF 或视频封面作主视觉，按完成时间排序；没有历史时显示空态，不使用假作品占位，下方提供五个工作区入口。
+- Core 新增受保护的 Gallery 列表与缩略图路由。图片/GIF 封面为 PNG 首帧，视频封面由受限 FFmpeg 生成 JPEG；失败时返回错误，不伪造封面。
+- DSH Host bridge 新增 studio_gallery_recent，GIF 原件以文件附件传递，图片首帧预览单独作为 image attachment。
+- Windows x64 包提供 start-studio.cmd：检测/启动独立 Core 后打开桌面端，并将选定端口传给 GUI。桌面端关闭不会停止 Core。
+
+本轮验证：cargo test --workspace --locked --offline 全部通过（1 项依赖本机 FFmpeg 的测试被忽略）；DSH bridge 的 Node 测试 13/13 通过；插件包 dry-run 通过。真实 Sunburst provider、ComfyUI 工作流和 DSH 重载后的 live tools 尚未完成端到端验证。
+
 ## 功能
 
 - **图像**：通过 OpenAI-compatible profile 调用图像生成或参考图编辑。每个模型单独声明尺寸、质量、格式、GIF、编辑能力和可选请求扩展。Core 按该能力表校验输入。
@@ -11,7 +20,7 @@ Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API�
 - **GIF**：模型声明支持时，可在生成中指定 2–16 帧及每帧 20–2000 ms（10 ms 步进）。GIF 是生成能力，不是编辑格式。产物按 GIF 保存；目前工作台缩略预览仅显示首帧，需打开保存的 GIF 查看动画。
 - **提示词**：导入使用者本地的 Prompt Workbench 目录；支持解析、编译和可选文本模型扩写。仓库不包含角色、标签或风格数据库。
 - **ComfyUI**：连接用户配置的本机 ComfyUI 服务，查询状态、排队工作流和读取任务状态。输入使用 ComfyUI API-format 工作流；示例见下文。
-- **本地视频工作台**：创建项目、导入视频、排列片段、裁切、拆分、重排、删除、缩放时间线；配置 FFmpeg/ffprobe 后可排队导出 MP4 或 WebM。它是基础时间线操作，不是完整非线性剪辑器。FFmpeg 导出默认关闭，须在本地 video.json 明确启用。
+- **本地视频工作台**：创建项目、导入视频、排列片段、裁切、拆分、重排、删除、缩放时间线；配置 FFmpeg/ffprobe 后可排队导出 MP4 或 WebM。完成的导出会进入首页最近作品。它是基础时间线操作，不是完整非线性剪辑器。FFmpeg 导出默认关闭，须在本地 video.json 明确启用。
 - **可选 DSH pairing**：Host-only 插件可调用 Core 中同一组能力。DSH 不拥有或启动 Core，也不会把 provider key 暴露给 Agent。
 
 ## 运行
@@ -23,7 +32,7 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ~~~
 
-构建后在两个 PowerShell 窗口分别启动 Core 和桌面端：
+开发构建后可在两个 PowerShell 窗口分别启动 Core 和桌面端：
 
 ~~~powershell
 & "./target/x86_64-pc-windows-gnu/release/studio-server.exe"
@@ -35,7 +44,7 @@ cargo build --workspace --release --locked
 
 Core 默认只监听 127.0.0.1:47321；可用 CREATIVE_STUDIO_PORT 改端口。应用数据默认放在 %LOCALAPPDATA%/dsh-creative-studio；可用 CREATIVE_STUDIO_HOME 改数据目录。
 
-桌面端顶部的 API 是 Core 地址。默认端口不变时通常无需修改。Core 离线时，先启动 studio-server.exe；桌面端不会自动启动 Core。
+Windows x64 release ZIP 解压后，优先双击同目录的 start-studio.cmd。它会先检查所选端口是否为 Creative Studio Core；端口未占用且 Core 未运行时启动 studio-server.exe，等待就绪后再打开桌面端。关闭桌面端不会停止 Core。若启动失败，可运行 run-studio-server.cmd 查看服务输出。直接运行桌面 EXE 不会自动启动 Core。桌面 API 地址默认为 http://127.0.0.1:47321；启动器指定非默认端口时会同步该地址。
 
 ## 设置渠道
 
@@ -49,11 +58,11 @@ Core 默认只监听 127.0.0.1:47321；可用 CREATIVE_STUDIO_PORT 改端口。�
 
 ## 可选 DSH pairing
 
-安装并启用 [DSH Host 适配器](adapters/dsh-host-bridge)，把 `apiOrigin` 指向本地 Core（默认 `http://127.0.0.1:47321`）。启动 Core 后，在同一 Windows 账户下打开桌面端的 Profiles，点击 **Copy for DSH**。该操作只复制 Core 的普通配对令牌。把它粘贴到 DSH Host Credentials 中的 `CREATIVE_STUDIO_PAIRING_TOKEN`，随后清理剪贴板。
+将 [DSH Host 适配器](adapters/dsh-host-bridge)作为真实 bundle 安装到目标 profile 的 node_modules，并将包名加入 dsh.profile.bundles；宿主半首次安装或更新后需要重载 DSH 才会注册工具。把 apiOrigin 指向本地 Core（默认 http://127.0.0.1:47321）。启动 Core 后，在同一 Windows 账户下打开桌面端的 Profiles，点击 Copy for DSH。该操作只复制 Core 的普通配对令牌。把它粘贴到 DSH Host Credentials 中的 CREATIVE_STUDIO_PAIRING_TOKEN，随后清理剪贴板。
 
 管理员令牌由桌面端用于管理渠道。Provider key 只在 Studio Profiles 中配置，由 Core 保存。
 
-DSH 插件暴露 studio_status、studio_generate_image、studio_edit_image、studio_prompt、studio_comfyui、studio_video、studio_job_status。图像编辑只接收 DSH image attachment refs，不接收文件路径或 inline base64。图像生成、扩写和视频导出可能产生服务商费用或本机资源消耗，应由用户明确请求后再执行。
+DSH 插件暴露 studio_status、studio_generate_image、studio_edit_image、studio_prompt、studio_comfyui、studio_video、studio_gallery_recent、studio_job_status。最近作品工具返回 DSH 附件引用；GIF 动画原件使用 file attachment，首帧预览单独作为 image attachment。图像编辑只接收 DSH image attachment refs，不接收文件路径或 inline base64。图像生成、扩写和视频导出可能产生服务商费用或本机资源消耗，应由用户明确请求后再执行。
 
 ## ComfyUI 配置
 

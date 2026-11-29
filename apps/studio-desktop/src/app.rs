@@ -1,6 +1,6 @@
 use crate::api::{
     self, ApiCall, ApiClient, ApiError, ApiReply, ComfyAction, CredentialProvider, DEFAULT_ORIGIN,
-    ImageEditMetadata, ImageGenerationRequest, JobReceipt, Profile, ProfileUpdate, PromptCompileRequest,
+    GalleryItem, ImageEditMetadata, ImageGenerationRequest, JobReceipt, Profile, ProfileUpdate, PromptCompileRequest,
     PromptExpandRequest, PromptParseRequest, VideoEdit, VideoProjectCreateRequest,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
@@ -11,23 +11,33 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
+    process::Command,
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const BG: Color32 = Color32::from_rgb(20, 24, 21);
-const PANEL: Color32 = Color32::from_rgb(28, 34, 30);
-const PANEL_ALT: Color32 = Color32::from_rgb(35, 41, 36);
-const TEXT: Color32 = Color32::from_rgb(225, 230, 222);
-const MUTED: Color32 = Color32::from_rgb(151, 161, 151);
-const ACCENT: Color32 = Color32::from_rgb(151, 190, 112);
-const OK: Color32 = Color32::from_rgb(133, 194, 144);
-const WARN: Color32 = Color32::from_rgb(230, 174, 96);
-const ERR: Color32 = Color32::from_rgb(227, 109, 102);
+const BG: Color32 = Color32::from_rgb(15, 17, 16);
+const PANEL: Color32 = Color32::from_rgb(23, 26, 24);
+const PANEL_ALT: Color32 = Color32::from_rgb(34, 38, 35);
+const TEXT: Color32 = Color32::from_rgb(239, 238, 230);
+const MUTED: Color32 = Color32::from_rgb(159, 165, 157);
+const ACCENT: Color32 = Color32::from_rgb(218, 165, 112);
+const OK: Color32 = Color32::from_rgb(127, 194, 145);
+const WARN: Color32 = Color32::from_rgb(231, 177, 101);
+const ERR: Color32 = Color32::from_rgb(235, 116, 102);
 const CORE_API_TOKEN_PREFIX: &str = "studio_";
 const CORE_API_TOKEN_SUFFIX_LEN: usize = 32;
 
+fn api_origin_for_port(port: Option<&str>) -> String {
+    match port.and_then(|value| value.parse::<u16>().ok()).filter(|value| *value != 0) {
+        Some(port) => format!("http://127.0.0.1:{port}"),
+        None => DEFAULT_ORIGIN.to_owned(),
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
+    Home,
     CloudImage,
     PromptWorkbench,
     ComfyUi,
@@ -36,7 +46,8 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
+        Self::Home,
         Self::CloudImage,
         Self::PromptWorkbench,
         Self::ComfyUi,
@@ -46,21 +57,23 @@ impl Section {
 
     fn title(self) -> &'static str {
         match self {
-            Self::CloudImage => "Cloud Image",
-            Self::PromptWorkbench => "Prompt Workbench",
-            Self::ComfyUi => "Local ComfyUI",
-            Self::Video => "Video Editing",
-            Self::Profiles => "Profiles",
+            Self::Home => "创作首页",
+            Self::CloudImage => "云端生图",
+            Self::PromptWorkbench => "提示词工坊",
+            Self::ComfyUi => "本地丹房",
+            Self::Video => "视频剪辑",
+            Self::Profiles => "渠道设置",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::CloudImage => "Image generation and reference editing",
-            Self::PromptWorkbench => "Prompt catalogue, parsing and compilation",
-            Self::ComfyUi => "Studio-owned local engine and model state",
-            Self::Video => "Project timeline, edits and export jobs",
-            Self::Profiles => "Named endpoints and per-model capabilities",
+            Self::Home => "最近作品与创作入口",
+            Self::CloudImage => "生成图片或用参考图编辑",
+            Self::PromptWorkbench => "整理、解析并编译提示词",
+            Self::ComfyUi => "检查本地引擎与模型状态",
+            Self::Video => "视频项目、时间线和导出",
+            Self::Profiles => "渠道地址、模型能力与凭据",
         }
     }
 }
@@ -95,6 +108,12 @@ struct JobProgress {
     state: String,
     next_poll: Option<Instant>,
     poll_in_flight: bool,
+}
+
+struct GalleryEntry {
+    item: GalleryItem,
+    texture: Option<egui::TextureHandle>,
+    thumbnail_loading: bool,
 }
 
 struct GeneratedAsset {
@@ -157,6 +176,7 @@ pub struct StudioApp {
     results: HashMap<String, ResultView>,
     core_state: String,
     core_tone: Color32,
+    font_status: String,
     profiles: Vec<Profile>,
     selected_profile_id: String,
     profile_draft: Profile,
@@ -207,11 +227,18 @@ pub struct StudioApp {
     jobs: HashMap<String, JobProgress>,
     requested_assets: HashSet<String>,
     generated_assets: Vec<GeneratedAsset>,
+    gallery_items: Vec<GalleryEntry>,
+    gallery_selected: usize,
+    gallery_loading: bool,
+    gallery_thumbnail_requested: HashSet<String>,
+    gallery_open_after_download: HashSet<String>,
+    gallery_save_targets: HashMap<String, PathBuf>,
     save_status: String,
 }
 
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let font_status = load_system_cjk_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
         let credentials = Arc::new(VolatileCredentialStore::new());
         let worker_credentials: Arc<dyn CredentialProvider> = credentials.clone();
@@ -232,8 +259,8 @@ impl StudioApp {
             })
             .expect("API worker thread must start");
         let mut app = Self {
-            selected: Section::CloudImage,
-            api_origin: DEFAULT_ORIGIN.to_owned(),
+            selected: Section::Home,
+            api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
             pairing_feedback: None,
             credentials,
@@ -241,13 +268,14 @@ impl StudioApp {
             work_tx,
             result_rx,
             results: HashMap::new(),
-            core_state: "Unknown".to_owned(),
+            core_state: "正在检查 Core 连接".to_owned(),
             core_tone: WARN,
+            font_status,
             profiles: Vec::new(),
             selected_profile_id: String::new(),
             profile_draft: Profile {
                 id: "default".to_owned(),
-                label: "Default profile".to_owned(),
+                label: "默认渠道".to_owned(),
                 ..Profile::default()
             },
             new_model_id: String::new(),
@@ -297,6 +325,12 @@ impl StudioApp {
             jobs: HashMap::new(),
             requested_assets: HashSet::new(),
             generated_assets: Vec::new(),
+            gallery_items: Vec::new(),
+            gallery_selected: 0,
+            gallery_loading: false,
+            gallery_thumbnail_requested: HashSet::new(),
+            gallery_open_after_download: HashSet::new(),
+            gallery_save_targets: HashMap::new(),
             save_status: String::new(),
         };
         app.refresh_all();
@@ -312,7 +346,54 @@ impl StudioApp {
         });
     }
 
-    fn refresh_all(&self) {
+    fn queue_gallery_thumbnail(&mut self, index: usize) {
+        let Some(item) = self.gallery_items.get(index).map(|entry| entry.item.clone()) else { return; };
+        let key = format!("{}:{}", item.job_id, item.asset_id);
+        if self.gallery_items.get(index).is_some_and(|entry| entry.texture.is_some()) || !self.gallery_thumbnail_requested.insert(key.clone()) { return; }
+        if let Some(entry) = self.gallery_items.get_mut(index) { entry.thumbnail_loading = true; }
+        self.queue(
+            Section::Home,
+            &format!("gallery_thumbnail:{key}"),
+            ApiCall::GalleryThumbnail { job_id: item.job_id, asset_id: item.asset_id },
+        );
+    }
+
+    fn request_gallery_asset(&mut self, open: bool, destination: Option<PathBuf>) {
+        let Some(item) = self.gallery_items.get(self.gallery_selected).map(|entry| entry.item.clone()) else { return; };
+        let key = format!("{}:{}", item.job_id, item.asset_id);
+        if open { self.gallery_open_after_download.insert(key.clone()); }
+        if let Some(destination) = destination { self.gallery_save_targets.insert(key.clone(), destination); }
+        if let Some(path) = self.generated_assets.iter().find(|asset| asset.job_id == item.job_id && asset.asset_id == item.asset_id).map(|asset| asset.temp_path.clone()) {
+            self.finish_gallery_asset_actions(&key, &path);
+            return;
+        }
+        if self.requested_assets.insert(key.clone()) {
+            self.queue(
+                Section::Home,
+                &format!("asset_download:{key}"),
+                ApiCall::DownloadAsset { job_id: item.job_id, asset_id: item.asset_id },
+            );
+        }
+    }
+
+    fn finish_gallery_asset_actions(&mut self, key: &str, source: &PathBuf) {
+        if self.gallery_open_after_download.remove(key) {
+            if let Err(error) = open_asset_with_system(source) {
+                self.save_status = "无法在系统应用中打开该文件，请检查系统文件关联设置。".to_owned();
+            }
+        }
+        if let Some(destination) = self.gallery_save_targets.remove(key) {
+            self.queue(
+                Section::Home,
+                &format!("asset_save:{key}"),
+                ApiCall::SaveLocalAsset { source: source.clone(), destination },
+            );
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        self.gallery_loading = true;
+        self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
         self.queue(Section::CloudImage, "health", ApiCall::Health);
         self.queue(Section::Profiles, "capabilities", ApiCall::Capabilities);
         self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
@@ -370,8 +451,15 @@ impl StudioApp {
         match result.result {
             Err(error) => {
                 if label == "health" {
-                    self.core_state = error.message.clone();
+                    self.core_state = "Core 未连接".to_owned();
                     self.core_tone = ERR;
+                }
+                if label == "gallery_recent" { self.gallery_loading = false; }
+                if let Some(key) = label.strip_prefix("gallery_thumbnail:") {
+                    self.gallery_thumbnail_requested.remove(key);
+                    if let Some(entry) = self.gallery_items.iter_mut().find(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key) {
+                        entry.thumbnail_loading = false;
+                    }
                 }
                 if let Some(job_id) = label.strip_prefix("job_status:") {
                     if let Some(job) = self.jobs.get_mut(job_id) {
@@ -387,18 +475,57 @@ impl StudioApp {
                     self.comfy_history_next_poll = (self.comfy_history_polls_left > 0)
                         .then(|| Instant::now() + Duration::from_secs(3));
                 }
+                let status = friendly_api_error(&error);
+                let message = friendly_error_code(&error.code);
+                let code = error.code.clone();
+                let request_id = error.request_id.clone();
                 self.results.insert(
                     label,
                     ResultView {
                         tone: ERR,
-                        status: error.to_string(),
-                        body: None,
+                        status,
+                        body: Some(serde_json::json!({"error": {"code": code, "message": message, "requestId": request_id}})),
                     },
                 );
             }
             Ok(mut reply) => {
-                let (tone, status) = response_status(&reply);
+                let (mut tone, mut status) = response_status(&reply);
+                if label.starts_with("asset_save:") {
+                    self.save_status = if tone == ERR { "另存失败，查看下方错误详情" } else { "作品已另存" }.to_owned();
+                }
+                if label == "gallery_recent" {
+                    self.gallery_loading = false;
+                    if reply.http_status < 400 {
+                        if let Some(items) = decode_gallery_items(&reply.body) {
+                            self.gallery_items = items.into_iter().take(8)
+                                .map(|item| GalleryEntry { item, texture: None, thumbnail_loading: false }).collect();
+                            self.gallery_selected = 0;
+                            self.gallery_thumbnail_requested.clear();
+                            if !self.gallery_items.is_empty() { self.queue_gallery_thumbnail(0); }
+                        } else {
+                            tone = ERR;
+                            status = "Core 返回的最近作品列表格式无效。".to_owned();
+                        }
+                    }
+                }
+                if let Some(key) = label.strip_prefix("gallery_thumbnail:") {
+                    let is_selected = self.gallery_items.get(self.gallery_selected)
+                        .is_some_and(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key);
+                    let texture = if is_selected {
+                        reply.thumbnail_preview.take().map(|preview| {
+                            let image = egui::ColorImage::from_rgba_unmultiplied([preview.width, preview.height], &preview.rgba);
+                            ctx.load_texture(format!("gallery_{}", key.replace(':', "_")), image, egui::TextureOptions::LINEAR)
+                        })
+                    } else { None };
+                    let texture_loaded = texture.is_some();
+                    if let Some(entry) = self.gallery_items.iter_mut().find(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key) {
+                        entry.thumbnail_loading = false;
+                        entry.texture = texture;
+                    }
+                    if !is_selected || !texture_loaded { self.gallery_thumbnail_requested.remove(key); }
+                }
                 if tone == ERR {
+                    if let Some(key) = label.strip_prefix("gallery_thumbnail:") { self.gallery_thumbnail_requested.remove(key); }
                     if let Some(asset_key) = label.strip_prefix("asset_download:") {
                         self.requested_assets.remove(asset_key);
                     }
@@ -415,6 +542,8 @@ impl StudioApp {
                     self.accept_job_receipt(receipt);
                 }
                 if let Some(mut asset) = reply.downloaded_asset.take() {
+                    let asset_key = format!("{}:{}", asset.job_id, asset.asset_id);
+                    let source_path = asset.temp_path.clone();
                     let texture = asset.preview.take().map(|preview| {
                         let image = egui::ColorImage::from_rgba_unmultiplied(
                             [preview.width, preview.height],
@@ -426,16 +555,19 @@ impl StudioApp {
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    self.generated_assets.push(GeneratedAsset {
-                        job_id: asset.job_id,
-                        asset_id: asset.asset_id,
-                        media_type: asset.media_type,
-                        file_name: asset.file_name,
-                        temp_path: asset.temp_path,
-                        byte_len: asset.byte_len,
-                        is_gif: asset.is_gif,
-                        texture,
-                    });
+                    if !self.generated_assets.iter().any(|item| item.job_id == asset.job_id && item.asset_id == asset.asset_id) {
+                        self.generated_assets.push(GeneratedAsset {
+                            job_id: asset.job_id,
+                            asset_id: asset.asset_id,
+                            media_type: asset.media_type,
+                            file_name: asset.file_name,
+                            temp_path: asset.temp_path,
+                            byte_len: asset.byte_len,
+                            is_gif: asset.is_gif,
+                            texture,
+                        });
+                    }
+                    self.finish_gallery_asset_actions(&asset_key, &source_path);
                 }
                 if label == "comfy_generate" && reply.http_status < 400 {
                     if let Some(prompt_id) = api::response_data(&reply)
@@ -456,6 +588,10 @@ impl StudioApp {
                         .then(|| Instant::now() + Duration::from_secs(2));
                     if reply.http_status >= 400 || terminal || self.comfy_history_polls_left == 0 {
                         self.comfy_history_polls_left = 0;
+                    }
+                    if reply.http_status < 400 && matches!(state, "succeeded" | "completed") {
+                        self.gallery_loading = true;
+                        self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
                     }
                 }
                 if label == "video_upload" && reply.http_status < 400 {
@@ -488,13 +624,13 @@ impl StudioApp {
                 if label == "health" {
                     let data = api::response_data(&reply);
                     if reply.http_status >= 400 || data.get("error").is_some() {
-                        self.core_state = status.clone();
+                        self.core_state = "Core 已连接，但当前不可用".to_owned();
                         self.core_tone = ERR;
                     } else if let Some(ready) = data.get("ready").and_then(Value::as_bool) {
-                        self.core_state = if ready { "Ready" } else { "Not ready" }.to_owned();
+                        self.core_state = if ready { "Core 已就绪" } else { "Core 未就绪" }.to_owned();
                         self.core_tone = if ready { OK } else { WARN };
                     } else {
-                        self.core_state = "Online · readiness unknown".to_owned();
+                        self.core_state = "Core 在线 · 就绪状态未知".to_owned();
                         self.core_tone = WARN;
                     }
                 }
@@ -542,9 +678,10 @@ impl StudioApp {
             next_poll: None,
             poll_in_flight: false,
         });
-        job.state = receipt.state;
+        job.state = receipt.state.clone();
         job.poll_in_flight = false;
         job.next_poll = (!terminal).then(|| Instant::now() + Duration::from_secs(1));
+        let succeeded = matches!(receipt.state.to_ascii_lowercase().as_str(), "succeeded" | "completed");
         for artifact in receipt.artifacts {
             if artifact.asset_id.is_empty() {
                 continue;
@@ -560,6 +697,10 @@ impl StudioApp {
                     },
                 );
             }
+        }
+        if terminal && succeeded {
+            self.gallery_loading = true;
+            self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
         }
     }
 
@@ -579,7 +720,7 @@ impl StudioApp {
             .map(|p| format!("{} · {}", p.label, p.id))
             .unwrap_or_else(|| {
                 if self.selected_profile_id.is_empty() {
-                    "No profile loaded".to_owned()
+                    "尚未加载渠道".to_owned()
                 } else {
                     self.selected_profile_id.clone()
                 }
@@ -605,7 +746,7 @@ impl StudioApp {
                     }
                 }
                 if self.profiles.is_empty() {
-                    ui.label(RichText::new("Load profiles from Core first").color(MUTED));
+                    ui.label(RichText::new("请先从 Core 加载渠道").color(MUTED));
                 }
             });
     }
@@ -619,22 +760,22 @@ impl StudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("STUDIO").strong().color(ACCENT).size(15.0));
+                    ui.label(RichText::new("创作台").strong().color(ACCENT).size(15.0));
                     ui.separator();
-                    ui.label(RichText::new("API").color(MUTED));
+                    ui.label(RichText::new("Core 地址").color(MUTED));
                     ui.add_sized(
                         [255.0, 28.0],
-                        egui::TextEdit::singleline(&mut self.api_origin),
+                        egui::TextEdit::singleline(&mut self.api_origin).hint_text("http://127.0.0.1:47321"),
                     );
-                    ui.label(RichText::new("CORE API").color(MUTED));
+                    ui.label(RichText::new("Core 配对码").color(MUTED));
                     let token_field = egui::TextEdit::singleline(&mut self.pairing_token)
                         .password(true)
-                        .hint_text("memory override; keyring fallback")
+                        .hint_text("仅保存在内存；可从 Windows 凭据管理器读取")
                         .desired_width(210.0);
                     if ui.add(token_field).changed() {
                         self.credentials.set(&self.pairing_token);
                     }
-                    if ui.small_button("Clear").clicked() {
+                    if ui.small_button("清空").clicked() {
                         self.pairing_token.zeroize();
                         self.credentials.set("");
                     }
@@ -644,7 +785,7 @@ impl StudioApp {
                             .strong()
                             .color(self.core_tone),
                     );
-                    if ui.button("Refresh").clicked() {
+                    if ui.button("刷新").clicked() {
                         self.refresh_all();
                     }
                 });
@@ -662,7 +803,7 @@ impl StudioApp {
             )
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new("WORKBENCH").size(11.0).strong().color(MUTED));
+                ui.label(RichText::new("工作台").size(11.0).strong().color(MUTED));
                 ui.add_space(8.0);
                 for section in Section::ALL {
                     let selected = self.selected == section;
@@ -691,7 +832,7 @@ impl StudioApp {
                 }
                 ui.add_space(18.0);
                 ui.separator();
-                ui.label(RichText::new("CORE").size(11.0).strong().color(MUTED));
+                ui.label(RichText::new("Core 状态").size(11.0).strong().color(MUTED));
                 ui.add_space(5.0);
                 ui.label(RichText::new(&self.core_state).color(self.core_tone));
                 let mut job_rows: Vec<(String, String, bool, bool)> = self
@@ -709,14 +850,14 @@ impl StudioApp {
                 job_rows.sort_by(|a, b| a.0.cmp(&b.0));
                 if !job_rows.is_empty() {
                     ui.add_space(12.0);
-                    ui.label(RichText::new("IMAGE JOBS").size(11.0).strong().color(MUTED));
+                    ui.label(RichText::new("图片任务").size(11.0).strong().color(MUTED));
                     for (job_id, state, poll_in_flight, scheduled) in job_rows {
                         let short_id: String = job_id.chars().take(8).collect();
-                        ui.label(RichText::new(format!("{state} · {short_id}")).monospace().small().color(if is_terminal_job_state(&state) { OK } else { WARN }));
+                        ui.label(RichText::new(format!("{} · {short_id}", job_state_label(&state))).monospace().small().color(if is_terminal_job_state(&state) { OK } else { WARN }));
                         if !is_terminal_job_state(&state)
                             && !poll_in_flight
                             && !scheduled
-                            && ui.small_button("Poll now").clicked()
+                            && ui.small_button("立即查询").clicked()
                         {
                             if let Some(job) = self.jobs.get_mut(&job_id) {
                                 job.poll_in_flight = true;
@@ -731,16 +872,9 @@ impl StudioApp {
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("Provider credentials remain Core-owned.")
-                            .small()
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new("No DSH runtime dependency")
-                            .small()
-                            .color(MUTED),
-                    );
+                    ui.label(RichText::new("渠道凭据由 Core 管理。").small().color(MUTED));
+                    ui.label(RichText::new("不依赖 DSH 运行时").small().color(MUTED));
+                    ui.label(RichText::new(&self.font_status).small().color(if self.font_status.starts_with("未找到") { WARN } else { MUTED }));
                 });
             });
     }
@@ -765,7 +899,7 @@ impl StudioApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
-                                        RichText::new("Native · eframe/egui").color(ACCENT).small(),
+                                        RichText::new("原生 Rust · eframe/egui").color(ACCENT).small(),
                                     );
                                 },
                             );
@@ -774,6 +908,7 @@ impl StudioApp {
                         ui.separator();
                         ui.add_space(12.0);
                         match self.selected {
+                            Section::Home => self.draw_home(ui),
                             Section::CloudImage => self.draw_cloud_image(ui),
                             Section::PromptWorkbench => self.draw_prompt_workbench(ui),
                             Section::ComfyUi => self.draw_comfy(ui),
@@ -784,24 +919,201 @@ impl StudioApp {
             });
     }
 
+    fn draw_home(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("最近作品").color(TEXT));
+                ui.label(RichText::new("从 Core 获取的图片、GIF 与视频").color(MUTED));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!self.gallery_loading, egui::Button::new("刷新作品列表")).clicked() {
+                    self.gallery_loading = true;
+                    self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
+                }
+                ui.label(RichText::new(&self.core_state).strong().color(self.core_tone));
+            });
+        });
+        if self.core_tone == ERR {
+            egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, WARN)).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.label(RichText::new("Core 尚未连接。请在与此程序相同的目录中双击 start-studio.cmd 启动 Core。桌面端不会自动启动或管理 Core 的生命周期。").color(TEXT));
+            });
+            ui.add_space(8.0);
+        }
+        let width = ui.available_width().max(300.0);
+        let hero_size = Vec2::new(width, (width * 0.34).clamp(300.0, 420.0));
+        let (hero_rect, _) = ui.allocate_exact_size(hero_size, egui::Sense::hover());
+        let selected = self.gallery_items.get(self.gallery_selected);
+        let painter = ui.painter_at(hero_rect);
+        painter.rect_filled(hero_rect, egui::CornerRadius::same(8), Color32::from_rgb(21, 24, 23));
+        if let Some(texture) = selected.and_then(|entry| entry.texture.as_ref()) {
+            let image = texture.size_vec2();
+            let target_aspect = hero_rect.width() / hero_rect.height();
+            let image_aspect = image.x / image.y.max(1.0);
+            let uv = if image_aspect > target_aspect {
+                let crop = target_aspect / image_aspect;
+                egui::Rect::from_min_max(egui::pos2((1.0 - crop) * 0.5, 0.0), egui::pos2((1.0 + crop) * 0.5, 1.0))
+            } else {
+                let crop = image_aspect / target_aspect;
+                egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - crop) * 0.5), egui::pos2(1.0, (1.0 + crop) * 0.5))
+            };
+            painter.image(texture.id(), hero_rect, uv, Color32::WHITE);
+            let gradient_top = hero_rect.bottom() - hero_rect.height() * 0.58;
+            let strips = 18;
+            for index in 0..strips {
+                let t = (index + 1) as f32 / strips as f32;
+                let top = gradient_top + (hero_rect.bottom() - gradient_top) * index as f32 / strips as f32;
+                let bottom = gradient_top + (hero_rect.bottom() - gradient_top) * (index + 1) as f32 / strips as f32;
+                let alpha = (t * t * 232.0) as u8;
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(hero_rect.left(), top), egui::pos2(hero_rect.right(), bottom)), 0.0, Color32::from_rgba_unmultiplied(7, 9, 8, alpha));
+            }
+        } else {
+            painter.line_segment([hero_rect.left_top() + Vec2::new(30.0, 0.0), hero_rect.left_bottom() + Vec2::new(30.0, 0.0)], Stroke::new(1.0, Color32::from_rgb(60, 66, 60)));
+            painter.circle_stroke(hero_rect.center() - Vec2::new(0.0, 36.0), 24.0, Stroke::new(1.5, ACCENT));
+            painter.line_segment([hero_rect.center() - Vec2::new(8.0, 36.0), hero_rect.center() + Vec2::new(8.0, -36.0)], Stroke::new(1.0, ACCENT));
+            painter.line_segment([hero_rect.center() - Vec2::new(0.0, 44.0), hero_rect.center() - Vec2::new(0.0, 28.0)], Stroke::new(1.0, ACCENT));
+        }
+        let mut open_clicked = false;
+        let mut save_clicked = false;
+        let mut retry_clicked = false;
+        ui.allocate_ui_at_rect(hero_rect.shrink(26.0), |ui| {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                if let Some(entry) = selected {
+                    ui.horizontal(|ui| {
+                        if ui.button("在系统应用中打开").clicked() { open_clicked = true; }
+                        if ui.button("另存为…").clicked() { save_clicked = true; }
+                        if entry.thumbnail_loading { ui.label(RichText::new("正在加载预览…").small().color(TEXT)); }
+                        if entry.texture.is_none() && !entry.thumbnail_loading && !self.gallery_loading {
+                            if ui.small_button("重试缩略图").clicked() { retry_clicked = true; }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let dimensions = match (entry.item.width, entry.item.height) {
+                        (Some(width), Some(height)) => format!("{width} × {height}"),
+                        _ => String::from("尺寸未知"),
+                    };
+                    ui.label(RichText::new(format!("{}  ·  {}  ·  {}", media_type_label(&entry.item.media_type), dimensions, gallery_created_at(&entry.item.created_at))).small().color(Color32::from_gray(220)));
+                    ui.add_space(4.0);
+                    ui.heading(RichText::new(format!("{}  /  {}", short_id(&entry.item.job_id), short_id(&entry.item.asset_id))).size(20.0).strong().color(TEXT));
+                    if entry.item.media_type.to_ascii_lowercase().starts_with("video/") {
+                        ui.label(RichText::new("工作台不内置视频播放；打开后交由系统播放器处理。缩略图不可用时显示视频封面。").small().color(Color32::from_gray(220)));
+                    } else if entry.item.media_type.eq_ignore_ascii_case("image/gif") {
+                        ui.label(RichText::new("GIF 预览为首帧；原文件保持完整，可另存或在系统应用中打开。").small().color(Color32::from_gray(220)));
+                    }
+                } else {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.add_space(hero_rect.height() * 0.34);
+                        let gallery_failed = self.results.get("gallery_recent").is_some_and(|result| result.tone == ERR);
+                        let heading = if self.gallery_loading { "正在读取最近作品" } else if gallery_failed { "暂时无法读取最近作品" } else { "还没有最近作品" };
+                        let detail = if self.gallery_loading { "正在向 Core 请求作品列表。" } else if gallery_failed { "请检查 Core 连接与作品列表响应，然后重试。" } else { "目前还没有作品记录。完成一次生成后，最新作品会显示在这里。" };
+                        ui.heading(RichText::new(heading).color(TEXT));
+                        ui.label(RichText::new(detail).color(MUTED));
+
+                    });
+                }
+            });
+        });
+        if retry_clicked {
+            if let Some(key) = self.gallery_items.get(self.gallery_selected).map(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id)) {
+                self.gallery_thumbnail_requested.remove(&key);
+            }
+            if let Some(entry) = self.gallery_items.get_mut(self.gallery_selected) { entry.thumbnail_loading = false; }
+            self.queue_gallery_thumbnail(self.gallery_selected);
+        }
+        if open_clicked { self.request_gallery_asset(true, None); }
+        if save_clicked {
+            if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+                let file_name = format!("{}.{}", entry.item.asset_id, media_extension(&entry.item.media_type));
+                if let Some(destination) = rfd::FileDialog::new().set_file_name(file_name).save_file() {
+                    self.request_gallery_asset(false, Some(destination));
+                }
+            }
+        }
+        ui.add_space(12.0);
+        if !self.gallery_items.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("选择作品").strong().color(TEXT));
+                ui.label(RichText::new(format!("{} 项", self.gallery_items.len())).small().color(MUTED));
+            });
+            egui::ScrollArea::horizontal().id_salt("gallery_recent_items").max_height(72.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let items: Vec<_> = self.gallery_items.iter().enumerate().map(|(index, entry)| {
+                        (index, entry.item.asset_id.clone(), entry.item.media_type.clone(), entry.texture.clone())
+                    }).collect();
+                    for (index, asset_id, media_type, texture) in items {
+                        let selected = self.gallery_selected == index;
+                        let label = format!("{}  {}", media_type_label(&media_type), short_id(&asset_id));
+                        let button = egui::Button::new(RichText::new(label).color(if selected { TEXT } else { MUTED }))
+                            .fill(if selected { PANEL_ALT } else { PANEL })
+                            .stroke(Stroke::new(if selected { 1.0 } else { 0.0 }, if selected { ACCENT } else { Color32::TRANSPARENT }));
+                        let response = ui.add_sized([180.0, 48.0], button);
+                        if response.clicked() {
+                            if index != self.gallery_selected {
+                                self.gallery_thumbnail_requested.clear();
+                                for (entry_index, entry) in self.gallery_items.iter_mut().enumerate() {
+                                    if entry_index != index { entry.texture = None; entry.thumbnail_loading = false; }
+                                }
+                                self.gallery_selected = index;
+                                self.queue_gallery_thumbnail(index);
+                            }
+                        }
+                        if texture.is_some() { response.on_hover_text("缩略图已加载"); }
+                    }
+                });
+            });
+        }
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("工作区").strong().color(TEXT));
+            ui.label(RichText::new("选择一个入口继续创作").small().color(MUTED));
+        });
+        const ENTRIES: [(Section, &str, &str); 5] = [
+            (Section::CloudImage, "云端生图", "生成图片或编辑参考图"),
+            (Section::PromptWorkbench, "提示词工坊", "整理、解析、编译提示词"),
+            (Section::ComfyUi, "本地丹房", "检查本地 ComfyUI 状态"),
+            (Section::Video, "视频剪辑", "项目、时间线与导出"),
+            (Section::Profiles, "渠道设置", "模型能力与凭据管理"),
+        ];
+        egui::ScrollArea::horizontal().id_salt("studio_entry_cards").max_height(112.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (index, (section, title, subtitle)) in ENTRIES.iter().enumerate() {
+                    let text = format!("{:02}   {}
+{}", index + 1, title, subtitle);
+                    if ui.add_sized([216.0, 92.0], egui::Button::new(RichText::new(text).color(TEXT).strong())
+                        .fill(PANEL).stroke(Stroke::new(1.0, Color32::from_rgb(54, 59, 55)))).clicked() {
+                        self.selected = *section;
+                    }
+                }
+            });
+        });
+        if !self.save_status.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(&self.save_status).small().color(OK));
+        }
+        self.draw_result(ui, "gallery_recent");
+        if let Some((label, _)) = self.results.iter().find(|(label, result)| label.starts_with("gallery_thumbnail:") && result.tone == ERR) {
+            let label = label.clone();
+            self.draw_result(ui, &label);
+        }
+    }
+
     fn draw_cloud_image(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(self.image_mode == ImageMode::Generate, "Generate")
+                .selectable_label(self.image_mode == ImageMode::Generate, "生成")
                 .clicked()
             {
                 self.image_mode = ImageMode::Generate;
             }
             if ui
-                .selectable_label(self.image_mode == ImageMode::Edit, "Edit")
+                .selectable_label(self.image_mode == ImageMode::Edit, "编辑")
                 .clicked()
             {
                 self.image_mode = ImageMode::Edit;
             }
             ui.separator();
-            ui.label(RichText::new("Profile").color(MUTED));
+            ui.label(RichText::new("渠道").color(MUTED));
             self.profile_selector(ui, "image_profile");
-            ui.label(RichText::new("Model").color(MUTED));
+            ui.label(RichText::new("模型").color(MUTED));
             self.draw_image_model_selector(ui);
         });
         let profile = self.active_profile();
@@ -817,26 +1129,26 @@ impl StudioApp {
         ui.add_space(12.0);
         self.draw_size_capabilities(ui, self.image_mode == ImageMode::Generate);
         ui.add_space(12.0);
-        ui.label(RichText::new("Prompt").strong());
+        ui.label(RichText::new("提示词").strong());
         ui.add(
             egui::TextEdit::multiline(&mut self.image_prompt)
                 .desired_rows(6)
-                .hint_text("Describe the image request"),
+                .hint_text("描述想生成或编辑的内容"),
         );
         ui.add_space(12.0);
         if self.image_mode == ImageMode::Generate {
             ui.horizontal(|ui| {
-                ui.add_enabled(caps.gif_support, egui::Checkbox::new(&mut self.gif_mode, "GIF output"));
+                ui.add_enabled(caps.gif_support, egui::Checkbox::new(&mut self.gif_mode, "生成 GIF 动图"));
                 if self.gif_mode {
-                    ui.label("Frames");
+                    ui.label("帧数");
                     ui.add(egui::DragValue::new(&mut self.gif_frames).range(2..=16));
-                    ui.label("Duration ms");
+                    ui.label("单帧时长（毫秒）");
                     ui.add(
                         egui::Slider::new(&mut self.gif_duration, 20..=2000)
                             .step_by(10.0),
                     );
                 }
-                if ui.button("Generate image").clicked() {
+                if ui.button("生成图片").clicked() {
                     let size = self.current_size(&profile, &model);
                     let request = ImageGenerationRequest {
                         profile_id: self.selected_profile_id.clone(),
@@ -860,32 +1172,32 @@ impl StudioApp {
                     );
                 }
             });
-            ui.label(RichText::new("Core validates model size and GIF capability. A queued job is not a completed image.").small().color(MUTED));
+            ui.label(RichText::new("Core 会校验模型尺寸与 GIF 能力。任务排队不代表图片已完成。").small().color(MUTED));
             self.draw_result(ui, "image_generate");
         } else {
             ui.horizontal(|ui| {
-                if ui.button("Add reference images").clicked() {
+                if ui.button("添加参考图").clicked() {
                     if let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
                         .pick_files()
                     {
                         self.edit_files = files;
                     }
                 }
-                if ui.button("Clear references").clicked() {
+                if ui.button("清除参考图").clicked() {
                     self.edit_files.clear();
                 }
-                ui.label(RichText::new(format!("{} selected", self.edit_files.len())).color(MUTED));
+                ui.label(RichText::new(format!("已选择 {} 张", self.edit_files.len())).color(MUTED));
             });
             for path in &self.edit_files {
                 ui.label(
                     path.file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("reference image"),
+                        .unwrap_or("参考图"),
                 );
             }
             ui.horizontal(|ui| {
-                if ui.button("Edit image").clicked() {
+                if ui.button("编辑图片").clicked() {
                     let profile = self.active_profile();
                     let model_name = if self.image_model.is_empty() {
                         profile.model.clone()
@@ -913,7 +1225,7 @@ impl StudioApp {
                     );
                 }
             });
-            ui.label(RichText::new("Reference images are sent as multipart data; local paths are not displayed in request results.").small().color(MUTED));
+            ui.label(RichText::new("参考图会以多部分表单上传；请求结果不会显示本地路径。").small().color(MUTED));
             self.draw_result(ui, "image_edit");
         }
         self.draw_generated_assets(ui);
@@ -925,7 +1237,7 @@ impl StudioApp {
         if options.is_empty() {
             ui.add_sized(
                 [190.0, 26.0],
-                egui::TextEdit::singleline(&mut self.image_model).hint_text("model"),
+                egui::TextEdit::singleline(&mut self.image_model).hint_text("模型名称"),
             );
         } else {
             egui::ComboBox::from_id_salt("image_model")
@@ -1016,7 +1328,7 @@ impl StudioApp {
         let selected_quality = self.selected_quality(&profile, &model, &caps);
         let selected_format = self.selected_output_format(&profile, &model, &caps);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Size").color(MUTED));
+            ui.label(RichText::new("尺寸").color(MUTED));
             if !ratios.is_empty() {
                 egui::ComboBox::from_id_salt("image_ratio")
                     .selected_text(&self.image_ratio)
@@ -1033,7 +1345,7 @@ impl StudioApp {
                     self.image_tier = tiers.keys().next().cloned().unwrap_or_default();
                 }
                 egui::ComboBox::from_id_salt("image_tier")
-                    .selected_text(if self.image_tier.is_empty() { "No tier".into() } else { self.image_tier.clone() })
+                    .selected_text(if self.image_tier.is_empty() { "无规格".into() } else { self.image_tier.clone() })
                     .show_ui(ui, |ui| {
                         for tier in tiers.keys() {
                             if ui.selectable_label(self.image_tier == *tier, tier).clicked() {
@@ -1047,7 +1359,7 @@ impl StudioApp {
                 ui.label(RichText::new(&self.image_size).monospace().color(ACCENT));
             } else if !caps.sizes.is_empty() {
                 egui::ComboBox::from_id_salt("image_size")
-                    .selected_text(if self.use_custom_size { "Custom".into() } else if self.image_size.is_empty() { caps.sizes[0].clone() } else { self.image_size.clone() })
+                    .selected_text(if self.use_custom_size { "自定义".into() } else if self.image_size.is_empty() { caps.sizes[0].clone() } else { self.image_size.clone() })
                     .show_ui(ui, |ui| {
                         for size in &caps.sizes {
                             if ui.selectable_label(!self.use_custom_size && self.image_size == *size, size).clicked() {
@@ -1057,26 +1369,26 @@ impl StudioApp {
                         }
                     });
             } else {
-                ui.label(RichText::new("No advertised sizes").color(WARN));
+                ui.label(RichText::new("渠道未声明可用尺寸").color(WARN));
             }
             if caps.supports_custom_size {
-                ui.checkbox(&mut self.use_custom_size, "Custom");
+                ui.checkbox(&mut self.use_custom_size, "自定义");
             }
             if self.use_custom_size {
                 ui.add(egui::DragValue::new(&mut self.custom_width).range(1..=16384).prefix("W "));
                 ui.add(egui::DragValue::new(&mut self.custom_height).range(1..=16384).prefix("H "));
                 ui.label(RichText::new(format!("{}x{}", self.custom_width, self.custom_height)).monospace().color(ACCENT));
             }
-            ui.label(RichText::new("Quality").color(MUTED));
+            ui.label(RichText::new("质量").color(MUTED));
             if caps.qualities.is_empty() {
                 ui.add_sized(
                     [120.0, 26.0],
                     egui::TextEdit::singleline(&mut self.image_quality)
-                        .hint_text(selected_quality.as_deref().map(|v| format!("Provider default · {v}")).unwrap_or_else(|| "Provider default".into())),
+                        .hint_text(selected_quality.as_deref().map(|v| format!("渠道默认 · {v}")).unwrap_or_else(|| "渠道默认".into())),
                 );
             } else {
                 egui::ComboBox::from_id_salt("image_quality")
-                    .selected_text(selected_quality.as_deref().unwrap_or("Provider default"))
+                    .selected_text(selected_quality.as_deref().unwrap_or("渠道默认"))
                     .show_ui(ui, |ui| {
                         for quality in &caps.qualities {
                             if ui.selectable_label(self.image_quality == *quality, quality).clicked() {
@@ -1085,16 +1397,16 @@ impl StudioApp {
                         }
                     });
             }
-            ui.label(RichText::new("Format").color(MUTED));
+            ui.label(RichText::new("格式").color(MUTED));
             if caps.output_formats.is_empty() {
                 ui.add_sized(
                     [110.0, 26.0],
                     egui::TextEdit::singleline(&mut self.image_format)
-                        .hint_text(selected_format.as_deref().map(|v| format!("Provider default · {v}")).unwrap_or_else(|| "Provider default".into())),
+                        .hint_text(selected_format.as_deref().map(|v| format!("渠道默认 · {v}")).unwrap_or_else(|| "渠道默认".into())),
                 );
             } else {
                 egui::ComboBox::from_id_salt("image_format")
-                    .selected_text(selected_format.as_deref().unwrap_or("Provider default"))
+                    .selected_text(selected_format.as_deref().unwrap_or("渠道默认"))
                     .show_ui(ui, |ui| {
                         for format in &caps.output_formats {
                             if ui.selectable_label(self.image_format == *format, format).clicked() {
@@ -1104,20 +1416,20 @@ impl StudioApp {
                     });
             }
             if include_gif && !caps.gif_support {
-                ui.label(RichText::new("GIF unavailable").color(WARN));
+                ui.label(RichText::new("当前模型不支持 GIF").color(WARN));
             }
             if self.image_mode == ImageMode::Edit && !caps.edit_support {
-                ui.label(RichText::new("Edit not advertised for this model").color(WARN));
+                ui.label(RichText::new("当前模型未声明支持编辑").color(WARN));
             }
         });
         if self.use_custom_size {
-            ui.label(RichText::new("Custom dimensions are sent literally; Core validates the selected model capability.").small().color(MUTED));
+            ui.label(RichText::new("自定义尺寸会按原值发送，并由 Core 根据模型能力校验。").small().color(MUTED));
         }
     }
 
     fn draw_prompt_workbench(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Import catalogue folder").clicked() {
+            if ui.button("选择提示词目录").clicked() {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                     self.prompt_folder = Some(folder);
                 }
@@ -1128,18 +1440,18 @@ impl StudioApp {
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
-                        .unwrap_or("No folder selected"),
+                        .unwrap_or("未选择目录"),
                 )
                 .color(MUTED),
             );
-            if ui.button("Refresh catalogue").clicked() {
+            if ui.button("刷新提示词库").clicked() {
                 self.queue(
                     Section::PromptWorkbench,
                     "prompt_catalog",
                     ApiCall::PromptCatalog,
                 );
             }
-            if ui.button("Import").clicked() {
+            if ui.button("导入").clicked() {
                 if let Some(folder) = &self.prompt_folder {
                     self.queue(
                         Section::PromptWorkbench,
@@ -1150,19 +1462,19 @@ impl StudioApp {
                     );
                 }
             }
-            ui.checkbox(&mut self.prompt_show_nsfw, "Show NSFW matches");
+            ui.checkbox(&mut self.prompt_show_nsfw, "显示 NSFW 匹配项");
         });
         self.draw_result(ui, "prompt_catalog");
         self.draw_result(ui, "prompt_import");
         ui.add_space(10.0);
-        ui.label(RichText::new("Prompt draft").strong());
+        ui.label(RichText::new("提示词草稿").strong());
         ui.add(
             egui::TextEdit::multiline(&mut self.prompt_text)
                 .desired_rows(8)
-                .hint_text("Enter tags or a prompt draft"),
+                .hint_text("输入标签或提示词草稿"),
         );
         ui.horizontal(|ui| {
-            if ui.button("Parse tags").clicked() {
+            if ui.button("解析标签").clicked() {
                 self.queue(
                     Section::PromptWorkbench,
                     "prompt_parse",
@@ -1179,8 +1491,8 @@ impl StudioApp {
             {
                 ui.checkbox(&mut self.compile_formats[idx], *name);
             }
-            ui.checkbox(&mut self.include_negative, "Include negative");
-            if ui.button("Compile").clicked() {
+            ui.checkbox(&mut self.include_negative, "包含负面提示词");
+            if ui.button("编译").clicked() {
                 let formats = ["moss", "wai", "pony", "animagine", "krea"]
                     .iter()
                     .zip(self.compile_formats.iter())
@@ -1202,17 +1514,17 @@ impl StudioApp {
             let profile = self.active_profile();
             ui.label(
                 RichText::new(format!(
-                    "Text model: {}",
+                    "文本模型：{}",
                     profile
                         .text_model
                         .as_deref()
                         .filter(|value| !value.trim().is_empty())
-                        .unwrap_or("provider default")
+                        .unwrap_or("渠道默认")
                 ))
                 .color(MUTED),
             );
-            ui.checkbox(&mut self.expand_nsfw, "NSFW expansion");
-            if ui.button("Expand with text model").clicked() {
+            ui.checkbox(&mut self.expand_nsfw, "扩展 NSFW 内容");
+            if ui.button("使用文本模型扩写").clicked() {
                 self.queue(
                     Section::PromptWorkbench,
                     "prompt_expand",
@@ -1225,7 +1537,7 @@ impl StudioApp {
                 );
             }
         });
-        ui.label(RichText::new("Expansion calls the Core-selected text model; template fallback is reported by Core.").small().color(MUTED));
+        ui.label(RichText::new("扩写使用 Core 选择的文本模型；使用模板回退时会由 Core 返回说明。").small().color(MUTED));
         self.draw_result(ui, "prompt_parse");
         self.draw_result(ui, "prompt_compile");
         self.draw_result(ui, "prompt_expand");
@@ -1233,14 +1545,14 @@ impl StudioApp {
 
     fn draw_comfy(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Refresh status").clicked() {
+            if ui.button("刷新状态").clicked() {
                 self.queue(Section::ComfyUi, "comfy_status", ApiCall::ComfyStatus);
             }
             ui.separator();
             for (label, action) in [
-                ("Start", ComfyAction::Start),
-                ("Idle", ComfyAction::Idle),
-                ("Stop", ComfyAction::Stop),
+                ("启动", ComfyAction::Start),
+                ("静息", ComfyAction::Idle),
+                ("停止", ComfyAction::Stop),
             ] {
                 if ui.button(label).clicked() {
                     self.queue(
@@ -1250,7 +1562,7 @@ impl StudioApp {
                     );
                 }
             }
-            if ui.button("Model / capability state").clicked() {
+            if ui.button("模型与能力状态").clicked() {
                 self.queue(Section::Profiles, "capabilities", ApiCall::Capabilities);
             }
         });
@@ -1258,13 +1570,13 @@ impl StudioApp {
         self.draw_result(ui, "comfy_action");
         self.draw_result(ui, "capabilities");
         ui.add_space(14.0);
-        ui.label(RichText::new("Local generation").strong());
+        ui.label(RichText::new("本地生成").strong());
         ui.add(
             egui::TextEdit::multiline(&mut self.comfy_prompt)
                 .desired_rows(5)
-                .hint_text("Prompt for the configured ComfyUI workflow"),
+                .hint_text("输入 ComfyUI 工作流提示词"),
         );
-        if ui.button("Queue ComfyUI generation").clicked() {
+        if ui.button("提交本地生成任务").clicked() {
             self.queue(
                 Section::ComfyUi,
                 "comfy_generate",
@@ -1276,14 +1588,14 @@ impl StudioApp {
         }
         self.draw_result(ui, "comfy_generate");
         ui.horizontal(|ui| {
-            ui.label("Prompt ID");
+            ui.label("提示词任务 ID");
             ui.add_sized([310.0, 26.0], egui::TextEdit::singleline(&mut self.comfy_prompt_id));
-            if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("Check history")).clicked() {
+            if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("查询任务历史")).clicked() {
                 self.comfy_history_polls_left = 1;
                 self.comfy_history_next_poll = Some(Instant::now());
             }
             if self.comfy_history_in_flight {
-                ui.label(RichText::new("Polling").color(WARN));
+                ui.label(RichText::new("正在查询").color(WARN));
             }
         });
         self.draw_result(ui, "comfy_history");
@@ -1291,16 +1603,16 @@ impl StudioApp {
 
     fn draw_video(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Refresh projects").clicked() {
+            if ui.button("刷新项目").clicked() {
                 self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
             }
             ui.separator();
             ui.add_sized(
                 [220.0, 28.0],
                 egui::TextEdit::singleline(&mut self.new_project_name)
-                    .hint_text("New project name"),
+                    .hint_text("输入项目名称"),
             );
-            if ui.button("Create project").clicked() {
+            if ui.button("新建项目").clicked() {
                 self.queue(
                     Section::Video,
                     "video_create",
@@ -1314,14 +1626,14 @@ impl StudioApp {
         self.draw_result(ui, "video_create");
         let projects = project_rows(&self.video_projects);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Project").color(MUTED));
+            ui.label(RichText::new("项目").color(MUTED));
             egui::ComboBox::from_id_salt("video_project")
                 .selected_text(
                     projects
                         .iter()
                         .find(|(id, _)| *id == self.selected_project_id)
                         .map(|(_, name)| name.clone())
-                        .unwrap_or_else(|| "No project loaded".to_owned()),
+                        .unwrap_or_else(|| "尚未加载项目".to_owned()),
                 )
                 .show_ui(ui, |ui| {
                     for (id, name) in &projects {
@@ -1343,21 +1655,21 @@ impl StudioApp {
             );
         });
         ui.horizontal(|ui| {
-            if ui.button("Choose video…").clicked() {
+            if ui.button("选择视频…").clicked() {
                 self.video_file = rfd::FileDialog::new()
-                    .add_filter("Video files", &["mp4", "mov", "mkv", "webm", "avi", "m4v"])
+                    .add_filter("视频文件", &["mp4", "mov", "mkv", "webm", "avi", "m4v"])
                     .pick_file();
             }
             let selected_name = self.video_file.as_ref()
                 .and_then(|path| path.file_name())
                 .and_then(|name| name.to_str())
-                .unwrap_or("No video selected");
+                .unwrap_or("尚未选择视频");
             ui.label(RichText::new(selected_name).color(MUTED));
-            if self.video_file.is_some() && ui.small_button("Clear").clicked() {
+            if self.video_file.is_some() && ui.small_button("清空").clicked() {
                 self.video_file = None;
             }
             let selected_file = self.video_file.clone();
-            if ui.add_enabled(selected_file.is_some() && !self.selected_project_id.is_empty(), egui::Button::new("Upload & attach clip")).clicked() {
+            if ui.add_enabled(selected_file.is_some() && !self.selected_project_id.is_empty(), egui::Button::new("上传并添加片段")).clicked() {
                 if let Some(file) = selected_file {
                     self.queue(Section::Video, "video_upload", ApiCall::VideoUpload { file });
                 }
@@ -1369,13 +1681,13 @@ impl StudioApp {
         self.draw_timeline(ui);
         ui.add_space(12.0);
         ui.separator();
-        ui.label(RichText::new("Clip operations").strong());
+        ui.label(RichText::new("片段操作").strong());
         ui.horizontal(|ui| {
-            ui.label("Clip ID");
+            ui.label("片段 ID");
             ui.add_sized([180.0, 26.0], egui::TextEdit::singleline(&mut self.clip_id));
-            ui.label("Timeline zoom");
+            ui.label("时间线缩放");
             ui.add(egui::Slider::new(&mut self.timeline_zoom, 0.5..=3.0).step_by(0.1));
-            if ui.button("Set zoom").clicked() {
+            if ui.button("应用缩放").clicked() {
                 self.queue(
                     Section::Video,
                     "video_edit",
@@ -1389,11 +1701,11 @@ impl StudioApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Trim in ms");
+            ui.label("入点（毫秒）");
             ui.add(egui::DragValue::new(&mut self.trim_start_ms).speed(100.0));
-            ui.label("Trim out ms");
+            ui.label("出点（毫秒）");
             ui.add(egui::DragValue::new(&mut self.trim_end_ms).speed(100.0));
-            if ui.button("Trim clip").clicked() {
+            if ui.button("裁切片段").clicked() {
                 self.queue(
                     Section::Video,
                     "video_edit",
@@ -1407,9 +1719,9 @@ impl StudioApp {
                     },
                 );
             }
-            ui.label("Split at ms");
+            ui.label("分割位置（毫秒）");
             ui.add(egui::DragValue::new(&mut self.split_at_ms).speed(100.0));
-            if ui.button("Split").clicked() {
+            if ui.button("分割").clicked() {
                 self.queue(
                     Section::Video,
                     "video_edit",
@@ -1424,9 +1736,9 @@ impl StudioApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Move to index");
+            ui.label("移动到序号");
             ui.add(egui::DragValue::new(&mut self.reorder_index).range(0..=10000));
-            if ui.button("Reorder").clicked() {
+            if ui.button("调整顺序").clicked() {
                 self.queue(
                     Section::Video,
                     "video_edit",
@@ -1439,7 +1751,7 @@ impl StudioApp {
                     },
                 );
             }
-            if ui.button("Delete clip").clicked() {
+            if ui.button("删除片段").clicked() {
                 self.queue(
                     Section::Video,
                     "video_edit",
@@ -1464,7 +1776,7 @@ impl StudioApp {
                         }
                     }
                 });
-            if ui.button("Export").clicked() {
+            if ui.button("导出").clicked() {
                 self.queue(
                     Section::Video,
                     "video_export",
@@ -1478,21 +1790,21 @@ impl StudioApp {
         self.draw_result(ui, "video_edit");
         self.draw_result(ui, "video_export");
         self.draw_generated_assets(ui);
-        ui.label(RichText::new("Imports use a Core-managed media reference. Export jobs are polled and their finished file can be saved locally.").small().color(MUTED));
+        ui.label(RichText::new("导入使用 Core 管理的媒体引用。导出任务会在后台查询，完成后可另存到本地。").small().color(MUTED));
     }
 
     fn draw_timeline(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("TIMELINE").strong().color(MUTED));
+            ui.label(RichText::new("时间线").strong().color(MUTED));
             ui.label(
-                RichText::new(format!("zoom {:.1}x", self.timeline_zoom))
+                RichText::new(format!("缩放 {:.1} 倍", self.timeline_zoom))
                     .small()
                     .color(MUTED),
             );
         });
         let clips = selected_project_clips(&self.video_projects, &self.selected_project_id);
         if clips.is_empty() {
-            ui.label(RichText::new("No clip timeline returned by Core.").color(WARN));
+            ui.label(RichText::new("Core 尚未返回片段时间线。").color(WARN));
             return;
         }
         egui::ScrollArea::horizontal()
@@ -1533,16 +1845,16 @@ impl StudioApp {
 
     fn draw_dsh_pairing(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Copy for DSH").on_hover_text("Copy the Core API pairing token").clicked() {
+            if ui.button("复制给 DSH").on_hover_text("复制 Core API 配对码").clicked() {
                 let mut pairing_token = windows_studio_token("core-api-token")
                     .map(|mut token| std::mem::take(&mut *token))
                     .unwrap_or_default();
                 self.pairing_feedback = Some(match take_core_api_pairing_token(&mut pairing_token) {
                     Some(token) => {
                         ui.ctx().copy_text(token.to_string());
-                        "Copied. Paste into DSH Host Credentials, then clear the clipboard."
+                        "已复制。请粘贴到 DSH 主机凭据，然后清空剪贴板。"
                     }
-                    None => "Start Studio Core under this Windows account first.",
+                    None => "请先用当前 Windows 账户启动 Studio Core。",
                 });
             }
             if let Some(feedback) = self.pairing_feedback {
@@ -1556,10 +1868,10 @@ impl StudioApp {
     fn draw_profiles(&mut self, ui: &mut egui::Ui) {
         self.draw_dsh_pairing(ui);
         ui.horizontal(|ui| {
-            if ui.button("Load profiles").clicked() {
+            if ui.button("加载渠道").clicked() {
                 self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
             }
-            if ui.button("New profile").clicked() {
+            if ui.button("新建渠道").clicked() {
                 self.profile_draft = Profile {
                     id: "new-profile".to_owned(),
                     label: String::new(),
@@ -1575,7 +1887,7 @@ impl StudioApp {
                 self.invalid_model_json.clear();
             }
             ui.label(
-                RichText::new("Core API credentials stay in the desktop HTTP runtime; provider keys are stored by Core.")
+                RichText::new("Core API 配对码仅供桌面端运行时使用；服务商密钥由 Core 保存。")
                     .color(MUTED),
             );
         });
@@ -1583,7 +1895,7 @@ impl StudioApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_min_width(245.0);
-                ui.label(RichText::new("SAVED PROFILES").strong().color(MUTED));
+                ui.label(RichText::new("已保存渠道").strong().color(MUTED));
                 ui.separator();
                 for profile in &self.profiles {
                     let label = if profile.label.is_empty() {
@@ -1613,7 +1925,7 @@ impl StudioApp {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("PROFILE METADATA").strong().color(MUTED));
+                ui.label(RichText::new("渠道信息").strong().color(MUTED));
                 ui.horizontal(|ui| {
                     ui.label("ID");
                     ui.add_sized(
@@ -1622,22 +1934,22 @@ impl StudioApp {
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Name");
+                    ui.label("名称");
                     ui.add_sized(
                         [340.0, 26.0],
                         egui::TextEdit::singleline(&mut self.profile_draft.label),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Provider");
+                    ui.label("服务商");
                     ui.add_sized(
                         [340.0, 26.0],
                         egui::TextEdit::singleline(&mut self.profile_draft.provider)
-                            .hint_text("OpenAI-compatible"),
+                            .hint_text("OpenAI 兼容"),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Endpoint");
+                    ui.label("服务地址");
                     ui.add_sized(
                         [480.0, 26.0],
                         egui::TextEdit::singleline(&mut self.profile_draft.base_url)
@@ -1645,14 +1957,14 @@ impl StudioApp {
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Image model");
+                    ui.label("图片模型");
                     ui.add_sized(
                         [280.0, 26.0],
                         egui::TextEdit::singleline(&mut self.profile_draft.model),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Text model");
+                    ui.label("文本模型");
                     ui.add_sized(
                         [280.0, 26.0],
                         egui::TextEdit::singleline(
@@ -1668,28 +1980,28 @@ impl StudioApp {
                     .credential_configured
                     .map(|v| {
                         if v {
-                            "Configured in Core"
+                            "已在 Core 中配置"
                         } else {
-                            "Not configured in Core"
+                            "尚未在 Core 中配置"
                         }
                     })
-                    .unwrap_or("Unknown");
+                    .unwrap_or("未知");
                 ui.horizontal(|ui| {
-                    ui.label("Provider key");
+                    ui.label("服务商密钥");
                     ui.add_sized(
                         [320.0, 26.0],
                         egui::TextEdit::singleline(&mut self.provider_credential)
                             .password(true)
-                            .hint_text("enter new key; never returned by Core"),
+                            .hint_text("输入新密钥；Core 不会回传已保存密钥"),
                     );
-                    if ui.button("Store key").clicked() {
+                    if ui.button("保存密钥").clicked() {
                         let id = self.profile_draft.id.trim().to_owned();
                         let credential = Zeroizing::new(std::mem::take(&mut self.provider_credential));
                         if !id.is_empty() && !credential.trim().is_empty() {
                             self.queue(Section::Profiles, "provider_credential_save", ApiCall::SaveProfileCredential { id, credential });
                         }
                     }
-                    if ui.add_enabled(self.profile_draft.credential_configured == Some(true), egui::Button::new("Clear key")).clicked() {
+                    if ui.add_enabled(self.profile_draft.credential_configured == Some(true), egui::Button::new("清除密钥")).clicked() {
                         let id = self.profile_draft.id.trim().to_owned();
                         if !id.is_empty() {
                             self.queue(Section::Profiles, "provider_credential_clear", ApiCall::ClearProfileCredential { id });
@@ -1705,7 +2017,7 @@ impl StudioApp {
                 self.draw_result(ui, "provider_credential_clear");
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new("PER-MODEL CAPABILITY TABLE")
+                    RichText::new("按模型配置能力")
                         .strong()
                         .color(MUTED),
                 );
@@ -1725,7 +2037,7 @@ impl StudioApp {
                             ui.add_sized(
                                 [220.0, 24.0],
                                 egui::TextEdit::singleline(sizes)
-                                    .hint_text("sizes, comma-separated"),
+                                    .hint_text("尺寸，使用逗号分隔"),
                             );
                             cap.sizes = split_list(sizes);
                             let qualities = self
@@ -1734,7 +2046,7 @@ impl StudioApp {
                                 .or_insert_with(|| cap.qualities.join(", "));
                             ui.add_sized(
                                 [150.0, 24.0],
-                                egui::TextEdit::singleline(qualities).hint_text("qualities"),
+                                egui::TextEdit::singleline(qualities).hint_text("质量选项"),
                             );
                             cap.qualities = split_list(qualities);
                             let formats = self
@@ -1743,18 +2055,18 @@ impl StudioApp {
                                 .or_insert_with(|| cap.output_formats.join(", "));
                             ui.add_sized(
                                 [140.0, 24.0],
-                                egui::TextEdit::singleline(formats).hint_text("formats"),
+                                egui::TextEdit::singleline(formats).hint_text("输出格式"),
                             );
                             cap.output_formats = split_list(formats);
-                            ui.checkbox(&mut cap.supports_custom_size, "Custom size");
-                            ui.checkbox(&mut cap.gif_support, "GIF");
-                            ui.checkbox(&mut cap.edit_support, "Edit");
-                            if ui.small_button("Remove").clicked() {
+                            ui.checkbox(&mut cap.supports_custom_size, "自定义尺寸");
+                            ui.checkbox(&mut cap.gif_support, "GIF 动图");
+                            ui.checkbox(&mut cap.edit_support, "编辑");
+                            if ui.small_button("移除").clicked() {
                                 remove.push(model.clone());
                             }
                         });
-                        ui.collapsing(format!("{model} JSON capabilities"), |ui| {
-                            ui.label(RichText::new("sizeTable · aspect ratio → tier → literal size").color(MUTED));
+                        ui.collapsing(format!("{model} 能力配置（JSON）"), |ui| {
+                            ui.label(RichText::new("sizeTable · 宽高比 → 规格 → 实际尺寸").color(MUTED));
                             let size_key = format!("{model}:sizeTable");
                             let size_json = self.model_size_tables.entry(model.clone()).or_insert_with(|| {
                                 serde_json::to_string_pretty(&cap.size_table).unwrap_or_else(|_| "{}".to_owned())
@@ -1772,10 +2084,10 @@ impl StudioApp {
                                 }
                                 Err(_) => {
                                     self.invalid_model_json.insert(size_key);
-                                    ui.colored_label(ERR, "Invalid sizeTable JSON");
+                                    ui.colored_label(ERR, "sizeTable JSON 格式错误");
                                 }
                             }
-                            ui.label(RichText::new("extraBody · JSON passed through for Core validation").color(MUTED));
+                            ui.label(RichText::new("extraBody · JSON 原样交由 Core 校验").color(MUTED));
                             let extra_key = format!("{model}:extraBody");
                             let extra_json = self.model_extra_bodies.entry(model.clone()).or_insert_with(|| {
                                 cap.extra_body.as_ref().map(|value| serde_json::to_string_pretty(value).unwrap_or_default()).unwrap_or_default()
@@ -1784,7 +2096,7 @@ impl StudioApp {
                                 egui::TextEdit::multiline(extra_json)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_rows(4)
-                                    .hint_text("optional JSON object"),
+                                    .hint_text("可选 JSON 对象"),
                             );
                             if extra_json.trim().is_empty() {
                                 cap.extra_body = None;
@@ -1797,7 +2109,7 @@ impl StudioApp {
                                     }
                                     Err(_) => {
                                         self.invalid_model_json.insert(extra_key);
-                                        ui.colored_label(ERR, "Invalid extraBody JSON");
+                                        ui.colored_label(ERR, "extraBody JSON 格式错误");
                                     }
                                 }
                             }
@@ -1816,9 +2128,9 @@ impl StudioApp {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [250.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.new_model_id).hint_text("model name"),
+                        egui::TextEdit::singleline(&mut self.new_model_id).hint_text("模型名称"),
                     );
-                    if ui.button("Add model row").clicked() && !self.new_model_id.trim().is_empty()
+                    if ui.button("添加模型行").clicked() && !self.new_model_id.trim().is_empty()
                     {
                         self.profile_draft
                             .models
@@ -1829,10 +2141,10 @@ impl StudioApp {
                 });
                 ui.add_space(10.0);
                 if !self.invalid_model_json.is_empty() {
-                    ui.colored_label(ERR, "Fix invalid sizeTable or extraBody JSON before saving.");
+                    ui.colored_label(ERR, "保存前请修正错误的 sizeTable 或 extraBody JSON。");
                 }
                 if ui
-                    .add_enabled(self.invalid_model_json.is_empty(), egui::Button::new("Save profile metadata"))
+                    .add_enabled(self.invalid_model_json.is_empty(), egui::Button::new("保存渠道信息"))
                     .clicked() {
                     let id = self.profile_draft.id.trim().to_owned();
                     if !id.is_empty() {
@@ -1857,7 +2169,7 @@ impl StudioApp {
             });
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("PUT /api/v1/profiles/{id} saves metadata; provider keys use Core's credential endpoint and are never echoed.").small().color(MUTED));
+        ui.label(RichText::new("渠道信息由 Core 保存；服务商密钥经凭据接口传递，桌面端不会读取或回显已保存的密钥。").small().color(MUTED));
     }
 
     fn draw_generated_assets(&mut self, ui: &mut egui::Ui) {
@@ -1872,7 +2184,7 @@ impl StudioApp {
         }
         ui.add_space(14.0);
         ui.separator();
-        ui.label(RichText::new("COMPLETED ASSETS").strong().color(MUTED));
+        ui.label(RichText::new("已完成作品").strong().color(MUTED));
         let mut save_feedback = None;
         for asset in &self.generated_assets {
             egui::Frame::group(ui.style())
@@ -1880,30 +2192,30 @@ impl StudioApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&asset.file_name).strong());
-                        ui.label(RichText::new(format!("{} · {} bytes", asset.media_type, asset.byte_len)).small().color(MUTED));
+                        ui.label(RichText::new(format!("{} · {} 字节", asset.media_type, asset.byte_len)).small().color(MUTED));
                     });
-                    ui.label(RichText::new(format!("Job {} · asset {}", asset.job_id, asset.asset_id)).small().monospace().color(MUTED));
+                    ui.label(RichText::new(format!("任务 {} · 作品 {}", asset.job_id, asset.asset_id)).small().monospace().color(MUTED));
                     if let Some(texture) = &asset.texture {
                         ui.add(
                             egui::Image::new((texture.id(), texture.size_vec2()))
                                 .max_size(Vec2::new(520.0, 420.0)),
                         );
                         if asset.is_gif {
-                            ui.label(RichText::new("GIF animation is saved intact; preview shows only its first frame.").small().color(WARN));
+                            ui.label(RichText::new("GIF 原文件保持完整；预览仅显示首帧。").small().color(WARN));
                         } else if asset.media_type == "image/gif" {
-                            ui.label(RichText::new("Content-Type says GIF, but the downloaded bytes did not pass GIF signature validation.").small().color(ERR));
+                            ui.label(RichText::new("媒体类型标记为 GIF，但下载内容未通过 GIF 文件签名校验。").small().color(ERR));
                         }
                     } else {
-                        ui.label(RichText::new("Preview unavailable; the downloaded original can still be saved.").color(WARN));
+                        ui.label(RichText::new("暂不可预览，仍可另存已下载的原文件。").color(WARN));
                     }
-                    if ui.button("Save as…").clicked() {
+                    if ui.button("另存为…").clicked() {
                         if let Some(destination) = rfd::FileDialog::new()
                             .set_file_name(&asset.file_name)
                             .save_file()
                         {
                             save_feedback = Some(match std::fs::copy(&asset.temp_path, &destination) {
-                                Ok(_) => format!("Saved {}", destination.display()),
-                                Err(_) => "Could not save the downloaded asset.".to_owned(),
+                                Ok(_) => format!("已保存到 {}", destination.display()),
+                                Err(_) => "无法保存下载的作品。".to_owned(),
                             });
                         }
                     }
@@ -1911,13 +2223,13 @@ impl StudioApp {
         }
         for (label, status) in failed_downloads {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{label}: {status}")).color(ERR));
+                ui.label(RichText::new(format!("{}：{status}", localized_result_label(&label))).color(ERR));
                 if let Some(ids) = label.strip_prefix("asset_download:") {
                     let mut parts = ids.splitn(2, ':');
                     if let (Some(job_id), Some(asset_id)) = (parts.next(), parts.next()) {
                         let key = format!("{job_id}:{asset_id}");
                         if ui
-                            .add_enabled(!self.requested_assets.contains(&key), egui::Button::new("Retry"))
+                            .add_enabled(!self.requested_assets.contains(&key), egui::Button::new("重试"))
                             .clicked()
                         {
                             self.requested_assets.insert(key);
@@ -1947,7 +2259,7 @@ impl StudioApp {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(key.replace('_', " ").to_uppercase())
+                    RichText::new(localized_result_label(key))
                         .small()
                         .strong()
                         .color(MUTED),
@@ -1955,7 +2267,7 @@ impl StudioApp {
                 ui.label(RichText::new(&result.status).color(result.tone));
             });
             if let Some(body) = &result.body {
-                egui::CollapsingHeader::new("Core response")
+                egui::CollapsingHeader::new("Core 原始响应")
                     .id_salt(format!("response_{key}"))
                     .show(ui, |ui| {
                         ui.add(
@@ -2055,43 +2367,112 @@ fn provider_default_format(profile: &Profile, model: &str) -> Option<String> {
     is_gpt_image_2(profile, model).then(|| "png".to_owned())
 }
 
+fn load_system_cjk_fonts(ctx: &egui::Context) -> String {
+    let windows = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let candidates = [
+        ("Microsoft YaHei", "msyh.ttc"),
+        ("SimHei", "simhei.ttf"),
+        ("SimSun", "simsun.ttc"),
+        ("DengXian", "Deng.ttf"),
+        ("Yu Gothic", "YuGothR.ttc"),
+        ("Meiryo", "meiryo.ttc"),
+    ];
+    let mut definitions = egui::FontDefinitions::default();
+    let mut loaded = Vec::new();
+    for (label, file) in candidates {
+        let path = windows.join("Fonts").join(file);
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = format!("studio-cjk-{}", loaded.len());
+            definitions.font_data.insert(name.clone(), egui::FontData::from_owned(bytes).into());
+            loaded.push((name, label));
+        }
+    }
+    if loaded.is_empty() {
+        return "未找到本机 CJK 字体；继续使用 eframe 默认字库，部分中文字符可能无法显示。".to_owned();
+    }
+    for family_name in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        if let Some(family) = definitions.families.get_mut(&family_name) {
+            for (font_name, _) in loaded.iter().rev() {
+                family.insert(0, font_name.clone());
+            }
+        }
+    }
+    let labels = loaded.iter().map(|(_, label)| *label).collect::<Vec<_>>().join("、");
+    ctx.set_fonts(definitions);
+    format!("已加载系统中文字体：{labels}")
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    style.spacing.button_padding = Vec2::new(12.0, 8.0);
+    style.spacing.interact_size.y = 34.0;
     style.visuals.dark_mode = true;
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = PANEL;
-    style.visuals.extreme_bg_color = Color32::from_rgb(16, 19, 17);
+    style.visuals.extreme_bg_color = Color32::from_rgb(12, 14, 13);
     style.visuals.faint_bg_color = PANEL;
     style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     style.visuals.widgets.inactive.bg_fill = PANEL_ALT;
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 62, 52);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(55, 55, 47);
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(65, 78, 59);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(77, 63, 48);
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.selection.bg_fill = Color32::from_rgb(72, 102, 60);
+    style.visuals.selection.bg_fill = Color32::from_rgb(119, 86, 53);
     style.visuals.selection.stroke = Stroke::new(1.0, TEXT);
     style.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(56, 64, 57));
     ctx.set_style(style);
 }
 
+fn friendly_error_code(code: &str) -> String {
+    match code {
+        "service_unavailable" => "Core 未连接、请求超时或连接被拒绝".to_owned(),
+        "credential_unconfigured" => "尚未配置 Core 配对码".to_owned(),
+        "invalid_origin" => "API 地址无效；仅允许本机回环地址".to_owned(),
+        "invalid_request" => "请求参数无效".to_owned(),
+        "input_unavailable" => "无法读取所选本地文件".to_owned(),
+        "asset_too_large" | "thumbnail_too_large" => "文件超过桌面端大小限制".to_owned(),
+        "thumbnail_dimensions" => "缩略图尺寸超过安全上限".to_owned(),
+        "thumbnail_decode" => "缩略图格式无效或无法解码".to_owned(),
+        "asset_save" => "无法另存作品".to_owned(),
+        "invalid_response" => "Core 返回的数据格式无效".to_owned(),
+        "not_found" => "Core 未找到请求的资源".to_owned(),
+        "unauthorized" => "Core 配对码无效或权限不足".to_owned(),
+        "forbidden" => "Core 拒绝访问此资源".to_owned(),
+        other => format!("Core 返回错误（{other}）"),
+    }
+}
+
+fn friendly_api_error(error: &ApiError) -> String {
+    let request_id = error.request_id.as_deref().map(|id| format!(" · 请求 ID：{id}")).unwrap_or_default();
+    format!("{}（错误码：{}{request_id}）", friendly_error_code(&error.code), error.code)
+}
+
+fn job_state_label(state: &str) -> String {
+    match state.to_ascii_lowercase().as_str() {
+        "accepted" | "queued" => "排队中".to_owned(),
+        "running" => "处理中".to_owned(),
+        "succeeded" | "completed" => "已完成".to_owned(),
+        "failed" => "失败".to_owned(),
+        "cancelled" => "已取消".to_owned(),
+        other => format!("状态：{other}"),
+    }
+}
+
 fn response_status(reply: &ApiReply) -> (Color32, String) {
     let body = &reply.body;
     let code = body.pointer("/error/code").and_then(Value::as_str);
-    let message = body.pointer("/error/message").and_then(Value::as_str);
     if reply.http_status >= 400 || code.is_some() {
-        return (
-            ERR,
-            format!(
-                "HTTP {} · {}: {}",
-                reply.http_status,
-                code.unwrap_or("core_error"),
-                message.unwrap_or("Request rejected.")
-            ),
-        );
+        let reason = code.map(friendly_error_code).unwrap_or_else(|| "请求被 Core 拒绝".to_owned());
+        let request_id = reply.request_id.as_deref()
+            .or_else(|| body.pointer("/error/requestId").and_then(Value::as_str))
+            .or_else(|| body.get("requestId").and_then(Value::as_str))
+            .map(|id| format!(" · 请求 ID：{id}"))
+            .unwrap_or_default();
+        let error_code = code.unwrap_or("http_error");
+        return (ERR, format!("请求失败（HTTP {}）：{reason}（错误码：{error_code}{request_id}）", reply.http_status));
     }
     let status = body
         .pointer("/data/state")
@@ -2099,31 +2480,114 @@ fn response_status(reply: &ApiReply) -> (Color32, String) {
         .or_else(|| body.get("status"))
         .and_then(Value::as_str);
     match status {
-        Some("accepted" | "queued" | "running") => (
-            WARN,
-            format!("HTTP {} · job {}", reply.http_status, status.unwrap_or("accepted")),
-        ),
-        Some("succeeded") => (OK, format!("HTTP {} · succeeded", reply.http_status)),
-        Some("failed" | "cancelled") => (
-            ERR,
-            format!(
-                "HTTP {} · {}",
-                reply.http_status,
-                status.unwrap_or("failed")
-            ),
-        ),
-        Some(other) => (
-            MUTED,
-            format!("HTTP {} · Core status: {other}", reply.http_status),
-        ),
-        None => (
-            WARN,
-            format!(
-                "HTTP {} · response received; completion state unknown",
-                reply.http_status
-            ),
-        ),
+        Some("accepted" | "queued") => (WARN, format!("HTTP {} · 任务已排队", reply.http_status)),
+        Some("running") => (WARN, format!("HTTP {} · 任务处理中", reply.http_status)),
+        Some("succeeded" | "completed") => (OK, format!("HTTP {} · 已完成", reply.http_status)),
+        Some("failed") => (ERR, format!("HTTP {} · 任务失败", reply.http_status)),
+        Some("cancelled") => (ERR, format!("HTTP {} · 任务已取消", reply.http_status)),
+        Some(other) => (MUTED, format!("HTTP {} · Core 状态：{other}", reply.http_status)),
+        None => (WARN, format!("HTTP {} · 已收到响应，完成状态未知", reply.http_status)),
     }
+}
+
+fn decode_gallery_items(body: &Value) -> Option<Vec<GalleryItem>> {
+    let data = body.get("data").unwrap_or(body);
+    let rows = data.get("items").and_then(Value::as_array)?;
+    let items = rows.iter().map(|row| {
+        let item = serde_json::from_value::<GalleryItem>(row.clone()).ok()?;
+        let valid_ids = uuid::Uuid::parse_str(&item.job_id).is_ok() && uuid::Uuid::parse_str(&item.asset_id).is_ok();
+        let visual = item.media_type.starts_with("image/") || item.media_type.starts_with("video/");
+        (valid_ids && visual).then_some(item)
+    }).collect::<Option<Vec<_>>>()?;
+    Some(items)
+}
+
+fn media_type_label(media_type: &str) -> &'static str {
+    let media_type = media_type.to_ascii_lowercase();
+    if media_type == "image/gif" { "GIF 动图" }
+    else if media_type.starts_with("image/") { "图片作品" }
+    else if media_type.starts_with("video/") { "视频作品" }
+    else { "其他作品" }
+}
+
+fn media_extension(media_type: &str) -> &'static str {
+    match media_type.to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => "bin",
+    }
+}
+
+fn gallery_created_at(value: &Value) -> String {
+    let Some(value) = value.as_str().map(str::trim).filter(|value| !value.is_empty()) else {
+        return "时间未知".to_owned();
+    };
+    let normalized = value.replace('T', " " );
+    normalized.chars().take(16).collect()
+}
+
+fn short_id(value: &str) -> String {
+    value.chars().take(8).collect()
+}
+
+fn open_asset_with_system(path: &PathBuf) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn().map(|_| ())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(path).spawn().map(|_| ())
+    }
+}
+
+fn localized_result_label(key: &str) -> String {
+    let base = if let Some(ids) = key.strip_prefix("asset_download:") {
+        format!("作品下载（{}）", ids.split(':').next().unwrap_or_default())
+    } else if key.starts_with("asset_save:") {
+        "作品另存".to_owned()
+    } else if key.starts_with("gallery_thumbnail:") {
+        "作品缩略图".to_owned()
+    } else if key.starts_with("job_status:") {
+        "任务状态".to_owned()
+    } else {
+        match key {
+            "health" => "Core 状态",
+            "capabilities" => "模型能力",
+            "profiles" => "渠道列表",
+            "profile_save" => "渠道信息保存",
+            "provider_credential_save" => "服务商密钥保存",
+            "provider_credential_clear" => "服务商密钥清除",
+            "image_generate" => "图片生成",
+            "image_edit" => "图片编辑",
+            "prompt_catalog" => "提示词库",
+            "prompt_import" => "提示词导入",
+            "prompt_parse" => "标签解析",
+            "prompt_compile" => "提示词编译",
+            "prompt_expand" => "提示词扩写",
+            "comfy_status" => "本地丹房状态",
+            "comfy_action" => "本地丹房操作",
+            "comfy_generate" => "本地生成",
+            "comfy_history" => "ComfyUI 任务历史",
+            "video_projects" => "视频项目",
+            "video_create" => "新建视频项目",
+            "video_upload" => "视频导入",
+            "video_clip_attach" => "添加视频片段",
+            "video_edit" => "时间线编辑",
+            "video_export" => "视频导出",
+            "gallery_recent" => "最近作品",
+            _ => "Core 任务",
+        }.to_owned()
+    };
+    base
 }
 
 fn decode_profiles(body: &Value) -> Option<Vec<Profile>> {
@@ -2211,7 +2675,7 @@ fn selected_project_clips(body: &Value, selected: &str) -> Vec<TimelineClip> {
                     .or_else(|| clip.get("clipId"))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Clip {}", index + 1)),
+                    .unwrap_or_else(|| format!("片段 {}", index + 1)),
                 start_ms: start,
                 end_ms: end,
             }
@@ -2280,6 +2744,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gallery_parser_distinguishes_empty_results_from_invalid_envelopes() {
+        assert!(decode_gallery_items(&serde_json::json!({"data":{"items":[]}})).is_some_and(|items| items.is_empty()));
+        assert!(decode_gallery_items(&serde_json::json!({"data":{}})).is_none());
+        assert!(decode_gallery_items(&serde_json::json!({"data":{"items":[{}]}})).is_none());
+    }
+
+    #[test]
+    fn launcher_port_selects_a_loopback_api_origin_and_rejects_invalid_values() {
+        assert_eq!(api_origin_for_port(Some("49120")), "http://127.0.0.1:49120");
+        assert_eq!(api_origin_for_port(Some("0")), DEFAULT_ORIGIN);
+        assert_eq!(api_origin_for_port(Some("not-a-port")), DEFAULT_ORIGIN);
+        assert_eq!(api_origin_for_port(None), DEFAULT_ORIGIN);
+    }
+
+    #[test]
     fn pairing_handoff_only_accepts_generated_api_tokens_and_clears_input() {
         let expected = "studio_0123456789abcdef0123456789abcdef";
         let mut api_token = expected.to_owned();
@@ -2324,10 +2803,60 @@ mod tests {
         let reply = ApiReply {
             http_status: 202,
             body: serde_json::json!({"status":"succeeded","data":{"jobId":"job-1","state":"running","artifacts":[]}}),
+            request_id: None,
             downloaded_asset: None,
+            thumbnail_preview: None,
         };
         let (tone, status) = response_status(&reply);
         assert_eq!(tone, WARN);
-        assert!(status.contains("running"));
+        assert!(status.contains("任务处理中"));
+    }
+
+    #[test]
+    fn user_visible_copy_stays_simplified_and_errors_keep_diagnostics() {
+        let source = include_str!("app.rs");
+        for traditional in [
+            ["視", "頻"].concat(),
+            ["提示", "詞"].concat(),
+            ["雲", "端"].concat(),
+            ["無", "法"].concat(),
+            ["項", "目"].concat(),
+        ] {
+            assert!(!source.contains(&traditional), "traditional UI text remains: {traditional}");
+        }
+        for english in [
+            ["GIF ", "output"].concat(),
+            ["Check ", "history"].concat(),
+            ["Upload & ", "attach clip"].concat(),
+            ["Video ", "files"].concat(),
+            ["JSON ", "capabilities"].concat(),
+            ["No project ", "loaded"].concat(),
+            ["No video ", "selected"].concat(),
+            ["provider ", "default"].concat(),
+        ] {
+            assert!(!source.contains(&english), "English UI text remains: {english}");
+        }
+        assert!(source.contains("start-studio.cmd"));
+
+        let error = ApiError {
+            code: "service_unavailable".to_owned(),
+            message: "Core 请求超时。".to_owned(),
+            request_id: Some("req-42".to_owned()),
+        };
+        let label = friendly_api_error(&error);
+        assert!(label.contains("错误码：service_unavailable"));
+        assert!(label.contains("请求 ID：req-42"));
+
+        let reply = ApiReply {
+            http_status: 503,
+            body: serde_json::json!({"error": {"code": "service_unavailable"}}),
+            request_id: Some("req-503".to_owned()),
+            downloaded_asset: None,
+            thumbnail_preview: None,
+        };
+        let (_, label) = response_status(&reply);
+        assert!(label.contains("请求失败"));
+        assert!(label.contains("错误码：service_unavailable"));
+        assert!(label.contains("请求 ID：req-503"));
     }
 }

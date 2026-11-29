@@ -6,3 +6,4 @@
         timeoutMs: 45000
         maxRequestBytes: 16777216
         maxResponseBytes: 16777216
+        maxAssetBytes: 16777216

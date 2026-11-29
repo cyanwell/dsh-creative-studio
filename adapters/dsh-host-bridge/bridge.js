@@ -5,6 +5,9 @@ export const PAIRING_TOKEN_REF = 'CREATIVE_STUDIO_PAIRING_TOKEN'
 
 const JSON_RESPONSE_LIMIT = 2 * 1024 * 1024
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const VIDEO_TYPES = new Set(['video/mp4', 'video/webm'])
+const ASSET_TYPES = new Set([...IMAGE_TYPES, ...VIDEO_TYPES])
+const MAX_ASSETS_PER_CALL = 8
 const ERROR_CODES = new Set([
   'service_unavailable', 'unauthorized', 'invalid_request', 'profile_not_found',
   'credential_unconfigured', 'unsupported_capability', 'catalog_unavailable',
@@ -200,6 +203,7 @@ export function createStudioBridge(options = {}) {
   const timeoutMs = Number.isInteger(options.timeoutMs) ? Math.min(120000, Math.max(1000, options.timeoutMs)) : 45000
   const maxRequestBytes = Number.isInteger(options.maxRequestBytes) ? Math.min(64 * 1024 * 1024, Math.max(1024, options.maxRequestBytes)) : 16 * 1024 * 1024
   const maxResponseBytes = Number.isInteger(options.maxResponseBytes) ? Math.min(64 * 1024 * 1024, Math.max(1024, options.maxResponseBytes)) : 16 * 1024 * 1024
+  const maxAssetBytes = Number.isInteger(options.maxAssetBytes) ? Math.min(64 * 1024 * 1024, Math.max(1024, options.maxAssetBytes)) : 16 * 1024 * 1024
   let origin
   let originIssue
   try {
@@ -295,12 +299,12 @@ export function createStudioBridge(options = {}) {
     })
   }
 
-  async function requestAsset(jobId, assetId, signal, maxBytes) {
+  async function requestAsset(jobId, assetId, signal, maxBytes, expectedMediaType) {
     const path = '/api/v1/jobs/' + encodeURIComponent(jobId) + '/assets/' + encodeURIComponent(assetId)
-    return perform({ method: 'GET', path, signal, accept: 'image/*', requestId: randomUUID() }, async (response) => {
+    return perform({ method: 'GET', path, signal, accept: 'image/*,video/mp4,video/webm', requestId: randomUUID() }, async (response) => {
       const mediaType = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
-      if (!IMAGE_TYPES.has(mediaType)) throw new BridgeIssue('invalid_response', 'Studio asset did not contain a supported image type.')
-      const bytes = await readBounded(response, Math.min(maxBytes, maxResponseBytes))
+      if (!ASSET_TYPES.has(mediaType) || (expectedMediaType && mediaType !== expectedMediaType)) throw new BridgeIssue('invalid_response', 'Studio asset did not match a supported declared media type.')
+      const bytes = await readBounded(response, Math.min(maxBytes, maxAssetBytes, maxResponseBytes))
       if (bytes.byteLength === 0) throw new BridgeIssue('invalid_response', 'Studio asset was empty.')
       return { internalAsset: true, bytes, mediaType }
     })
@@ -310,35 +314,189 @@ export function createStudioBridge(options = {}) {
     return requestJson({ method, path, body, signal, requestId, ...extra })
   }
 
-  async function attachImagePreviews(result, signal) {
-    if (!result.ok || !['succeeded', 'completed'].includes(result.status) || !attachments || typeof attachments.saveImage !== 'function') return result
+  async function attachAssetPreviews(result, signal) {
+    if (!result.ok || !['succeeded', 'completed'].includes(result.status) || !attachments) return result
     const artifacts = Array.isArray(result.data.artifacts) ? result.data.artifacts : []
     if (artifacts.length === 0 || !result.jobId) return result
     const saved = []
     const warnings = []
     const limits = attachments.imageLimits || {}
-    const maxImageBytes = Number.isInteger(limits.maxImageBytes) ? limits.maxImageBytes : 8 * 1024 * 1024
-    for (const artifact of artifacts.slice(0, 8)) {
-      if (!isObject(artifact) || typeof artifact.assetId !== 'string' || !/^[A-Za-z0-9._~-]{1,128}$/.test(artifact.assetId) || !IMAGE_TYPES.has(artifact.mediaType)) continue
-      const download = await requestAsset(result.jobId, artifact.assetId, signal, maxImageBytes)
+    const maxImageCount = Number.isInteger(limits.maxImagesPerMessage) ? Math.min(MAX_ASSETS_PER_CALL, Math.max(0, limits.maxImagesPerMessage)) : MAX_ASSETS_PER_CALL
+    const maxImageBytes = Number.isInteger(limits.maxImageBytes) ? Math.min(limits.maxImageBytes, maxAssetBytes) : Math.min(8 * 1024 * 1024, maxAssetBytes)
+    const maxMessageImageBytes = Number.isInteger(limits.maxMessageImageBytes) ? Math.min(limits.maxMessageImageBytes, maxAssetBytes) : maxAssetBytes
+    const allowedImageTypes = Array.isArray(limits.mediaTypes) ? limits.mediaTypes : Array.from(IMAGE_TYPES)
+    let totalAssetBytes = 0
+    let totalImageBytes = 0
+    let savedImageCount = 0
+    for (const artifact of artifacts.slice(0, MAX_ASSETS_PER_CALL)) {
+      if (!isObject(artifact) || typeof artifact.assetId !== 'string' || !/^[A-Za-z0-9._~-]{1,128}$/.test(artifact.assetId) || !ASSET_TYPES.has(artifact.mediaType)) continue
+      const isGif = artifact.mediaType === 'image/gif'
+      const isImage = IMAGE_TYPES.has(artifact.mediaType) && !isGif
+      if (isImage && (!attachments.saveImage || !allowedImageTypes.includes(artifact.mediaType))) {
+        warnings.push({ artifactId: artifact.assetId, code: 'attachment_invalid', message: '作品附件类型不受支持；原始文件未附加。' })
+        continue
+      }
+      if (!isImage && typeof attachments.saveFile !== 'function') {
+        warnings.push({ artifactId: artifact.assetId, code: 'attachment_unavailable', message: isGif ? 'DSH 文件附件服务不可用；GIF 原件未附加。' : 'DSH 文件附件服务不可用；视频原件未附加。' })
+        continue
+      }
+      if (isImage && savedImageCount >= maxImageCount) {
+        warnings.push({ artifactId: artifact.assetId, code: 'attachment_limit' })
+        continue
+      }
+      const remaining = Math.min(maxAssetBytes - totalAssetBytes, maxResponseBytes)
+      const mediaLimit = isImage ? Math.min(maxImageBytes, maxMessageImageBytes - totalImageBytes) : maxAssetBytes
+      const maxBytes = Math.min(remaining, mediaLimit)
+      if (maxBytes < 1) {
+        warnings.push({ artifactId: artifact.assetId, code: 'attachment_limit', message: '附件大小超出配置上限；作品原件未附加。' })
+        continue
+      }
+      const download = await requestAsset(result.jobId, artifact.assetId, signal, maxBytes, artifact.mediaType)
       if (!download || download.internalAsset !== true) {
-        warnings.push({ artifactId: artifact.assetId, code: download && download.error && typeof download.error.code === 'string' ? download.error.code : 'upstream_error' })
+        warnings.push({ artifactId: artifact.assetId, code: download && download.error && typeof download.error.code === 'string' ? download.error.code : 'upstream_error', message: isGif ? '无法从 Studio Core 下载 GIF 原件；动画未附加。' : '无法从 Studio Core 下载作品原件；附件未添加。' })
+        if (signal && signal.aborted) break
         continue
       }
-      const allowedTypes = Array.isArray(limits.mediaTypes) ? limits.mediaTypes : Array.from(IMAGE_TYPES)
-      if (!allowedTypes.includes(download.mediaType)) {
-        warnings.push({ artifactId: artifact.assetId, code: 'attachment_invalid' })
-        continue
-      }
+      totalAssetBytes += download.bytes.byteLength
       try {
-        const ref = await attachments.saveImage({ data: download.bytes, mediaType: download.mediaType, name: 'creative-studio-' + artifact.assetId })
-        saved.push({ artifactId: artifact.assetId, attachment: asDataObject(ref) })
+        if (isImage) {
+          const ref = await attachments.saveImage({ data: download.bytes, mediaType: download.mediaType, name: 'creative-studio-' + artifact.assetId })
+          totalImageBytes += download.bytes.byteLength
+          savedImageCount += 1
+          saved.push({ artifactId: artifact.assetId, mediaType: download.mediaType, type: 'image', attachment: asDataObject(ref) })
+        } else if (isGif) {
+          const fileRef = await attachments.saveFile({ data: download.bytes, name: 'creative-studio-' + artifact.assetId + '.gif' })
+          saved.push({ artifactId: artifact.assetId, mediaType: download.mediaType, type: 'file', attachment: asDataObject(fileRef) })
+          const canPreview = typeof attachments.saveImage === 'function'
+            && allowedImageTypes.includes('image/gif')
+            && savedImageCount < maxImageCount
+            && download.bytes.byteLength <= maxImageBytes
+            && totalImageBytes + download.bytes.byteLength <= maxMessageImageBytes
+          if (canPreview) {
+            try {
+              const previewRef = await attachments.saveImage({ data: download.bytes, mediaType: download.mediaType, name: 'creative-studio-' + artifact.assetId + '-preview' })
+              totalImageBytes += download.bytes.byteLength
+              savedImageCount += 1
+              saved.push({ artifactId: artifact.assetId, mediaType: download.mediaType, type: 'image', attachment: asDataObject(previewRef) })
+            } catch {
+              warnings.push({ artifactId: artifact.assetId, code: 'attachment_unavailable', message: 'GIF 动画原件已附加；静态预览不可用。' })
+            }
+          } else {
+            warnings.push({ artifactId: artifact.assetId, code: 'attachment_limit', message: 'GIF 动画原件已附加；图片预览超出 DSH 附件策略限制。' })
+          }
+        } else {
+          const extension = download.mediaType === 'video/mp4' ? 'mp4' : 'webm'
+          const ref = await attachments.saveFile({ data: download.bytes, name: 'creative-studio-' + artifact.assetId + '.' + extension })
+          saved.push({ artifactId: artifact.assetId, mediaType: download.mediaType, type: 'file', attachment: asDataObject(ref) })
+        }
       } catch {
-        warnings.push({ artifactId: artifact.assetId, code: 'attachment_unavailable' })
+        warnings.push({ artifactId: artifact.assetId, code: 'attachment_unavailable', message: isGif ? '无法保存 GIF 动画原件；文件未附加。' : '无法保存作品原件；附件未添加。' })
       }
       if (signal && signal.aborted) break
     }
+    if (signal && signal.aborted) return failure('cancelled', 'Request cancelled.', result.requestId)
     return { ...result, data: { ...result.data, previewAttachments: saved, previewWarnings: warnings } }
+  }
+
+  async function galleryRecent(args, signal) {
+    const limit = args.limit === undefined ? 8 : args.limit
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new BridgeIssue('invalid_request', 'limit must be an integer from 1 to 20.')
+    const result = await fixedJson('GET', '/api/v1/gallery/recent?limit=' + limit, undefined, signal)
+    if (!result.ok) return result
+    const sourceItems = Array.isArray(result.data.items) ? result.data.items.slice(0, limit) : []
+    const items = []
+    const saved = []
+    const warnings = []
+    const limits = attachments && attachments.imageLimits ? attachments.imageLimits : {}
+    const allowedImageTypes = Array.isArray(limits.mediaTypes) ? limits.mediaTypes : Array.from(IMAGE_TYPES)
+    const maxImageCount = Number.isInteger(limits.maxImagesPerMessage) ? Math.min(MAX_ASSETS_PER_CALL, Math.max(0, limits.maxImagesPerMessage)) : MAX_ASSETS_PER_CALL
+    const maxImageBytes = Number.isInteger(limits.maxImageBytes) ? Math.min(limits.maxImageBytes, maxAssetBytes) : Math.min(8 * 1024 * 1024, maxAssetBytes)
+    const maxMessageImageBytes = Number.isInteger(limits.maxMessageImageBytes) ? Math.min(limits.maxMessageImageBytes, maxAssetBytes) : maxAssetBytes
+    let totalAssetBytes = 0
+    let totalImageBytes = 0
+    let savedImageCount = 0
+    let savedAssetCount = 0
+    for (const raw of sourceItems) {
+      if (signal && signal.aborted) return failure('cancelled', 'Request cancelled.', result.requestId)
+      if (!isObject(raw) || typeof raw.jobId !== 'string' || !/^[A-Za-z0-9._~-]{1,128}$/.test(raw.jobId) || typeof raw.assetId !== 'string' || !/^[A-Za-z0-9._~-]{1,128}$/.test(raw.assetId) || !ASSET_TYPES.has(raw.mediaType) || !Number.isInteger(raw.width) || raw.width < 1 || !Number.isInteger(raw.height) || raw.height < 1 || !(typeof raw.createdAt === 'string' || typeof raw.createdAt === 'number')) {
+        warnings.push({ code: 'invalid_gallery_item' })
+        continue
+      }
+      const item = { jobId: raw.jobId, assetId: raw.assetId, mediaType: raw.mediaType, createdAt: raw.createdAt, width: raw.width, height: raw.height }
+      items.push(item)
+      if (savedAssetCount >= MAX_ASSETS_PER_CALL) {
+        warnings.push({ assetId: item.assetId, code: 'attachment_limit', message: '单次调用的作品附件已达上限；当前作品未附加。' })
+        continue
+      }
+      const isGif = item.mediaType === 'image/gif'
+      const isImage = IMAGE_TYPES.has(item.mediaType) && !isGif
+      if (isImage && (!attachments || typeof attachments.saveImage !== 'function' || !allowedImageTypes.includes(item.mediaType))) {
+        warnings.push({ assetId: item.assetId, code: 'attachment_invalid', message: '作品附件类型不受支持；原始文件未附加。' })
+        continue
+      }
+      if (!isImage && (!attachments || typeof attachments.saveFile !== 'function')) {
+        warnings.push({ assetId: item.assetId, code: 'attachment_unavailable', message: isGif ? 'DSH 文件附件服务不可用；GIF 原件未附加。' : 'DSH 文件附件服务不可用；视频原件未附加。' })
+        continue
+      }
+      if (isImage && savedImageCount >= maxImageCount) {
+        warnings.push({ assetId: item.assetId, code: 'attachment_limit', message: '图片附件已达上限；当前作品未附加。' })
+        continue
+      }
+      const remaining = maxAssetBytes - totalAssetBytes
+      const perAssetLimit = isImage ? Math.min(maxImageBytes, maxMessageImageBytes - totalImageBytes) : maxAssetBytes
+      const maxBytes = Math.min(remaining, perAssetLimit, maxResponseBytes)
+      if (maxBytes < 1) {
+        warnings.push({ assetId: item.assetId, code: 'attachment_limit', message: '附件大小超出配置上限；作品原件未附加。' })
+        continue
+      }
+      const download = await requestAsset(item.jobId, item.assetId, signal, maxBytes, item.mediaType)
+      if (!download || download.internalAsset !== true) {
+        const code = download && download.error && typeof download.error.code === 'string' ? download.error.code : 'upstream_error'
+        warnings.push({ assetId: item.assetId, code, message: isGif ? '无法从 Studio Core 下载 GIF 原件；动画未附加。' : '无法从 Studio Core 下载作品原件；附件未添加。' })
+        if (signal && signal.aborted) return failure('cancelled', 'Request cancelled.', result.requestId)
+        continue
+      }
+      totalAssetBytes += download.bytes.byteLength
+      try {
+        if (isImage) {
+          const ref = await attachments.saveImage({ data: download.bytes, mediaType: download.mediaType, name: 'creative-studio-' + item.assetId })
+          totalImageBytes += download.bytes.byteLength
+          savedImageCount += 1
+          savedAssetCount += 1
+          saved.push({ assetId: item.assetId, mediaType: item.mediaType, type: 'image', attachment: asDataObject(ref) })
+        } else if (isGif) {
+          const fileRef = await attachments.saveFile({ data: download.bytes, name: 'creative-studio-' + item.assetId + '.gif' })
+          savedAssetCount += 1
+          saved.push({ assetId: item.assetId, mediaType: item.mediaType, type: 'file', attachment: asDataObject(fileRef) })
+          const canPreview = typeof attachments.saveImage === 'function'
+            && allowedImageTypes.includes('image/gif')
+            && savedImageCount < maxImageCount
+            && download.bytes.byteLength <= maxImageBytes
+            && totalImageBytes + download.bytes.byteLength <= maxMessageImageBytes
+          if (canPreview) {
+            try {
+              const previewRef = await attachments.saveImage({ data: download.bytes, mediaType: download.mediaType, name: 'creative-studio-' + item.assetId + '-preview' })
+              totalImageBytes += download.bytes.byteLength
+              savedImageCount += 1
+              saved.push({ assetId: item.assetId, mediaType: item.mediaType, type: 'image', attachment: asDataObject(previewRef) })
+            } catch {
+              warnings.push({ assetId: item.assetId, code: 'attachment_unavailable', message: 'GIF 动画原件已附加；静态预览不可用。' })
+            }
+          } else {
+            warnings.push({ assetId: item.assetId, code: 'attachment_limit', message: 'GIF 动画原件已附加；图片预览超出 DSH 附件策略限制。' })
+          }
+        } else {
+          const extension = item.mediaType === 'video/mp4' ? 'mp4' : 'webm'
+          const fileRef = await attachments.saveFile({ data: download.bytes, name: 'creative-studio-' + item.assetId + '.' + extension })
+          savedAssetCount += 1
+          saved.push({ assetId: item.assetId, mediaType: item.mediaType, type: 'file', attachment: asDataObject(fileRef) })
+        }
+      } catch {
+        warnings.push({ assetId: item.assetId, code: 'attachment_unavailable', message: isGif ? '无法保存 GIF 动画原件；文件未附加。' : '无法保存作品原件；附件未添加。' })
+      }
+    }
+    if (signal && signal.aborted) return failure('cancelled', 'Request cancelled.', result.requestId)
+    return { ...result, data: { items, previewAttachments: saved, previewWarnings: warnings } }
   }
 
   function requireString(args, field, max = 4000) {
@@ -395,7 +553,7 @@ export function createStudioBridge(options = {}) {
     }
     if (requestBytes > maxRequestBytes) throw new BridgeIssue('invalid_request', 'Multipart request exceeded the configured size limit.')
     const result = await fixedJson('POST', '/api/v1/images/edit', form, signal, requestId, { bodyBytes: requestBytes })
-    return attachImagePreviews(result, signal)
+    return attachAssetPreviews(result, signal)
   }
 
   async function invoke(name, args = {}, signal) {
@@ -422,7 +580,7 @@ export function createStudioBridge(options = {}) {
             assertSafeRequest(body.extraBody)
           }
           const result = await fixedJson('POST', '/api/v1/images/generate', body, signal, requestId)
-          return attachImagePreviews(result, signal)
+          return attachAssetPreviews(result, signal)
         }
         case 'studio_edit_image':
           return await editImages(args, signal)
@@ -454,8 +612,9 @@ export function createStudioBridge(options = {}) {
           }
           if (operation === 'generate') {
             const generation = requireRecord(args.generation, 'generation')
-            const result = await fixedJson('POST', '/api/v1/comfyui/generate', generation, signal, args.requestId)
-            return attachImagePreviews(result, signal)
+            const body = { prompt: requireString(generation, 'prompt', 16000), ...optionalFields(generation, ['workflow']) }
+            const result = await fixedJson('POST', '/api/v1/comfyui/generate', body, signal, args.requestId)
+            return attachAssetPreviews(result, signal)
           }
           if (operation === 'history') {
             const promptId = requireString(args, 'promptId', 128)
@@ -467,7 +626,10 @@ export function createStudioBridge(options = {}) {
         case 'studio_video': {
           const operation = requireString(args, 'operation', 16)
           if (operation === 'list') return await fixedJson('GET', '/api/v1/video/projects', undefined, signal)
-          if (operation === 'create') return await fixedJson('POST', '/api/v1/video/projects', requireRecord(args.project, 'project'), signal, args.requestId)
+          if (operation === 'create') {
+            const project = requireRecord(args.project, 'project')
+            return await fixedJson('POST', '/api/v1/video/projects', { name: requireString(project, 'name', 256) }, signal, args.requestId)
+          }
           const projectId = requireString(args, 'projectId', 128)
           if (!/^[A-Za-z0-9._~-]{1,128}$/.test(projectId)) throw new BridgeIssue('invalid_request', 'projectId contains unsupported characters.')
           const projectPath = '/api/v1/video/projects/' + encodeURIComponent(projectId)
@@ -478,7 +640,7 @@ export function createStudioBridge(options = {}) {
             return await fixedJson('POST', projectPath + '/clips', { mediaId }, signal, args.requestId)
           }
           if (operation === 'edit') {
-            if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 100) throw new BridgeIssue('invalid_request', 'edits must contain 1-100 typed clip edits.')
+            if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 100 || !args.edits.every(isObject)) throw new BridgeIssue('invalid_request', 'edits must contain 1-100 typed clip edit objects.')
             return await fixedJson('PATCH', '/api/v1/video/projects/' + encodeURIComponent(projectId), { edits: args.edits }, signal, args.requestId)
           }
           if (operation === 'export') {
@@ -488,12 +650,14 @@ export function createStudioBridge(options = {}) {
           }
           throw new BridgeIssue('invalid_request', 'operation must be list, create, get, attach, edit, or export.')
         }
+        case 'studio_gallery_recent':
+          return await galleryRecent(args, signal)
         case 'studio_job_status': {
           const jobId = requireString(args, 'jobId', 128)
           if (!/^[A-Za-z0-9._~-]{1,128}$/.test(jobId)) throw new BridgeIssue('invalid_request', 'jobId contains unsupported characters.')
           const result = await requestJson({ method: 'GET', path: '/api/v1/jobs/' + encodeURIComponent(jobId), signal })
           const withJobId = result.ok && !result.jobId ? { ...result, jobId } : result
-          return attachImagePreviews(withJobId, signal)
+          return attachAssetPreviews(withJobId, signal)
         }
         default:
           throw new BridgeIssue('invalid_request', 'Unknown Studio tool.')

@@ -1,4 +1,5 @@
 pub mod comfy_service;
+pub mod gallery_service;
 pub mod prompt_service;
 pub mod video_service;
 
@@ -48,6 +49,7 @@ pub enum CoreError {
 pub struct StudioCore {
     data_dir: PathBuf,
     db: Mutex<Connection>,
+    thumbnail_lock: Mutex<()>,
     api_token: String,
     admin_token: String,
     provider_credential_override: Option<Mutex<Option<String>>>,
@@ -149,6 +151,7 @@ impl StudioCore {
         Ok(Self {
             data_dir,
             db: Mutex::new(conn),
+            thumbnail_lock: Mutex::new(()),
             api_token,
             admin_token,
             provider_credential_override: _test_provider_credential

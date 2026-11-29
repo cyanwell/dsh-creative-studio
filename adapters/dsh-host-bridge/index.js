@@ -5,10 +5,11 @@ export const name = 'dsh-creative-studio-host-bridge'
 export const inject = ['tools', 'credentials', 'attachments']
 
 export const Config = z.object({
-  apiOrigin: z.string().default(DEFAULT_ORIGIN),
-  timeoutMs: z.number().int().min(1000).max(120000).default(45000),
-  maxRequestBytes: z.number().int().min(1024).max(67108864).default(16777216),
-  maxResponseBytes: z.number().int().min(1024).max(67108864).default(16777216),
+  apiOrigin: z.string().default(DEFAULT_ORIGIN).description('Creative Studio Core 的 HTTP loopback 源地址，只允许 localhost、127.0.0.0/8 或 ::1。'),
+  timeoutMs: z.number().int().min(1000).max(120000).default(45000).description('单次 Core 请求超时，单位为毫秒。'),
+  maxRequestBytes: z.number().int().min(1024).max(67108864).default(16777216).description('发往 Core 的 JSON 或 multipart 请求最大字节数。'),
+  maxResponseBytes: z.number().int().min(1024).max(67108864).default(16777216).description('Core 响应及媒体下载的最大字节数。'),
+  maxAssetBytes: z.number().int().min(1024).max(67108864).default(16777216).description('一次工具调用下载并保存的作品媒体总字节上限；图片仍受 DSH 附件策略限制。'),
 })
 
 const OUTPUT_SCHEMA = {
@@ -95,7 +96,8 @@ const TOOLS = [
       type: 'object', additionalProperties: false,
       properties: {
         operation: { type: 'string', enum: ['status', 'action', 'generate', 'history'] }, action: { type: 'string', enum: ['start', 'idle', 'stop'] },
-        generation: ANY_OBJECT, promptId: { ...STRING, maxLength: 128 }, requestId: REQUEST_ID,
+        generation: { type: 'object', additionalProperties: false, properties: { prompt: { ...STRING, maxLength: 16000 }, workflow: { ...STRING, maxLength: 128 } }, required: ['prompt'] },
+        promptId: { ...STRING, maxLength: 128, description: 'Required for history.' }, requestId: REQUEST_ID,
       },
       required: ['operation'],
     },
@@ -106,10 +108,22 @@ const TOOLS = [
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        operation: { type: 'string', enum: ['list', 'create', 'get', 'attach', 'edit', 'export'] }, projectId: { ...STRING, maxLength: 128 }, project: ANY_OBJECT, mediaId: { ...STRING, maxLength: 36, description: 'An existing Studio media UUID.' },
-        edits: { type: 'array', minItems: 1, maxItems: 100, items: ANY_OBJECT }, format: { type: 'string', enum: ['webm', 'mp4'] }, requestId: REQUEST_ID,
+        operation: { type: 'string', enum: ['list', 'create', 'get', 'attach', 'edit', 'export'] },
+        projectId: { ...STRING, maxLength: 128, description: 'Required for get, attach, edit, or export.' },
+        project: { type: 'object', additionalProperties: false, properties: { name: { ...STRING, maxLength: 256 } }, required: ['name'] },
+        mediaId: { ...STRING, maxLength: 36, description: 'Required for attach; an existing Studio media UUID.' },
+        edits: { type: 'array', minItems: 1, maxItems: 100, items: ANY_OBJECT, description: 'Required for edit; typed clip edits.' },
+        format: { type: 'string', enum: ['webm', 'mp4'], description: 'Required for export.' }, requestId: REQUEST_ID,
       },
       required: ['operation'],
+    },
+  },
+  {
+    name: 'studio_gallery_recent',
+    description: 'List recent Studio works and return saved DSH image/file attachment references for supported images, GIFs, and videos. Does not expose raw bytes or local paths.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: { limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum recent works to list; defaults to 8.' } },
     },
   },
   {
@@ -126,15 +140,23 @@ function renderResult(_args, value) {
   } catch {
     text = '{"ok":false,"status":"internal_error","data":{},"error":{"code":"internal_error"}}'
   }
-  return [{ type: 'text', text: typeof text === 'string' ? text.slice(0, 24000) : '' }]
+  const content = [{ type: 'text', text: typeof text === 'string' ? text.slice(0, 24000) : '' }]
+  const previews = value && value.data && Array.isArray(value.data.previewAttachments) ? value.data.previewAttachments : []
+  for (const preview of previews) {
+    if (!preview || !preview.attachment) continue
+    if (preview.type === 'image') content.push({ type: 'image', attachment: preview.attachment })
+    if (preview.type === 'file') content.push({ type: 'file', attachment: preview.attachment })
+  }
+  return content
 }
 
-export function apply(ctx) {
+export function apply(ctx, config) {
   const bridge = createStudioBridge({
-    origin: ctx.config.apiOrigin,
-    timeoutMs: ctx.config.timeoutMs,
-    maxRequestBytes: ctx.config.maxRequestBytes,
-    maxResponseBytes: ctx.config.maxResponseBytes,
+    origin: config.apiOrigin,
+    timeoutMs: config.timeoutMs,
+    maxRequestBytes: config.maxRequestBytes,
+    maxResponseBytes: config.maxResponseBytes,
+    maxAssetBytes: config.maxAssetBytes,
     credentials: ctx.credentials,
     attachments: ctx.attachments,
   })

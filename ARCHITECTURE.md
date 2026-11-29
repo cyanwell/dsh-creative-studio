@@ -12,7 +12,7 @@ Three ownership layers:
 2. **Native Rust GUI** is the manual client. It calls Core over loopback HTTP and contains no second implementation of provider or project business rules.
 3. **Optional DSH Host-only adapter** registers a bounded set of Agent tools and maps each to a fixed API route. It cannot call arbitrary Core methods, accept local paths, or manage Core lifecycle.
 
-Core is a separate headless process; the eframe/egui desktop app is its HTTP client. Start Core before the GUI. The app does not start Core automatically. Studio remains usable without DSH.
+Core is a separate headless process; the eframe/egui desktop app is its HTTP client. The app does not start or supervise Core automatically. The separate Windows release launcher start-studio.cmd checks the configured port, starts Core when needed, waits for its API identity response, then opens the GUI. Closing the GUI leaves Core running. Studio remains usable without DSH.
 
 ## Request Topology
 
@@ -50,6 +50,7 @@ All protected routes require a bearer token. Profile and credential administrati
 | Profiles | GET /api/v1/profiles, PUT /api/v1/profiles/{id} | Core; update is admin-only |
 | Provider credentials | PUT/DELETE /api/v1/profiles/{id}/credential | Core Credential Manager; admin-only |
 | Images and jobs | POST /api/v1/images/generate, POST /api/v1/images/edit, GET /api/v1/jobs/{id}, GET /api/v1/jobs/{id}/assets/{asset_id} | Core |
+| Recent Gallery | GET /api/v1/gallery/recent, GET /api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail | Core Gallery service; authenticated, bounded thumbnails |
 | Prompt Workbench | catalog, native-only import, parse, compile, expand routes under /api/v1/prompts/* | Prompt Workbench crate via Core |
 | ComfyUI | status, actions, generate, history under /api/v1/comfyui/* | Core service using local comfyui.json |
 | Video | project/media/clip/export routes under /api/v1/video/* | Core video service using SQLite and local media storage |
@@ -64,7 +65,7 @@ API bodies are bounded and typed. Errors have a stable error code, message, retr
 
 ## DSH Host Adapter
 
-The adapter has no client bundle and no browser UI. It uses the Host Credentials and Attachments APIs. Its fixed tool set is studio_status, studio_generate_image, studio_edit_image, studio_prompt, studio_comfyui, studio_video, and studio_job_status.
+The adapter has no client bundle and no browser UI. It uses the Host Credentials and Attachments APIs. Its fixed tool set is studio_status, studio_generate_image, studio_edit_image, studio_prompt, studio_comfyui, studio_video, studio_gallery_recent, and studio_job_status. GIF originals use DSH file attachments so the Host image normalizer cannot silently remove animation; an optional image attachment is a still preview.
 
 It restricts origins to HTTP loopback, bounds requests and responses, rejects secret-shaped keys, filesystem paths, and inline encoded images, strips paths/secrets from returned JSON, forwards cancellation, and preserves explicit failure/job states. It does not reinterpret accepted work as completion. Billable generation/expansion and local video export require an explicit user request.
 

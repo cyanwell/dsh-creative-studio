@@ -5,6 +5,17 @@ import { createStudioBridge, DEFAULT_ORIGIN, PAIRING_TOKEN_REF } from '../bridge
 const EXPLICIT_REQUEST_ID = '8c68337d-03ba-42fc-ae4b-0b348d819321'
 const JOB_ID = 'b02f2440-8876-4d92-b90f-918b87494df7'
 const ASSET_ID = 'd87c1195-e8ca-4d42-9b84-f6a7eea52e6b'
+const ANIMATED_GIF = new Uint8Array([
+  71, 73, 70, 56, 57, 97,
+  1, 0, 1, 0, 240, 0, 0,
+  0, 0, 0, 255, 255, 255,
+  33, 255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0,
+  33, 249, 4, 0, 2, 0, 0, 0,
+  44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0,
+  33, 249, 4, 0, 2, 0, 0, 0,
+  44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 76, 1, 0,
+  59,
+])
 
 function jsonResponse(value, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
@@ -182,18 +193,23 @@ test('image edit resolves DSH refs and posts bounded multipart bytes', async () 
   assert.equal(JSON.stringify(result).includes('test-pairing-secret'), false)
 })
 
-test('job polling stores Core GIF artifacts as Host attachment refs', async () => {
+test('job polling preserves animated GIF bytes as a DSH file attachment', async () => {
   const refs = []
   const calls = []
-  const saved = []
+  const savedImages = []
+  const savedFiles = []
   const bridge = createStudioBridge({
     origin: DEFAULT_ORIGIN,
     credentials: credentialsFor(refs, 'test-pairing-secret'),
     attachments: {
-      imageLimits: { maxImageBytes: 1024, mediaTypes: ['image/gif'] },
+      imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 2, maxMessageImageBytes: 2048, mediaTypes: ['image/gif'] },
+      async saveFile(input) {
+        savedFiles.push({ bytes: new Uint8Array(input.data), name: input.name })
+        return { attachmentId: 'host-gif-file-1', name: input.name, bytes: input.data.byteLength }
+      },
       async saveImage(input) {
-        saved.push({ bytes: input.data.byteLength, mediaType: input.mediaType })
-        return { attachmentId: 'host-gif-1', mediaType: input.mediaType, bytes: input.data.byteLength, width: 160, height: 120 }
+        savedImages.push({ bytes: input.data.byteLength, mediaType: input.mediaType })
+        return { attachmentId: 'host-gif-preview-1', mediaType: input.mediaType, bytes: input.data.byteLength, width: 1, height: 1 }
       },
     },
     fetchImpl: async (url) => {
@@ -211,12 +227,12 @@ test('job polling stores Core GIF artifacts as Host attachment refs', async () =
             updatedAt: '2026-11-29T00:00:10Z',
             progressPercent: 100,
             error: null,
-            artifacts: [{ assetId: ASSET_ID, mediaType: 'image/gif', bytes: 6, width: 160, height: 120 }],
+            artifacts: [{ assetId: ASSET_ID, mediaType: 'image/gif', bytes: ANIMATED_GIF.byteLength, width: 1, height: 1 }],
           },
         })
       }
       if (path === '/api/v1/jobs/' + JOB_ID + '/assets/' + ASSET_ID) {
-        return new Response(new Uint8Array([71, 73, 70, 56, 57, 97]), { status: 200, headers: { 'content-type': 'image/gif' } })
+        return new Response(ANIMATED_GIF, { status: 200, headers: { 'content-type': 'image/gif', 'content-length': String(ANIMATED_GIF.byteLength) } })
       }
       throw new Error('unexpected route')
     },
@@ -226,10 +242,17 @@ test('job polling stores Core GIF artifacts as Host attachment refs', async () =
   assert.equal(result.status, 'succeeded')
   assert.equal(result.requestId, EXPLICIT_REQUEST_ID)
   assert.equal(result.jobId, JOB_ID)
+  assert.equal(Buffer.from(ANIMATED_GIF).toString('hex').match(/21f904/g)?.length, 2)
   assert.deepEqual(calls, ['/api/v1/jobs/' + JOB_ID, '/api/v1/jobs/' + JOB_ID + '/assets/' + ASSET_ID])
-  assert.deepEqual(saved, [{ bytes: 6, mediaType: 'image/gif' }])
-  assert.equal(result.data.previewAttachments[0].attachment.attachmentId, 'host-gif-1')
-  assert.equal(result.data.previewAttachments[0].attachment.mediaType, 'image/gif')
+  assert.deepEqual(savedFiles, [{ bytes: ANIMATED_GIF, name: 'creative-studio-' + ASSET_ID + '.gif' }])
+  assert.deepEqual(savedImages, [{ bytes: ANIMATED_GIF.byteLength, mediaType: 'image/gif' }])
+  assert.deepEqual(result.data.previewAttachments.map((item) => item.type), ['file', 'image'])
+  assert.equal(result.data.previewAttachments[0].attachment.attachmentId, 'host-gif-file-1')
+  assert.equal(result.data.previewAttachments[0].attachment.name, 'creative-studio-' + ASSET_ID + '.gif')
+  assert.equal(result.data.previewAttachments[1].attachment.attachmentId, 'host-gif-preview-1')
+  const serialized = JSON.stringify(result)
+  assert.equal(serialized.includes(Buffer.from(ANIMATED_GIF).toString('base64')), false)
+  assert.equal(serialized.includes('D:\\AI\\'), false)
   assert.deepEqual(refs, [PAIRING_TOKEN_REF, PAIRING_TOKEN_REF])
 })
 
@@ -287,4 +310,57 @@ test('fetch timeout is distinct from an offline refusal', async () => {
   const result = await bridge.invoke('studio_status', {}, new AbortController().signal)
   assert.equal(result.status, 'timeout')
   assert.equal(result.error.code, 'timeout')
+})
+
+test('redirects fail closed and configured request/response/media byte limits are enforced', async () => {
+  let redirectMode
+  const redirectBridge = createStudioBridge({
+    fetchImpl: async (_url, init) => {
+      redirectMode = init.redirect
+      throw new TypeError('redirect rejected by fetch')
+    },
+  })
+  const redirected = await redirectBridge.invoke('studio_status', {}, new AbortController().signal)
+  assert.equal(redirectMode, 'error')
+  assert.equal(redirected.status, 'service_unavailable')
+
+  const responseLimitBridge = createStudioBridge({
+    maxResponseBytes: 1024,
+    fetchImpl: async () => new Response('x'.repeat(2048), { headers: { 'content-length': '2048' } }),
+  })
+  const oversizedResponse = await responseLimitBridge.invoke('studio_status', {}, new AbortController().signal)
+  assert.equal(oversizedResponse.status, 'response_too_large')
+
+  let requestCalls = 0
+  const requestLimitBridge = createStudioBridge({
+    maxRequestBytes: 1024,
+    credentials: credentialsFor([], 'test-pairing-secret'),
+    fetchImpl: async () => { requestCalls += 1; return jsonResponse({}) },
+  })
+  const oversizedRequest = await requestLimitBridge.invoke('studio_generate_image', {
+    profileId: 'profile-1', prompt: 'x'.repeat(2000), size: 'auto',
+  }, new AbortController().signal)
+  assert.equal(oversizedRequest.status, 'invalid_request')
+  assert.equal(requestCalls, 0)
+
+  let savedFiles = 0
+  const oversizedAssetBridge = createStudioBridge({
+    maxAssetBytes: 1024,
+    maxResponseBytes: 1024,
+    credentials: credentialsFor([], 'test-pairing-secret'),
+    attachments: {
+      async saveFile() { savedFiles += 1; return { attachmentId: 'unexpected', name: 'video.mp4', bytes: 1025 } },
+    },
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === '/api/v1/jobs/video-job') {
+        return jsonResponse({ status: 'succeeded', jobId: 'video-job', data: { state: 'succeeded', artifacts: [{ assetId: 'large-video', mediaType: 'video/mp4' }] } })
+      }
+      return new Response(new Uint8Array(1025), { headers: { 'content-type': 'video/mp4', 'content-length': '1025' } })
+    },
+  })
+  const videoResult = await oversizedAssetBridge.invoke('studio_job_status', { jobId: 'video-job' }, new AbortController().signal)
+  assert.equal(videoResult.ok, true)
+  assert.deepEqual(videoResult.data.previewAttachments, [])
+  assert.equal(videoResult.data.previewWarnings[0].code, 'response_too_large')
+  assert.equal(savedFiles, 0)
 })

@@ -78,7 +78,9 @@ fn job_receipt_reads_state_and_artifact_ids_from_data() {
                 }]
             }
         }),
+        request_id: None,
         downloaded_asset: None,
+        thumbnail_preview: None,
     };
     let receipt = decode_job_receipt(&reply).unwrap();
     assert_eq!(receipt.job_id, "00000000-0000-0000-0000-000000000001");

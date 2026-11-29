@@ -73,6 +73,10 @@ POST /api/v1/images/edit is multipart: exactly one JSON metadata part and one or
 Reference images must be PNG, JPEG, or WebP. Core checks the selected model edit capability. GIF output is rejected for edits.
 
 Completed job receipts contain artifact IDs, media types, byte lengths, and optional dimensions. Authorized clients download bytes from GET /api/v1/jobs/{jobId}/assets/{assetId}. The route streams the artifact and does not expose its absolute storage path.
+## Recent Works Gallery
+
+- GET /api/v1/gallery/recent?limit=N returns successful, readable image/GIF assets and exported MP4/WebM assets, sorted newest-first by completion time. limit defaults to 12 and is capped at 32; negative or non-integer values are rejected.
+- GET /api/v1/jobs/{jobId}/assets/{assetId}/thumbnail returns bounded image bytes without a JSON envelope. Image and GIF assets return image/png (GIF frame 0); exported videos return image/jpeg posters from local FFmpeg. If video poster extraction is unavailable, times out, or fails, Core returns a structured error pointing to the original asset route for playback; it does not fabricate a poster.
 
 ## Prompt Workbench API
 
@@ -114,7 +118,8 @@ The Host-only adapter exposes:
 - studio_prompt -> Prompt Workbench parse/compile/expand.
 - studio_comfyui -> status/actions/generate/history.
 - studio_video -> fixed video project/media routes.
-- studio_job_status -> GET /api/v1/jobs/{jobId}.
+- studio_gallery_recent -> GET /api/v1/gallery/recent and authorized asset downloads; GIF/video originals use DSH file attachment refs, with optional image previews.
+- studio_job_status -> GET /api/v1/jobs/{jobId}; completed GIF/video artifacts use file attachment refs.
 
 The adapter resolves CREATIVE_STUDIO_PAIRING_TOKEN via the DSH Host Credentials service; it is not a tool parameter. It rejects local file paths, secret-shaped arguments, and encoded inline image data. It forwards cancellation and reports structured errors. The adapter never starts or stops Core. Image/text provider calls and video export may incur costs or local resource use and require explicit user request.
 

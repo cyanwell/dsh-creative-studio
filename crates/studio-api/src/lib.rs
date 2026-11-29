@@ -54,6 +54,23 @@ pub struct SuccessEnvelope<T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct GalleryItem {
+    pub job_id: Uuid,
+    pub asset_id: Uuid,
+    pub media_type: String,
+    pub created_at: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryRecentResponse {
+    pub items: Vec<GalleryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ErrorEnvelope {
     pub request_id: Uuid,
     pub error: ApiError,

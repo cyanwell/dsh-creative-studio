@@ -5,20 +5,22 @@ mod video_routes;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, Request, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde::Serialize;
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use tokio::sync::Semaphore;
 use studio_api::{
-    ApiError, ApiErrorCode, CapabilitiesResponse, CapabilityStatus, ErrorEnvelope, HealthResponse, ImageEditMetadata,
-    ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, ProfileListResponse,
+    ApiError, ApiErrorCode, CapabilitiesResponse, CapabilityStatus, ErrorEnvelope, GalleryRecentResponse,
+    HealthResponse, ImageEditMetadata, ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt,
+    ProfileListResponse,
     ProfileUpsertRequest, ProviderCredentialRequest, SuccessEnvelope, validate_gif_options,
 };
-use studio_core::{CoreError, StudioCore};
+use studio_core::{CoreError, StudioCore, gallery_service::{GalleryError, GalleryThumbnail}};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -27,6 +29,7 @@ struct AppState {
     core: Arc<StudioCore>,
     comfy: comfy_routes::ComfyRouteState,
     video: Option<video_routes::VideoRouteState>,
+    thumbnail_slots: Arc<Semaphore>,
 }
 
 #[derive(Debug)]
@@ -110,6 +113,65 @@ fn map_core_error(error: CoreError, id: Uuid) -> HttpApiError {
             id,
             ApiErrorCode::InternalError,
             "Core operation failed",
+            false,
+        ),
+    }
+}
+
+fn map_gallery_error(error: GalleryError, id: Uuid) -> HttpApiError {
+    match error {
+        GalleryError::NotFound
+        | GalleryError::Video(video_routes::VideoServiceError::AssetNotFound | video_routes::VideoServiceError::ExportJobNotFound) => HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            id,
+            ApiErrorCode::JobNotFound,
+            "Asset not found",
+            false,
+        ),
+        GalleryError::ImageTooLarge => HttpApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "Image asset exceeds thumbnail limits",
+            false,
+        ),
+        GalleryError::InvalidImage | GalleryError::Video(video_routes::VideoServiceError::InvalidMedia) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "Asset cannot be used to create a thumbnail",
+            false,
+        ),
+        GalleryError::Video(video_routes::VideoServiceError::ToolUnavailable) => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            id,
+            ApiErrorCode::UnsupportedCapability,
+            "Local FFmpeg is unavailable; use GET /api/v1/jobs/{jobId}/assets/{assetId} for video playback; no thumbnail was fabricated",
+            true,
+        ),
+        GalleryError::Video(video_routes::VideoServiceError::ToolTimeout) => HttpApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            id,
+            ApiErrorCode::UpstreamError,
+            "Video thumbnail extraction timed out; use GET /api/v1/jobs/{jobId}/assets/{assetId} for video playback; no thumbnail was fabricated",
+            true,
+        ),
+        GalleryError::Video(video_routes::VideoServiceError::ToolFailed(_) | video_routes::VideoServiceError::EmptyOutput) => HttpApiError::new(
+            StatusCode::BAD_GATEWAY,
+            id,
+            ApiErrorCode::UpstreamError,
+            "Local FFmpeg could not extract a video thumbnail; use GET /api/v1/jobs/{jobId}/assets/{assetId} for video playback; no thumbnail was fabricated",
+            true,
+        ),
+        GalleryError::Storage(_)
+        | GalleryError::Receipt(_)
+        | GalleryError::Io(_)
+        | GalleryError::Lock
+        | GalleryError::Video(_) => HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Gallery operation failed",
             false,
         ),
     }
@@ -545,6 +607,115 @@ async fn asset_download(
     Ok(response)
 }
 
+async fn gallery_recent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<SuccessEnvelope<GalleryRecentResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let limit = query
+        .get("limit")
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .map_err(|_| HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "limit must be a non-negative integer",
+            false,
+        ))?
+        .unwrap_or(12)
+        .min(32);
+    let core = state.core.clone();
+    let video = state.video.as_ref().map(|route| route.video.clone());
+    let result = tokio::task::spawn_blocking(move || core.gallery_recent(limit, video.as_deref()))
+        .await
+        .map_err(|_| HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Gallery query failed",
+            false,
+        ))?;
+    result
+        .map(|value| success(id, value))
+        .map_err(|error| map_gallery_error(error, id))
+}
+
+async fn asset_thumbnail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((job_text, asset_text)): Path<(String, String)>,
+) -> Result<Response, HttpApiError> {
+    let id = request_id(&headers);
+    let (Ok(job_id), Ok(asset_id)) = (Uuid::parse_str(&job_text), Uuid::parse_str(&asset_text)) else {
+        return Err(HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            id,
+            ApiErrorCode::JobNotFound,
+            "Asset not found",
+            false,
+        ));
+    };
+    let permit = state.thumbnail_slots.clone().try_acquire_owned().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            id,
+            ApiErrorCode::ServiceUnavailable,
+            "Thumbnail service is busy; retry shortly",
+            true,
+        )
+    })?;
+    let core = state.core.clone();
+    let video = state.video.as_ref().map(|route| route.video.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(thumbnail) = core.image_thumbnail(job_id, asset_id)? {
+            return Ok::<_, GalleryError>(Some(thumbnail));
+        }
+        match video {
+            Some(video) => video
+                .video_thumbnail_for_job(job_id, asset_id)
+                .map_err(GalleryError::from),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|_| HttpApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        id,
+        ApiErrorCode::InternalError,
+        "Thumbnail worker failed",
+        false,
+    ))?;
+    let thumbnail = result.map_err(|error| map_gallery_error(error, id))?.ok_or_else(|| {
+        HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            id,
+            ApiErrorCode::JobNotFound,
+            "Asset not found",
+            false,
+        )
+    })?;
+    Ok(thumbnail_response(thumbnail))
+}
+
+fn thumbnail_response(thumbnail: GalleryThumbnail) -> Response {
+    let content_length = thumbnail.bytes.len().to_string();
+    let mut response = Response::new(Body::from(thumbnail.bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(thumbnail.media_type),
+    );
+    if let Ok(value) = HeaderValue::from_str(&content_length) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn root() -> &'static str {
     "dsh-creative-studio Core API v1"
 }
@@ -555,8 +726,10 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/profiles", get(profiles))
         .route("/api/v1/images/generate", post(generate_image))
         .route("/api/v1/images/edit", post(edit_image))
+        .route("/api/v1/gallery/recent", get(gallery_recent))
         .route("/api/v1/jobs/{id}", get(job_status))
         .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
+        .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let admin = Router::new()
         .route("/api/v1/profiles/{id}", put(upsert_profile))
@@ -598,7 +771,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(state) => Some(state),
         Err(error) => { tracing::warn!(%error, "Video service is unavailable"); None }
     };
-    let state = AppState { core, comfy, video };
+    let state = AppState { core, comfy, video, thumbnail_slots: Arc::new(Semaphore::new(2)) };
     let app = app_router(state);
     let port = std::env::var("CREATIVE_STUDIO_PORT")
         .ok()
@@ -632,6 +805,7 @@ mod tests {
             core: core.clone(),
             comfy: comfy_routes::state_from_core(core.clone()),
             video: None,
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -659,6 +833,7 @@ mod tests {
             core: core.clone(),
             comfy: comfy_routes::state_from_core(core.clone()),
             video: Some(video_routes::state_from_core(core.clone()).unwrap()),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
         };
 
         let response = capabilities(State(state), HeaderMap::new()).await.unwrap();
@@ -700,6 +875,42 @@ mod tests {
             .parse()
             .unwrap();
         (status, text)
+    }
+
+    #[tokio::test]
+    async fn gallery_routes_require_bearer_and_reject_non_uuid_asset_ids_structurally() {
+        let (address, server, _core) = start_mock_server().await;
+        let (status, _) = request(address, "GET", "/api/v1/gallery/recent", None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (status, response) = request(
+            address,
+            "GET",
+            "/api/v1/gallery/recent?limit=12",
+            Some("mock-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let envelope: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(envelope["status"], "succeeded");
+        assert_eq!(envelope["data"]["items"].as_array().unwrap().len(), 0);
+
+        let (status, response) = request(
+            address,
+            "GET",
+            "/api/v1/jobs/not-a-uuid/assets/not-a-uuid/thumbnail",
+            Some("mock-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND.as_u16());
+        let envelope: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(envelope["error"]["code"], "job_not_found");
+        assert!(!response.contains("assets"));
+        server.abort();
     }
 
     fn profile_json() -> String {

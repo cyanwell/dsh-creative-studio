@@ -3,14 +3,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use studio_api::{ApiError, ApiErrorCode, ArtifactRef, JobReceipt, JobState};
+use studio_api::{ApiError, ApiErrorCode, ArtifactRef, GalleryItem, JobReceipt, JobState};
+use super::gallery_service::{
+    GalleryThumbnail, MAX_THUMBNAIL_BYTES, read_thumbnail_cache, write_thumbnail_cache,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -18,6 +21,9 @@ const MAX_CLIPS: usize = 256;
 const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_DIMENSION: u32 = 3840;
 const OUTPUT_CAPTURE_LIMIT: usize = 1024 * 1024;
+const MAX_VIDEO_THUMBNAIL_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const VIDEO_THUMBNAIL_TIMEOUT_MS: u64 = 8000;
+const VIDEO_THUMBNAIL_EDGE: u32 = 320;
 
 #[derive(Debug, Error)]
 pub enum VideoServiceError {
@@ -233,6 +239,7 @@ pub struct VideoService {
     media_dir: PathBuf,
     export_dir: PathBuf,
     db: Mutex<Connection>,
+    thumbnail_lock: Mutex<()>,
     config: VideoConfig,
 }
 
@@ -297,6 +304,7 @@ impl VideoService {
             media_dir,
             export_dir,
             db: Mutex::new(db),
+            thumbnail_lock: Mutex::new(()),
             config,
         })
     }
@@ -603,6 +611,203 @@ impl VideoService {
         };
         let path = self.asset_path(&record)?;
         Ok(Some((path, record.media_type)))
+    }
+
+    pub fn recent_export_gallery_items(&self) -> Result<Vec<GalleryItem>, VideoServiceError> {
+        let rows = {
+            let db = self.db()?;
+            let exists = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_export_jobs')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !exists {
+                return Ok(Vec::new());
+            }
+            let mut statement = db.prepare(
+                "SELECT id,receipt_json FROM video_export_jobs WHERE state='succeeded' ORDER BY updated_at DESC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut items = Vec::new();
+        for (stored_job_id, encoded) in rows {
+            let (Ok(job_id), Ok(receipt)) = (
+                Uuid::parse_str(&stored_job_id),
+                serde_json::from_str::<JobReceipt>(&encoded),
+            ) else {
+                continue;
+            };
+            if receipt.job_id != job_id || receipt.state != JobState::Succeeded {
+                continue;
+            }
+            for artifact in &receipt.artifacts {
+                let Ok(asset_id) = Uuid::parse_str(&artifact.asset_id) else {
+                    continue;
+                };
+                if !matches!(artifact.media_type.as_str(), "video/mp4" | "video/webm") {
+                    continue;
+                }
+                let Some((path, media_type)) = self.registered_export_path(job_id, &receipt, asset_id)? else {
+                    continue;
+                };
+                let available = File::open(path)
+                    .and_then(|file| file.metadata())
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+                if !available {
+                    continue;
+                }
+                items.push(GalleryItem {
+                    job_id,
+                    asset_id,
+                    media_type,
+                    created_at: receipt.updated_at.clone(),
+                    width: artifact.width.unwrap_or(0),
+                    height: artifact.height.unwrap_or(0),
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn video_thumbnail_for_job(
+        &self,
+        job_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<Option<GalleryThumbnail>, VideoServiceError> {
+        let row = {
+            let db = self.db()?;
+            db.query_row(
+                "SELECT state,receipt_json FROM video_export_jobs WHERE id=?1",
+                [job_id.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        };
+        let Some((stored_state, encoded)) = row else {
+            return Ok(None);
+        };
+        if stored_state != "succeeded" {
+            return Ok(None);
+        }
+        let receipt: JobReceipt = serde_json::from_str(&encoded)?;
+        if receipt.job_id != job_id || receipt.state != JobState::Succeeded {
+            return Ok(None);
+        }
+        let Some(artifact) = receipt.artifacts.iter().find(|artifact| {
+            Uuid::parse_str(&artifact.asset_id).ok() == Some(asset_id)
+                && matches!(artifact.media_type.as_str(), "video/mp4" | "video/webm")
+        }) else {
+            return Ok(None);
+        };
+        let Some((source_path, media_type)) = self.registered_export_path(job_id, &receipt, asset_id)? else {
+            return Ok(None);
+        };
+        if media_type != artifact.media_type || File::open(&source_path).is_err() {
+            return Err(VideoServiceError::AssetNotFound);
+        }
+
+        let _guard = self.thumbnail_lock.lock().map_err(|_| VideoServiceError::Lock)?;
+        let cache_path = self
+            .data_dir
+            .join("gallery-thumbnails")
+            .join("video")
+            .join(format!("{job_id}-{asset_id}.jpg"));
+        if let Some(bytes) = read_thumbnail_cache(&cache_path)? {
+            if valid_video_thumbnail(&bytes) {
+                return Ok(Some(GalleryThumbnail { media_type: "image/jpeg", bytes }));
+            }
+            let _ = fs::remove_file(&cache_path);
+        }
+
+        let source_len = fs::metadata(&source_path)?.len();
+        if source_len == 0 || source_len > MAX_VIDEO_THUMBNAIL_INPUT_BYTES {
+            return Err(VideoServiceError::InvalidMedia);
+        }
+        let mut args: Vec<OsString> = [
+            "-hide_banner", "-nostdin", "-v", "error", "-threads", "1",
+            "-filter_threads", "1", "-protocol_whitelist", "file,crypto,data",
+            "-ss", "0", "-i",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        args.push(source_path.as_os_str().to_owned());
+        args.extend([
+            OsString::from("-map"),
+            OsString::from("0:v:0"),
+            OsString::from("-frames:v"),
+            OsString::from("1"),
+            OsString::from("-an"),
+            OsString::from("-vf"),
+            OsString::from(format!(
+                "scale={VIDEO_THUMBNAIL_EDGE}:{VIDEO_THUMBNAIL_EDGE}:force_original_aspect_ratio=decrease"
+            )),
+            OsString::from("-threads"),
+            OsString::from("1"),
+            OsString::from("-q:v"),
+            OsString::from("7"),
+            OsString::from("-f"),
+            OsString::from("image2pipe"),
+            OsString::from("-vcodec"),
+            OsString::from("mjpeg"),
+            OsString::from("pipe:1"),
+        ]);
+        let output = run_tool(&self.ffmpeg_path(), &args, VIDEO_THUMBNAIL_TIMEOUT_MS)?;
+        if output.stdout.is_empty()
+            || output.stdout.len() > MAX_THUMBNAIL_BYTES
+            || !valid_video_thumbnail(&output.stdout)
+        {
+            return Err(VideoServiceError::EmptyOutput);
+        }
+        if let Err(error) = write_thumbnail_cache(&cache_path, &output.stdout) {
+            if let Some(bytes) = read_thumbnail_cache(&cache_path)? {
+                if valid_video_thumbnail(&bytes) {
+                    return Ok(Some(GalleryThumbnail { media_type: "image/jpeg", bytes }));
+                }
+            }
+            return Err(VideoServiceError::Io(error));
+        }
+        Ok(Some(GalleryThumbnail { media_type: "image/jpeg", bytes: output.stdout }))
+    }
+
+    fn registered_export_path(
+        &self,
+        job_id: Uuid,
+        receipt: &JobReceipt,
+        asset_id: Uuid,
+    ) -> Result<Option<(PathBuf, String)>, VideoServiceError> {
+        if receipt.job_id != job_id
+            || receipt.state != JobState::Succeeded
+            || !receipt.artifacts.iter().any(|item| {
+                Uuid::parse_str(&item.asset_id).ok() == Some(asset_id)
+                    && matches!(item.media_type.as_str(), "video/mp4" | "video/webm")
+            })
+        {
+            return Ok(None);
+        }
+        let record = {
+            let db = self.db()?;
+            load_asset(&db, &asset_id.to_string())?
+        };
+        let Some(record) = record.filter(|item| item.kind == "export") else {
+            return Ok(None);
+        };
+        if !matches!(record.media_type.as_str(), "video/mp4" | "video/webm")
+            || !receipt.artifacts.iter().any(|item| {
+                Uuid::parse_str(&item.asset_id).ok() == Some(asset_id)
+                    && item.media_type == record.media_type
+            })
+        {
+            return Ok(None);
+        }
+        match self.asset_path(&record) {
+            Ok(path) => Ok(Some((path, record.media_type))),
+            Err(VideoServiceError::AssetNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>, VideoServiceError> {
@@ -1324,6 +1529,22 @@ fn run_process(
     let stdout = stdout_reader.join().unwrap_or_default();
     let _stderr = stderr_reader.join().unwrap_or_default();
     Ok(ProgramOutput { status, stdout })
+}
+
+fn valid_video_thumbnail(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
+        return false;
+    }
+    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+        Ok(value) if value.format() == Some(image::ImageFormat::Jpeg) => value,
+        _ => return false,
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(VIDEO_THUMBNAIL_EDGE);
+    limits.max_image_height = Some(VIDEO_THUMBNAIL_EDGE);
+    limits.max_alloc = Some(2 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().is_ok()
 }
 
 fn to_api_error(error: &VideoServiceError) -> ApiError {

@@ -314,6 +314,15 @@ try {
                 $nl = [Environment]::NewLine
                 $launcher = '@echo off' + $nl + 'setlocal' + $nl + 'set "CREATIVE_STUDIO_PORT=' + $ServerPort + '"' + $nl + '"%~dp0studio-server.exe" %*' + $nl + 'exit /b %errorlevel%' + $nl
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/run-studio-server.cmd') -Bytes ([System.Text.Encoding]::ASCII.GetBytes($launcher)) -Timestamp $timestamp
+                $studioLauncher = @($included | Where-Object { $_.Path -ceq 'scripts/start-studio.ps1' })
+                if ($studioLauncher.Count -ne 1) { throw 'Studio launcher source is missing from HEAD.' }
+                [byte[]]$studioLauncherBytes = $contentByObject[$studioLauncher[0].ObjectId]
+                if ($studioLauncherBytes.Length -lt 3 -or $studioLauncherBytes[0] -ne 0xef -or $studioLauncherBytes[1] -ne 0xbb -or $studioLauncherBytes[2] -ne 0xbf) {
+                    $studioLauncherBytes = [byte[]]([byte[]](0xef, 0xbb, 0xbf) + $studioLauncherBytes)
+                }
+                Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/start-studio.ps1') -Bytes $studioLauncherBytes -Timestamp $timestamp
+                $studioStartCmd = '@echo off' + $nl + 'setlocal' + $nl + 'chcp 65001 >nul' + $nl + 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0start-studio.ps1" -Port ' + $ServerPort + $nl + 'if errorlevel 1 pause' + $nl
+                Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/start-studio.cmd') -Bytes ([System.Text.Encoding]::ASCII.GetBytes($studioStartCmd)) -Timestamp $timestamp
                 $manifest = [ordered]@{
                     architecture = 'windows-amd64'
                     commit = $commit

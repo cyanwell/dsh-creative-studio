@@ -1,7 +1,7 @@
 use reqwest::{Method, Url, blocking::{Client, multipart}};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{io::Read, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{io::{Cursor, Read}, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 pub const DEFAULT_ORIGIN: &str = "http://127.0.0.1:47321";
@@ -14,8 +14,11 @@ pub trait CredentialProvider: Send + Sync {
 pub struct ApiReply {
     pub http_status: u16,
     pub body: Value,
+    pub request_id: Option<String>,
     pub downloaded_asset: Option<DownloadedAsset>,
+    pub thumbnail_preview: Option<PreviewPixels>,
 }
+
 
 #[derive(Clone, Debug)]
 pub struct DownloadedAsset {
@@ -36,10 +39,23 @@ pub struct PreviewPixels {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryItem {
+    pub job_id: String,
+    pub asset_id: String,
+    pub media_type: String,
+    #[serde(default)]
+    pub created_at: Value,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ApiError {
     pub code: String,
     pub message: String,
+    pub request_id: Option<String>,
 }
 
 impl ApiError {
@@ -47,7 +63,13 @@ impl ApiError {
         Self {
             code: code.to_owned(),
             message: message.into(),
+            request_id: None,
         }
+    }
+
+    fn with_request_id(mut self, request_id: &str) -> Self {
+        self.request_id = Some(request_id.to_owned());
+        self
     }
 }
 
@@ -217,6 +239,9 @@ pub enum ApiCall {
     Health,
     Capabilities,
     Profiles,
+    GalleryRecent { limit: usize },
+    GalleryThumbnail { job_id: String, asset_id: String },
+    SaveLocalAsset { source: PathBuf, destination: PathBuf },
     SaveProfile {
         id: String,
         profile: ProfileUpdate,
@@ -309,7 +334,7 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(origin: &str, credentials: Arc<dyn CredentialProvider>) -> Result<Self, ApiError> {
         let parsed = Url::parse(origin.trim())
-            .map_err(|_| ApiError::local("invalid_origin", "Enter a valid API origin."))?;
+            .map_err(|_| ApiError::local("invalid_origin", "请输入有效的 API 地址。"))?;
         let host = parsed.host_str().unwrap_or_default();
         let host = host.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(host);
         let loopback = host
@@ -326,7 +351,7 @@ impl ApiClient {
         {
             return Err(ApiError::local(
                 "invalid_origin",
-                "The API origin must use a numeric loopback IP over HTTP(S), without a path or embedded credentials.",
+                "API 地址必须使用数字形式的本机回环 IP 和 HTTP(S)，且不能包含路径或内嵌凭据。",
             ));
         }
         let client = Client::builder()
@@ -335,7 +360,7 @@ impl ApiClient {
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(90))
             .build()
-            .map_err(|_| ApiError::local("client_init", "Could not initialize the HTTP client."))?;
+            .map_err(|_| ApiError::local("client_init", "无法初始化 HTTP 客户端。"))?;
         Ok(Self {
             origin: origin.trim().trim_end_matches('/').to_owned(),
             client,
@@ -348,6 +373,24 @@ impl ApiClient {
             ApiCall::Health => self.json(Method::GET, "/health", None, false),
             ApiCall::Capabilities => self.json(Method::GET, "/api/v1/capabilities", None, true),
             ApiCall::Profiles => self.json(Method::GET, "/api/v1/profiles", None, true),
+            ApiCall::GalleryRecent { limit } => self.json(
+                Method::GET,
+                &format!("/api/v1/gallery/recent?limit={}", limit.clamp(1, 20)),
+                None,
+                true,
+            ),
+            ApiCall::GalleryThumbnail { job_id, asset_id } => self.gallery_thumbnail(&job_id, &asset_id),
+            ApiCall::SaveLocalAsset { source, destination } => {
+                std::fs::copy(&source, &destination)
+                    .map(|_| ApiReply {
+                        http_status: 200,
+                        body: json!({"saved": true}),
+                        request_id: None,
+                        downloaded_asset: None,
+                        thumbnail_preview: None,
+                    })
+                    .map_err(|error| ApiError::local("asset_save", format!("无法保存作品：{error}")))
+            }
             ApiCall::SaveProfile { id, profile } => self.json(
                 Method::PUT,
                 &format!("/api/v1/profiles/{}", path_segment(&id)),
@@ -456,56 +499,60 @@ impl ApiClient {
         }
     }
 
+    fn send(&self, request: reqwest::blocking::RequestBuilder) -> Result<(reqwest::blocking::Response, String), ApiError> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let response = request.header("X-Request-Id", request_id.clone()).send()
+            .map_err(|error| transport_error(error, &request_id))?;
+        Ok((response, request_id))
+    }
+
     fn store_profile_credential(
         &self,
         profile_id: &str,
         credential: Zeroizing<String>,
     ) -> Result<ApiReply, ApiError> {
         let token = self.credentials.pairing_token().filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| ApiError::local("credential_unconfigured", "Pairing token is not configured."))?;
+            .ok_or_else(|| ApiError::local("credential_unconfigured", "尚未配置 Core 配对码。"))?;
         let mut body = Zeroizing::new(Vec::with_capacity(credential.len() + 18));
         body.extend_from_slice(b"{\"credential\":");
         serde_json::to_writer(&mut *body, credential.as_str())
-            .map_err(|_| ApiError::local("credential_encode", "Could not encode the provider credential."))?;
+            .map_err(|_| ApiError::local("credential_encode", "无法编码服务商密钥。"))?;
         body.push(b'}');
         let request = self.client.put(format!(
             "{}/api/v1/profiles/{}/credential", self.origin, path_segment(profile_id)
         ))
-            .header("X-Request-Id", uuid::Uuid::new_v4().to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .bearer_auth(token.as_str());
         let request_body = std::mem::take(&mut *body);
         drop(credential);
-        let response = request.body(request_body).send().map_err(transport_error)?;
-        self.read_response(response)
+        let (response, request_id) = self.send(request.body(request_body))?;
+        self.read_response(response, &request_id)
     }
 
     fn upload_video(&self, file: &PathBuf) -> Result<ApiReply, ApiError> {
         const MAX_VIDEO_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
         let metadata = std::fs::metadata(file)
-            .map_err(|_| ApiError::local("input_unavailable", "Could not read the selected video file."))?;
+            .map_err(|_| ApiError::local("input_unavailable", "无法读取所选视频文件。"))?;
         if !metadata.is_file() || metadata.len() == 0 {
-            return Err(ApiError::local("invalid_request", "Select a non-empty video file."));
+            return Err(ApiError::local("invalid_request", "请选择非空视频文件。"));
         }
         if metadata.len() > MAX_VIDEO_UPLOAD_BYTES {
-            return Err(ApiError::local("video_too_large", "Video file exceeds the 512 MiB HTTP limit."));
+            return Err(ApiError::local("video_too_large", "视频文件超过 HTTP 上传上限（512 MiB）。"));
         }
         let file_name = file.file_name().and_then(|value| value.to_str()).unwrap_or("video").to_owned();
         let part = multipart::Part::file(file)
-            .map_err(|_| ApiError::local("input_unavailable", "Could not open the selected video file."))?
+            .map_err(|_| ApiError::local("input_unavailable", "无法打开所选视频文件。"))?
             .file_name(file_name.clone())
             .mime_str(video_mime(&file_name))
-            .map_err(|_| ApiError::local("invalid_request", "Unsupported video media type."))?;
+            .map_err(|_| ApiError::local("invalid_request", "不支持此视频格式。"))?;
         let form = multipart::Form::new().part("file", part);
         let token = self.credentials.pairing_token().filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| ApiError::local("credential_unconfigured", "Pairing token is not configured."))?;
-        let response = self.client.post(format!("{}/api/v1/video/media", self.origin))
-            .header("X-Request-Id", uuid::Uuid::new_v4().to_string())
+            .ok_or_else(|| ApiError::local("credential_unconfigured", "尚未配置 Core 配对码。"))?;
+        let request = self.client.post(format!("{}/api/v1/video/media", self.origin))
             .bearer_auth(token.as_str())
-            .multipart(form)
-            .send()
-            .map_err(transport_error)?;
-        self.read_response(response)
+            .multipart(form);
+        let (response, request_id) = self.send(request)?;
+        self.read_response(response, &request_id)
     }
 
     fn json(
@@ -517,8 +564,7 @@ impl ApiClient {
     ) -> Result<ApiReply, ApiError> {
         let mut request = self
             .client
-            .request(method, format!("{}{}", self.origin, path))
-            .header("X-Request-Id", uuid::Uuid::new_v4().to_string());
+            .request(method, format!("{}{}", self.origin, path));
         if authenticated {
             let token = self
                 .credentials
@@ -527,7 +573,7 @@ impl ApiClient {
                 .ok_or_else(|| {
                     ApiError::local(
                         "credential_unconfigured",
-                        "Pairing token is not configured in memory.",
+                        "尚未在内存中配置 Core 配对码。",
                     )
                 })?;
             request = request.bearer_auth(token.as_str());
@@ -535,14 +581,15 @@ impl ApiClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        self.read_response(request.send().map_err(transport_error)?)
+        let (response, request_id) = self.send(request)?;
+        self.read_response(response, &request_id)
     }
 
     fn download_asset(&self, job_id: &str, asset_id: &str) -> Result<ApiReply, ApiError> {
         let job_id = uuid::Uuid::parse_str(job_id)
-            .map_err(|_| ApiError::local("invalid_response", "Core returned an invalid job id."))?;
+            .map_err(|_| ApiError::local("invalid_response", "Core 返回的任务 ID 无效。"))?;
         let asset_id = uuid::Uuid::parse_str(asset_id)
-            .map_err(|_| ApiError::local("invalid_response", "Core returned an invalid asset id."))?;
+            .map_err(|_| ApiError::local("invalid_response", "Core 返回的作品 ID 无效。"))?;
         let token = self
             .credentials
             .pairing_token()
@@ -550,10 +597,10 @@ impl ApiClient {
             .ok_or_else(|| {
                 ApiError::local(
                     "credential_unconfigured",
-                    "Pairing token is not configured in memory.",
+                    "尚未在内存中配置 Core 配对码。",
                 )
             })?;
-        let response = self
+        let request = self
             .client
             .get(format!(
                 "{}/api/v1/jobs/{}/assets/{}",
@@ -561,12 +608,10 @@ impl ApiClient {
                 path_segment(&job_id.to_string()),
                 path_segment(&asset_id.to_string())
             ))
-            .header("X-Request-Id", uuid::Uuid::new_v4().to_string())
-            .bearer_auth(token.as_str())
-            .send()
-            .map_err(transport_error)?;
+            .bearer_auth(token.as_str());
+        let (response, request_id) = self.send(request)?;
         if !response.status().is_success() {
-            return self.read_response(response);
+            return self.read_response(response, &request_id);
         }
         const MAX_IMAGE_ASSET_BYTES: u64 = 50 * 1024 * 1024;
         const MAX_VIDEO_ASSET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -582,28 +627,28 @@ impl ApiClient {
             .to_ascii_lowercase();
         let max_bytes = if media_type.starts_with("video/") { MAX_VIDEO_ASSET_BYTES } else { MAX_IMAGE_ASSET_BYTES };
         if response.content_length().is_some_and(|size| size > max_bytes) {
-            return Err(ApiError::local("asset_too_large", "Core asset exceeds the desktop download limit."));
+            return Err(ApiError::local("asset_too_large", "Core 作品超过桌面端下载上限。"));
         }
         let extension = asset_extension(&media_type);
         let file_name = format!("{asset_id}.{extension}");
         let directory = std::env::temp_dir().join("dsh-creative-studio");
         std::fs::create_dir_all(&directory)
-            .map_err(|_| ApiError::local("asset_storage", "Could not create the temporary asset directory."))?;
+            .map_err(|_| ApiError::local("asset_storage", "无法创建临时作品目录。"))?;
         let temp_path = directory.join(&file_name);
         let mut output = std::fs::File::create(&temp_path)
-            .map_err(|_| ApiError::local("asset_storage", "Could not store the downloaded asset."))?;
+            .map_err(|_| ApiError::local("asset_storage", "无法保存下载的作品。"))?;
         let copied = match std::io::copy(&mut response.take(max_bytes.saturating_add(1)), &mut output) {
             Ok(copied) => copied,
             Err(_) => {
                 drop(output);
                 let _ = std::fs::remove_file(&temp_path);
-                return Err(ApiError::local("asset_download", "Could not read the Core asset stream."));
+                return Err(ApiError::local("asset_download", "无法读取 Core 作品数据流。"));
             }
         };
         drop(output);
         if copied == 0 || copied > max_bytes {
             let _ = std::fs::remove_file(&temp_path);
-            return Err(ApiError::local("asset_too_large", "Core returned an empty asset or exceeded the desktop download limit."));
+            return Err(ApiError::local("asset_too_large", "Core 返回的作品为空或超过桌面端下载上限。"));
         }
         let bytes = media_type.starts_with("image/").then(|| std::fs::read(&temp_path).ok()).flatten();
         let preview = bytes.as_deref().and_then(|bytes| image::load_from_memory(bytes).ok()).map(|image| {
@@ -623,6 +668,7 @@ impl ApiClient {
                 "mediaType": media_type.clone(),
                 "bytes": copied,
             }),
+            request_id: Some(request_id),
             downloaded_asset: Some(DownloadedAsset {
                 job_id: job_id.to_string(),
                 asset_id: asset_id.to_string(),
@@ -633,6 +679,60 @@ impl ApiClient {
                 is_gif,
                 preview,
             }),
+            thumbnail_preview: None,
+        })
+    }
+
+    fn gallery_thumbnail(&self, job_id: &str, asset_id: &str) -> Result<ApiReply, ApiError> {
+        const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_THUMBNAIL_PIXELS: u64 = 8 * 1024 * 1024;
+        let job_id = uuid::Uuid::parse_str(job_id)
+            .map_err(|_| ApiError::local("invalid_response", "Core 返回的任务 ID 无效。"))?;
+        let asset_id = uuid::Uuid::parse_str(asset_id)
+            .map_err(|_| ApiError::local("invalid_response", "Core 返回的作品 ID 无效。"))?;
+        let token = self.credentials.pairing_token().filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ApiError::local("credential_unconfigured", "尚未在内存中配置 Core 配对码。"))?;
+        let request = self.client.get(format!(
+            "{}/api/v1/jobs/{}/assets/{}/thumbnail",
+            self.origin, path_segment(&job_id.to_string()), path_segment(&asset_id.to_string())
+        ))
+            .bearer_auth(token.as_str());
+        let (response, request_id) = self.send(request)?;
+        if !response.status().is_success() {
+            return self.read_response(response, &request_id);
+        }
+        if response.content_length().is_some_and(|size| size > MAX_THUMBNAIL_BYTES) {
+            return Err(ApiError::local("thumbnail_too_large", "作品缩略图超过 4 MiB 限制。"));
+        }
+        let status = response.status().as_u16();
+        let mut bytes = Vec::with_capacity(response.content_length().unwrap_or(0).min(MAX_THUMBNAIL_BYTES) as usize);
+        response.take(MAX_THUMBNAIL_BYTES + 1).read_to_end(&mut bytes)
+            .map_err(|_| ApiError::local("thumbnail_download", "无法读取作品缩略图。"))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+            return Err(ApiError::local("thumbnail_too_large", "作品缩略图为空或超过 4 MiB 限制。"));
+        }
+        let reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()
+            .map_err(|_| ApiError::local("thumbnail_decode", "作品缩略图格式不受支持。"))?;
+        let (width, height) = reader.into_dimensions()
+            .map_err(|_| ApiError::local("thumbnail_decode", "无法读取作品缩略图尺寸。"))?;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 || u64::from(width) * u64::from(height) > MAX_THUMBNAIL_PIXELS {
+            return Err(ApiError::local("thumbnail_dimensions", "作品缩略图超过 800 万像素限制。"));
+        }
+        let image = image::load_from_memory(&bytes)
+            .map_err(|_| ApiError::local("thumbnail_decode", "无法解码作品缩略图。"))?
+            .thumbnail(1280, 720)
+            .to_rgba8();
+        let preview = PreviewPixels {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            rgba: image.into_raw(),
+        };
+        Ok(ApiReply {
+            http_status: status,
+            body: json!({"thumbnailReady": true}),
+            request_id: Some(request_id),
+            downloaded_asset: None,
+            thumbnail_preview: Some(preview),
         })
     }
 
@@ -644,7 +744,7 @@ impl ApiClient {
         if files.is_empty() {
             return Err(ApiError::local(
                 "invalid_request",
-                "Select at least one reference image.",
+                "请至少选择一张参考图。",
             ));
         }
         let token = self
@@ -654,11 +754,11 @@ impl ApiClient {
             .ok_or_else(|| {
                 ApiError::local(
                     "credential_unconfigured",
-                    "Pairing token is not configured in memory.",
+                    "尚未在内存中配置 Core 配对码。",
                 )
             })?;
         let metadata = serde_json::to_string(&metadata).map_err(|_| {
-            ApiError::local("invalid_request", "Could not encode image edit metadata.")
+            ApiError::local("invalid_request", "无法编码图片编辑参数。")
         })?;
         let mut form = multipart::Form::new().text("metadata", metadata);
         for path in files {
@@ -670,55 +770,62 @@ impl ApiClient {
             let bytes = std::fs::read(&path).map_err(|_| {
                 ApiError::local(
                     "input_unavailable",
-                    format!("Could not read selected image: {name}"),
+                    format!("无法读取所选图片：{name}"),
                 )
             })?;
             let mime = image_mime(&name);
             let part = multipart::Part::bytes(bytes)
                 .file_name(name)
                 .mime_str(mime)
-                .map_err(|_| ApiError::local("invalid_request", "Unsupported image media type."))?;
+                .map_err(|_| ApiError::local("invalid_request", "不支持此图片格式。"))?;
             form = form.part("images", part);
         }
         let request = self
             .client
             .post(format!("{}/api/v1/images/edit", self.origin))
-            .header("X-Request-Id", uuid::Uuid::new_v4().to_string())
             .bearer_auth(token.as_str())
             .multipart(form);
-        self.read_response(request.send().map_err(transport_error)?)
+        let (response, request_id) = self.send(request)?;
+        self.read_response(response, &request_id)
     }
 
-    fn read_response(&self, response: reqwest::blocking::Response) -> Result<ApiReply, ApiError> {
+    fn read_response(&self, response: reqwest::blocking::Response, request_id: &str) -> Result<ApiReply, ApiError> {
+        let response_request_id = response.headers().get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(request_id)
+            .to_owned();
         let status = response.status().as_u16();
         let body: Value = response.json().map_err(|_| {
             ApiError::local(
                 "invalid_response",
-                format!("Core returned a non-JSON response (HTTP {status})."),
-            )
+                format!("Core 返回了非 JSON 响应（HTTP {status}）。"),
+            ).with_request_id(&response_request_id)
         })?;
         Ok(ApiReply {
             http_status: status,
             body,
+            request_id: Some(response_request_id),
             downloaded_asset: None,
+            thumbnail_preview: None,
         })
     }
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, ApiError> {
     serde_json::to_value(value)
-        .map_err(|_| ApiError::local("invalid_request", "Could not encode the typed request."))
+        .map_err(|_| ApiError::local("invalid_request", "无法编码请求参数。"))
 }
 
-fn transport_error(error: reqwest::Error) -> ApiError {
+fn transport_error(error: reqwest::Error, request_id: &str) -> ApiError {
     let message = if error.is_timeout() {
-        "Core request timed out."
+        "Core 请求超时。"
     } else if error.is_connect() {
-        "Core is offline or refused the connection."
+        "无法连接到 Core，服务可能尚未启动或连接被拒绝。"
     } else {
-        "Core request failed before a response was received."
+        "Core 在返回响应前发生网络错误。"
     };
-    ApiError::local("service_unavailable", message)
+    ApiError::local("service_unavailable", message).with_request_id(request_id)
 }
 
 fn asset_extension(media_type: &str) -> &'static str {
