@@ -10,7 +10,7 @@ Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API�
 - 提示词工坊、渠道设置和首页使用原生中文界面；首页以 Core 的最近图像/GIF 或视频封面为主视觉，空态不放占位作品。
 - 丹房内置文生图 graph 移植自 `dsh-comfyui-panel`。完成任务可通过授权导入端点下载首张已完成输出并收入 Studio Gallery；history 仍保留状态投影。
 - OpenAI-compatible image edits 保留原 multipart，并支持 Image Gen 的 `jsonImageUrlArray` 和 `formReferenceImages` 请求形状。profile 能力逐模型选择格式，extraBody 和尺寸继续由 Core 校验。
-- DSH Host bridge 新增 `studio_preview_image_gen_profile`：用户明确触发后，只预览 Image Gen 配置里的非秘密模型、URL、尺寸表和 credential configured 状态；不写 profile、不读取或转移 key。
+- DSH Host bridge 新增 `studio_preview_image_gen_profile`：用户明确触发后，只预览 Image Gen 配置里的非秘密模型、URL、尺寸表和 credential configured 状态；不写 profile、不读取或转移 key。 binary archive includes project LICENSE, THIRD_PARTY_NOTICES, and the adapted dsh-image-gen Apache-2.0 license.
 - Windows x64 包提供启动脚本，分别运行独立 Core 和原生桌面端。桌面端关闭不会停止 Core。
 
 本轮验证：`cargo test --workspace --locked --offline --jobs 1` 为 77 passed、0 failed、1 ignored（需要本机 FFmpeg 的测试）；`studio-server` 和 `dsh-creative-studio-desktop` release build 成功；DSH bridge Node 测试 15/15 通过。另从 Image Gen 当前已配置的 OpenAI-compatible provider 成功生成 1 张 PNG（模型 `gpt-image-2.6-sunburst`）。该调用经过 Image Gen 插件，不是 Studio Core Profile 的 provider 请求。ComfyUI 当前未运行，未做真实 ComfyUI 生成；Host bridge 源码已更新安装目录，但插件状态仍 inactive，需宿主重新加载后才能 live 调用。原生窗口启动请求被审批拒绝，未做窗口截图验收。

@@ -264,7 +264,8 @@ try {
         if (Test-SuspectedCredential -Text $text) { [void]$problems.Add($file.Path) }
         $contentByObject[$file.ObjectId] = $bytes
         $included.Add($file)
-        if ([System.IO.Path]::GetFileName($file.Path) -match '^(?i:LICENSE|COPYING)(\..+)?$') { $licenseFiles += $file }
+        $licenseName = [System.IO.Path]::GetFileName($file.Path)
+        if (($licenseName -match '^(?i:LICENSE|COPYING)(\..+)?$') -or $licenseName -in @('THIRD_PARTY_NOTICES.md', 'dsh-image-gen-APACHE-2.0-LICENSE.txt')) { $licenseFiles += $file }
     }
     if ($problems.Count -gt 0) {
         Write-PathReport -Label 'Problem paths (content is never printed)' -Paths @($problems)

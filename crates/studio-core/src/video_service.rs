@@ -1,3 +1,6 @@
+use super::gallery_service::{
+    GalleryThumbnail, MAX_THUMBNAIL_BYTES, read_thumbnail_cache, write_thumbnail_cache,
+};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -11,9 +14,6 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use studio_api::{ApiError, ApiErrorCode, ArtifactRef, GalleryItem, JobReceipt, JobState};
-use super::gallery_service::{
-    GalleryThumbnail, MAX_THUMBNAIL_BYTES, read_thumbnail_cache, write_thumbnail_cache,
-};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -650,7 +650,9 @@ impl VideoService {
                 if !matches!(artifact.media_type.as_str(), "video/mp4" | "video/webm") {
                     continue;
                 }
-                let Some((path, media_type)) = self.registered_export_path(job_id, &receipt, asset_id)? else {
+                let Some((path, media_type)) =
+                    self.registered_export_path(job_id, &receipt, asset_id)?
+                else {
                     continue;
                 };
                 let available = File::open(path)
@@ -702,14 +704,19 @@ impl VideoService {
         }) else {
             return Ok(None);
         };
-        let Some((source_path, media_type)) = self.registered_export_path(job_id, &receipt, asset_id)? else {
+        let Some((source_path, media_type)) =
+            self.registered_export_path(job_id, &receipt, asset_id)?
+        else {
             return Ok(None);
         };
         if media_type != artifact.media_type || File::open(&source_path).is_err() {
             return Err(VideoServiceError::AssetNotFound);
         }
 
-        let _guard = self.thumbnail_lock.lock().map_err(|_| VideoServiceError::Lock)?;
+        let _guard = self
+            .thumbnail_lock
+            .lock()
+            .map_err(|_| VideoServiceError::Lock)?;
         let cache_path = self
             .data_dir
             .join("gallery-thumbnails")
@@ -717,7 +724,10 @@ impl VideoService {
             .join(format!("{job_id}-{asset_id}.jpg"));
         if let Some(bytes) = read_thumbnail_cache(&cache_path)? {
             if valid_video_thumbnail(&bytes) {
-                return Ok(Some(GalleryThumbnail { media_type: "image/jpeg", bytes }));
+                return Ok(Some(GalleryThumbnail {
+                    media_type: "image/jpeg",
+                    bytes,
+                }));
             }
             let _ = fs::remove_file(&cache_path);
         }
@@ -727,9 +737,19 @@ impl VideoService {
             return Err(VideoServiceError::InvalidMedia);
         }
         let mut args: Vec<OsString> = [
-            "-hide_banner", "-nostdin", "-v", "error", "-threads", "1",
-            "-filter_threads", "1", "-protocol_whitelist", "file,crypto,data",
-            "-ss", "0", "-i",
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-ss",
+            "0",
+            "-i",
         ]
         .into_iter()
         .map(OsString::from)
@@ -765,12 +785,18 @@ impl VideoService {
         if let Err(error) = write_thumbnail_cache(&cache_path, &output.stdout) {
             if let Some(bytes) = read_thumbnail_cache(&cache_path)? {
                 if valid_video_thumbnail(&bytes) {
-                    return Ok(Some(GalleryThumbnail { media_type: "image/jpeg", bytes }));
+                    return Ok(Some(GalleryThumbnail {
+                        media_type: "image/jpeg",
+                        bytes,
+                    }));
                 }
             }
             return Err(VideoServiceError::Io(error));
         }
-        Ok(Some(GalleryThumbnail { media_type: "image/jpeg", bytes: output.stdout }))
+        Ok(Some(GalleryThumbnail {
+            media_type: "image/jpeg",
+            bytes: output.stdout,
+        }))
     }
 
     fn registered_export_path(
@@ -1535,10 +1561,11 @@ fn valid_video_thumbnail(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
         return false;
     }
-    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
-        Ok(value) if value.format() == Some(image::ImageFormat::Jpeg) => value,
-        _ => return false,
-    };
+    let mut reader =
+        match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+            Ok(value) if value.format() == Some(image::ImageFormat::Jpeg) => value,
+            _ => return false,
+        };
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(VIDEO_THUMBNAIL_EDGE);
     limits.max_image_height = Some(VIDEO_THUMBNAIL_EDGE);
@@ -1696,20 +1723,42 @@ mod tests {
         let service = VideoService::open_at(&dir, VideoConfig::default()).unwrap();
         let input = dir.join("synthetic.mp4");
         let mut args: Vec<OsString> = [
-            "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-            "color=c=blue:s=160x120:r=30:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        ].into_iter().map(OsString::from).collect();
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:r=30:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         args.push(input.as_os_str().to_owned());
         run_tool(&service.ffmpeg_path(), &args, 30_000).unwrap();
-        let media = service.import_media("synthetic.mp4", fs::File::open(input).unwrap()).unwrap();
+        let media = service
+            .import_media("synthetic.mp4", fs::File::open(input).unwrap())
+            .unwrap();
         let project = service.create_project("Synthetic export").unwrap();
         let project = service.add_clip(&project.id, &media.media_id).unwrap();
         assert_eq!(project.clips.len(), 1);
         for (format, expected_mime) in [("mp4", "video/mp4"), ("webm", "video/webm")] {
-            let (job, created) = service.enqueue_export(Uuid::new_v4(), &project.id, format).unwrap();
+            let (job, created) = service
+                .enqueue_export(Uuid::new_v4(), &project.id, format)
+                .unwrap();
             assert!(created);
             let receipt = service.run_export_job(job.job_id).unwrap();
-            assert_eq!(receipt.state, JobState::Succeeded, "{format}: {:?}", receipt.error);
+            assert_eq!(
+                receipt.state,
+                JobState::Succeeded,
+                "{format}: {:?}",
+                receipt.error
+            );
             let artifact = &receipt.artifacts[0];
             let id = Uuid::parse_str(&artifact.asset_id).unwrap();
             let (path, mime) = service.video_asset_path(id).unwrap().unwrap();

@@ -110,6 +110,8 @@ try {
     Write-FixtureText -Root $repo -RelativePath 'src/lib.rs' -Text "pub fn fixture() -> bool { true }`n"
     Write-FixtureText -Root $repo -RelativePath 'plain.txt' -Text "Not a PE executable.`n"
     Write-FixtureText -Root $repo -RelativePath 'LICENSE' -Text "Fixture license text.`n"
+    Write-FixtureText -Root $repo -RelativePath 'THIRD_PARTY_NOTICES.md' -Text "Fixture third-party notice.`n"
+    Write-FixtureText -Root $repo -RelativePath 'dsh-image-gen-APACHE-2.0-LICENSE.txt' -Text "Fixture Apache license.`n"
     Write-FixtureText -Root $repo -RelativePath 'scripts/start-studio.ps1' -Text "# Synthetic launcher fixture`n"
     Invoke-LocalGit -Repository $repo -Arguments @('add', '--all') | Out-Null
     Invoke-LocalGit -Repository $repo -Arguments @('commit', '--quiet', '-m', 'fixture') | Out-Null
@@ -148,8 +150,12 @@ try {
     $sourcePrefix = [System.IO.Path]::GetFileNameWithoutExtension($sourceZip.Name)
     $readmeEntry = $sourcePrefix + '/README.md'
     $licenseEntry = $sourcePrefix + '/LICENSE'
+    $noticeEntry = $sourcePrefix + '/THIRD_PARTY_NOTICES.md'
+    $apacheEntry = $sourcePrefix + '/dsh-image-gen-APACHE-2.0-LICENSE.txt'
     Assert-True ($sourceEntries.ContainsKey($readmeEntry)) 'Source ZIP is missing README.md.'
     Assert-True ($sourceEntries.ContainsKey($licenseEntry)) 'Source ZIP is missing extensionless LICENSE.'
+    Assert-True ($sourceEntries.ContainsKey($noticeEntry)) 'Source ZIP is missing third-party notices.'
+    Assert-True ($sourceEntries.ContainsKey($apacheEntry)) 'Source ZIP is missing the third-party Apache license.'
     $archivedReadme = [System.Text.UTF8Encoding]::new($false, $true).GetString($sourceEntries[$readmeEntry])
     Assert-True ($archivedReadme -ceq $headReadme) 'Source ZIP did not contain committed HEAD README content.'
     Assert-True (-not $archivedReadme.Contains('WORKTREE_ONLY_MARKER')) 'Source ZIP included the modified working-tree README.'
@@ -158,7 +164,7 @@ try {
 
     $binaryEntries = Read-ZipEntries -Path $binaryZip.FullName
     $binaryPrefix = [System.IO.Path]::GetFileNameWithoutExtension($binaryZip.Name)
-    foreach ($entryName in @('studio-server.exe', 'dsh-creative-studio.exe', 'run-studio-server.cmd', 'start-studio.ps1', 'start-studio.cmd', 'release-config.json', 'LICENSE')) {
+    foreach ($entryName in @('studio-server.exe', 'dsh-creative-studio.exe', 'run-studio-server.cmd', 'start-studio.ps1', 'start-studio.cmd', 'release-config.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dsh-image-gen-APACHE-2.0-LICENSE.txt')) {
         Assert-True ($binaryEntries.ContainsKey($binaryPrefix + '/' + $entryName)) ('Binary ZIP is missing ' + $entryName)
     }
     $cmdText = [System.Text.Encoding]::ASCII.GetString($binaryEntries[$binaryPrefix + '/start-studio.cmd'])
