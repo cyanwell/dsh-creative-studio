@@ -1,0 +1,347 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [ValidateSet('All', 'Source', 'Binary')][string]$PackageType = 'All',
+    [string]$OutputDirectory,
+    [string]$ServerExe,
+    [string]$DesktopExe,
+    [ValidateRange(1, 65535)][int]$ServerPort = 47321,
+    [switch]$RequireLicense,
+    [string]$RepositoryRoot = (Join-Path $PSScriptRoot '..')
+)
+$ErrorActionPreference = 'Stop'
+try { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop } catch { throw 'Required .NET System.IO.Compression support could not be loaded.' }
+$script:GitPath = $null
+$script:RepoRoot = $null
+
+function Get-GitExecutable {
+    $known = 'C:/Users/pc/AppData/Local/Programs/Git/cmd/git.exe'
+    if (Test-Path -LiteralPath $known -PathType Leaf) { return $known }
+    $command = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    throw 'git.exe was not found. Install Git or add it to PATH.'
+}
+function Assert-GitArguments {
+    param([string[]]$GitArguments)
+    if (-not $GitArguments -or $GitArguments.Count -eq 0) { throw 'Git command arguments failed strict validation.' }
+    foreach ($argument in $GitArguments) {
+        if ($null -eq $argument -or $argument -notmatch '^[A-Za-z0-9._%+=:/-]+$') { throw 'Git command arguments failed strict validation.' }
+    }
+    $joined = [string]::Join(' ', $GitArguments)
+    $fixedCommands = @(
+        'rev-parse --show-toplevel',
+        'rev-parse --verify HEAD',
+        'ls-tree -r -l -z --full-tree HEAD',
+        'diff --name-only -z --no-ext-diff HEAD --',
+        'ls-files --others --exclude-standard -z',
+        'ls-files -z',
+        'show -s --format=%ct HEAD'
+    )
+    if ($fixedCommands -contains $joined) { return }
+    if ($GitArguments.Count -eq 3 -and $GitArguments[0] -eq 'cat-file' -and $GitArguments[1] -eq 'blob' -and $GitArguments[2] -match '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { return }
+    throw 'Git command arguments failed strict validation.'
+}
+function Invoke-GitRaw {
+    param([string[]]$GitArguments)
+    Assert-GitArguments -GitArguments $GitArguments
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $script:GitPath
+    $start.WorkingDirectory = $script:RepoRoot
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.Arguments = [string]::Join(' ', $GitArguments)
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $start
+    if (-not $process.Start()) { throw 'Could not start Git.' }
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $memory = New-Object System.IO.MemoryStream
+    $process.StandardOutput.BaseStream.CopyTo($memory)
+    $process.WaitForExit()
+    $null = $stderrTask.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) {
+        $memory.Dispose()
+        $process.Dispose()
+        throw ('Git command failed: git ' + $GitArguments[0])
+    }
+    $bytes = $memory.ToArray()
+    $memory.Dispose()
+    $process.Dispose()
+    return ,$bytes
+}
+function Invoke-GitText {
+    param([string[]]$GitArguments)
+    $bytes = Invoke-GitRaw -GitArguments $GitArguments
+    try { return [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes) }
+    catch { throw 'Git returned output that is not valid UTF-8.' }
+}
+function Split-NulList {
+    param([string]$Value)
+    return @([regex]::Split($Value, '\x00') | Where-Object { $_.Length -gt 0 })
+}
+function Get-PathExtension {
+    param([string]$Path)
+    return [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+}
+function Test-ExcludedPath {
+    param([string]$Path)
+    $normalized = $Path.Replace('\', '/').TrimStart('/')
+    $lower = $normalized.ToLowerInvariant()
+    $segments = @($lower.Split('/', [System.StringSplitOptions]::RemoveEmptyEntries))
+    $blockedSegments = @('.git', '.svn', '.hg', 'target', 'node_modules', 'dist', 'build', 'release-artifacts', 'data', 'local-data', 'prompt-data', 'characters', 'character', 'personas', 'persona', 'portraits', 'character-assets', 'legacy', 'old', 'archive', 'archives', 'backup', 'backups', 'runtime', 'state', 'logs', 'cache', 'tmp', 'temp', 'output', 'outputs', 'secrets', 'credentials')
+    foreach ($segment in $segments) { if ($blockedSegments -contains $segment) { return $true } }
+    if ($lower.StartsWith('apps/studio-server/apps/')) { return $true }
+    $leaf = [System.IO.Path]::GetFileName($lower)
+    if ($leaf -in @('tags_cn.json', 'chars_app.json', 'chars_extra.json', 'styles.json')) { return $true }
+    if ($leaf -eq '.env' -or ($leaf.StartsWith('.env.') -and $leaf -ne '.env.example')) { return $true }
+    if ($leaf -match '^(id_rsa|id_ed25519|credentials(\..+)?|secrets(\..+)?)$') { return $true }
+    if ((Get-PathExtension $lower) -in @('.pem', '.key', '.pfx', '.p12', '.sqlite', '.sqlite3', '.db', '.log')) { return $true }
+    if ($segments -contains 'assets' -and $segments -contains 'prompt-workbench') { return $true }
+    if ($lower -match '(^|/)(old|legacy|backup|archive)[-_ .]') { return $true }
+    return $false
+}
+function Test-SourceTextPath {
+    param([string]$Path)
+    if (Test-ExcludedPath $Path) { return $false }
+    $extension = Get-PathExtension $Path
+    $allowed = @('.rs', '.toml', '.lock', '.md', '.txt', '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.yml', '.yaml', '.html', '.css', '.svg', '.xml', '.sql', '.sh', '.ps1', '.properties')
+    if ([System.IO.Path]::GetFileName($Path) -match '^(?i:LICENSE|COPYING)(\..+)?$') { return $true }
+    if ($Path -match '(^|/)\.gitignore$' -or $Path -match '(^|/)\.gitattributes$' -or $Path -match '(^|/)\.editorconfig$') { return $true }
+    return ($allowed -contains $extension)
+}
+function Write-PathReport {
+    param([string]$Label, [string[]]$Paths)
+    $unique = @($Paths | Sort-Object -Unique)
+    if ($unique.Count -eq 0) { return }
+    [Console]::WriteLine(('{0} ({1})' -f $Label, $unique.Count))
+    foreach ($path in $unique) { [Console]::WriteLine(('  ' + $path)) }
+}
+function Get-HeadFiles {
+    $raw = Invoke-GitRaw -GitArguments @('ls-tree', '-r', '-l', '-z', '--full-tree', 'HEAD')
+    $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($raw)
+    $files = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in (Split-NulList $text)) {
+        $tab = $entry.IndexOf([char]9)
+        if ($tab -lt 0) { throw 'Git tree entry could not be parsed.' }
+        $meta = $entry.Substring(0, $tab).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+        if ($meta.Count -lt 4 -or $meta[1] -ne 'blob') { continue }
+        $files.Add([pscustomobject]@{ Mode = $meta[0]; ObjectId = $meta[2]; Size = [int64]$meta[3]; Path = $entry.Substring($tab + 1) })
+    }
+    return $files
+}
+function Get-IndexPaths {
+    $raw = Invoke-GitRaw -GitArguments @('ls-files', '-z')
+    try { $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($raw) }
+    catch { throw 'Git index paths are not valid UTF-8.' }
+    return (Split-NulList $text)
+}
+function Get-BlobBytes {
+    param([string]$ObjectId)
+    return ,(Invoke-GitRaw -GitArguments @('cat-file', 'blob', $ObjectId))
+}
+function Test-SuspectedCredential {
+    param([string]$Text)
+    $patterns = @(
+        '-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----',
+        '\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b',
+        '(?im)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\b\s*[:=]\s*(?:"(?!YOUR_|REPLACE_|CHANGE_ME|CHANGEME|EXAMPLE|PLACEHOLDER|<)[^"]{8,}"|''(?!YOUR_|REPLACE_|CHANGE_ME|CHANGEME|EXAMPLE|PLACEHOLDER|<)[^'']{8,}'')',
+        '(?im)\bBearer\s+[A-Za-z0-9._~+/-]{24,}'
+    )
+    foreach ($pattern in $patterns) { if ([System.Text.RegularExpressions.Regex]::IsMatch($Text, $pattern)) { return $true } }
+    return $false
+}
+function Get-ReleaseDirtyPaths {
+    $paths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $diff = Invoke-GitText -GitArguments @('diff', '--name-only', '-z', '--no-ext-diff', 'HEAD', '--')
+    foreach ($path in (Split-NulList $diff)) { if (Test-SourceTextPath $path) { [void]$paths.Add($path) } }
+    $untracked = Invoke-GitText -GitArguments @('ls-files', '--others', '--exclude-standard', '-z')
+    foreach ($path in (Split-NulList $untracked)) { if (Test-SourceTextPath $path) { [void]$paths.Add($path) } }
+    return @($paths)
+}
+function Test-Amd64Pe {
+    param([string]$Path)
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($stream.Length -lt 0x40) { return $false }
+        $reader = [System.IO.BinaryReader]::new($stream)
+        if ($reader.ReadUInt16() -ne 0x5A4D) { return $false }
+        $stream.Position = 0x3c
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -lt 0x40 -or $peOffset -gt ($stream.Length - 24)) { return $false }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) { return $false }
+        $machine = $reader.ReadUInt16()
+        $stream.Position = $peOffset + 4 + 18
+        $characteristics = $reader.ReadUInt16()
+        return ($machine -eq 0x8664 -and ($characteristics -band 0x2000) -eq 0)
+    }
+    finally { $stream.Dispose() }
+}
+function Resolve-Executable {
+    param([string]$Provided, [string]$Name)
+    if ($Provided) {
+        $candidate = if ([System.IO.Path]::IsPathRooted($Provided)) { $Provided } else { Join-Path $script:RepoRoot $Provided }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw ('Executable not found: ' + $Name) }
+        return (Resolve-Path -LiteralPath $candidate).Path
+    }
+    $candidates = @((Join-Path $script:RepoRoot ('target/x86_64-pc-windows-msvc/release/' + $Name)), (Join-Path $script:RepoRoot ('target/x86_64-pc-windows-gnu/release/' + $Name)), (Join-Path $script:RepoRoot ('target/release/' + $Name)))
+    foreach ($candidate in $candidates) { if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Resolve-Path -LiteralPath $candidate).Path } }
+    $parameter = if ($Name -eq 'studio-server.exe') { 'ServerExe' } else { 'DesktopExe' }
+    throw ('Executable not found; pass -' + $parameter + ' or build the Windows x64 release binary.')
+}
+function Get-CommitTimestamp {
+    $value = (Invoke-GitText -GitArguments @('show', '-s', '--format=%ct', 'HEAD')).Trim()
+    $date = [DateTimeOffset]::FromUnixTimeSeconds([int64]$value)
+    if ($date.Year -lt 1980) { return [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero) }
+    if ($date.Year -gt 2107) { return [DateTimeOffset]::new(2107, 12, 31, 23, 59, 58, [TimeSpan]::Zero) }
+    return $date
+}
+function Add-ZipBytes {
+    param([System.IO.Compression.ZipArchive]$Archive, [string]$Name, [byte[]]$Bytes, [DateTimeOffset]$Timestamp)
+    $entry = $Archive.CreateEntry($Name, [System.IO.Compression.CompressionLevel]::Optimal)
+    $entry.LastWriteTime = $Timestamp
+    $stream = $entry.Open()
+    try { $stream.Write($Bytes, 0, $Bytes.Length) } finally { $stream.Dispose() }
+}
+function Add-ZipFile {
+    param([System.IO.Compression.ZipArchive]$Archive, [string]$Name, [string]$Path, [DateTimeOffset]$Timestamp)
+    $entry = $Archive.CreateEntry($Name, [System.IO.Compression.CompressionLevel]::Optimal)
+    $entry.LastWriteTime = $Timestamp
+    $sourceStream = [System.IO.File]::OpenRead($Path)
+    $outputStream = $entry.Open()
+    try { $sourceStream.CopyTo($outputStream) } finally { $outputStream.Dispose(); $sourceStream.Dispose() }
+}
+function New-ZipFile {
+    param([string]$Path, [scriptblock]$Build)
+    $file = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $archive = [System.IO.Compression.ZipArchive]::new($file, [System.IO.Compression.ZipArchiveMode]::Create, $false, [System.Text.UTF8Encoding]::new($false))
+        try { & $Build $archive } finally { $archive.Dispose() }
+    }
+    finally { $file.Dispose() }
+}
+
+try {
+    $script:GitPath = Get-GitExecutable
+    $script:RepoRoot = (Resolve-Path -LiteralPath $RepositoryRoot).Path
+    $rootResult = (Invoke-GitText -GitArguments @('rev-parse', '--show-toplevel')).Trim()
+    if (-not $rootResult) { throw 'The requested directory is not a Git work tree.' }
+    $script:RepoRoot = [System.IO.Path]::GetFullPath($rootResult)
+    $commit = (Invoke-GitText -GitArguments @('rev-parse', '--verify', 'HEAD')).Trim()
+    if (-not $commit) { throw 'Git HEAD is missing; commit the release source before packaging.' }
+    $shortCommit = $commit.Substring(0, [Math]::Min(12, $commit.Length))
+    $files = @(Get-HeadFiles)
+    if ($files.Count -eq 0) { throw 'Git HEAD contains no files.' }
+    $excludedTrackedPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in (Get-IndexPaths)) { if (Test-ExcludedPath $path) { [void]$excludedTrackedPaths.Add($path) } }
+    foreach ($file in $files) { if (Test-ExcludedPath $file.Path) { [void]$excludedTrackedPaths.Add($file.Path) } }
+    if ($excludedTrackedPaths.Count -gt 0) {
+        Write-PathReport -Label 'Git index or HEAD contains excluded paths (content is never printed)' -Paths @($excludedTrackedPaths)
+        throw 'Tracked excluded paths must be removed before packaging.'
+    }
+    $dirtyPaths = @(Get-ReleaseDirtyPaths)
+    if ($dirtyPaths.Count -gt 0) {
+        Write-PathReport -Label 'Uncommitted release-source paths' -Paths $dirtyPaths
+        throw 'Release-source changes must be committed before packaging from Git HEAD.'
+    }
+    foreach ($requiredPath in @('Cargo.toml', 'Cargo.lock', 'apps/studio-server/Cargo.toml', 'apps/studio-desktop/Cargo.toml')) {
+        if (-not ($files | Where-Object { $_.Path -ceq $requiredPath })) { throw ('Required source file is missing from HEAD: ' + $requiredPath) }
+    }
+    $included = [System.Collections.Generic.List[object]]::new()
+    $problems = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $contentByObject = @{}
+    $licenseFiles = @()
+    foreach ($file in $files) {
+        if (Test-ExcludedPath $file.Path) { continue }
+        if (-not (Test-SourceTextPath $file.Path)) { continue }
+        if ($file.Path.StartsWith('/') -or $file.Path -match '^[A-Za-z]:' -or $file.Path.Split('/') -contains '..') { [void]$problems.Add($file.Path); continue }
+        if ($file.Mode -notin @('100644', '100755') -or $file.Size -gt 10485760) { [void]$problems.Add($file.Path); continue }
+        $bytes = Get-BlobBytes -ObjectId $file.ObjectId
+        if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { [void]$problems.Add($file.Path); continue }
+        try { $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes) }
+        catch { [void]$problems.Add($file.Path); continue }
+        if (Test-SuspectedCredential -Text $text) { [void]$problems.Add($file.Path) }
+        $contentByObject[$file.ObjectId] = $bytes
+        $included.Add($file)
+        if ([System.IO.Path]::GetFileName($file.Path) -match '^(?i:LICENSE|COPYING)(\..+)?$') { $licenseFiles += $file }
+    }
+    if ($problems.Count -gt 0) {
+        Write-PathReport -Label 'Problem paths (content is never printed)' -Paths @($problems)
+        throw ('Source safety checks found {0} problem file(s).' -f $problems.Count)
+    }
+    if ($RequireLicense -and $licenseFiles.Count -eq 0) { throw 'A license was required, but Git HEAD has no project LICENSE or COPYING file; no license was generated.' }
+
+    $serverPath = $null
+    $desktopPath = $null
+    if ($PackageType -in @('All', 'Binary')) {
+        $serverPath = Resolve-Executable -Provided $ServerExe -Name 'studio-server.exe'
+        $desktopPath = Resolve-Executable -Provided $DesktopExe -Name 'dsh-creative-studio.exe'
+        if (-not (Test-Amd64Pe -Path $serverPath)) { throw 'studio-server.exe is not a valid Windows PE AMD64 image.' }
+        if (-not (Test-Amd64Pe -Path $desktopPath)) { throw 'dsh-creative-studio.exe is not a valid Windows PE AMD64 image.' }
+    }
+
+    $timestamp = Get-CommitTimestamp
+    $prefix = 'dsh-creative-studio'
+    $outputRoot = if ($OutputDirectory) { [System.IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $script:RepoRoot 'release-artifacts' }
+    $sourcesZip = Join-Path $outputRoot ($prefix + '-source-' + $shortCommit + '.zip')
+    $binaryZip = Join-Path $outputRoot ($prefix + '-windows-x64-' + $shortCommit + '.zip')
+    $checksums = Join-Path $outputRoot ($prefix + '-SHA256SUMS-' + $shortCommit + '.txt')
+    if ($PackageType -eq 'Source') { $binaryZip = $null }
+    if ($PackageType -eq 'Binary') { $sourcesZip = $null }
+    $finalPaths = @($sourcesZip, $binaryZip, $checksums) | Where-Object { $_ }
+    foreach ($path in $finalPaths) { if (Test-Path -LiteralPath $path) { throw ('Output already exists; refusing to overwrite: ' + $path) } }
+    [void](New-Item -ItemType Directory -Path $outputRoot -Force)
+    $tempSuffix = '.tmp-' + [Guid]::NewGuid().ToString('N')
+    $temporary = @{}
+    try {
+        if ($sourcesZip) {
+            $tempSource = $sourcesZip + $tempSuffix
+            $temporary[$sourcesZip] = $tempSource
+            New-ZipFile -Path $tempSource -Build {
+                param($archive)
+                foreach ($file in $included) { Add-ZipBytes -Archive $archive -Name ($prefix + '-source-' + $shortCommit + '/' + $file.Path) -Bytes $contentByObject[$file.ObjectId] -Timestamp $timestamp }
+            }
+        }
+        if ($binaryZip) {
+            $tempBinary = $binaryZip + $tempSuffix
+            $temporary[$binaryZip] = $tempBinary
+            New-ZipFile -Path $tempBinary -Build {
+                param($archive)
+                $binaryPrefix = $prefix + '-windows-x64-' + $shortCommit
+                Add-ZipFile -Archive $archive -Name ($binaryPrefix + '/studio-server.exe') -Path $serverPath -Timestamp $timestamp
+                Add-ZipFile -Archive $archive -Name ($binaryPrefix + '/dsh-creative-studio.exe') -Path $desktopPath -Timestamp $timestamp
+                $nl = [Environment]::NewLine
+                $launcher = '@echo off' + $nl + 'setlocal' + $nl + 'set "CREATIVE_STUDIO_PORT=' + $ServerPort + '"' + $nl + '"%~dp0studio-server.exe" %*' + $nl + 'exit /b %errorlevel%' + $nl
+                Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/run-studio-server.cmd') -Bytes ([System.Text.Encoding]::ASCII.GetBytes($launcher)) -Timestamp $timestamp
+                $manifest = [ordered]@{
+                    architecture = 'windows-amd64'
+                    commit = $commit
+                    server = [ordered]@{ executable = 'studio-server.exe'; port = $ServerPort; portEnvironmentVariable = 'CREATIVE_STUDIO_PORT' }
+                    desktop = [ordered]@{ executable = 'dsh-creative-studio.exe'; defaultApiOrigin = 'http://127.0.0.1:47321'; apiOriginCanBeChangedInUi = $true }
+                } | ConvertTo-Json -Depth 5
+                Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/release-config.json') -Bytes ([System.Text.UTF8Encoding]::new($false).GetBytes($manifest + [Environment]::NewLine)) -Timestamp $timestamp
+                foreach ($license in $licenseFiles) { Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + [System.IO.Path]::GetFileName($license.Path)) -Bytes $contentByObject[$license.ObjectId] -Timestamp $timestamp }
+            }
+        }
+        $sumLines = [System.Collections.Generic.List[string]]::new()
+        foreach ($finalPath in @($sourcesZip, $binaryZip) | Where-Object { $_ }) {
+            $hash = (Get-FileHash -LiteralPath $temporary[$finalPath] -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines.Add($hash + '  ' + [System.IO.Path]::GetFileName($finalPath))
+        }
+        $tempSums = $checksums + $tempSuffix
+        $temporary[$checksums] = $tempSums
+        [System.IO.File]::WriteAllText($tempSums, (($sumLines -join [Environment]::NewLine) + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
+        foreach ($finalPath in $temporary.Keys) { [System.IO.File]::Move($temporary[$finalPath], $finalPath) }
+    }
+    finally {
+        foreach ($tempPath in $temporary.Values) { if (Test-Path -LiteralPath $tempPath -PathType Leaf) { Remove-Item -LiteralPath $tempPath -Force } }
+    }
+    [Console]::WriteLine(('HEAD: ' + $shortCommit))
+    [Console]::WriteLine(('Source files: ' + $included.Count))
+    foreach ($path in $finalPaths) { [Console]::WriteLine(('Created: ' + $path)) }
+    [Console]::WriteLine(('SHA256 file: ' + $checksums))
+}
+catch {
+    [Console]::Error.WriteLine(('ERROR: ' + $_.Exception.Message))
+    exit 1
+}

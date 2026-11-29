@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Creative Studio 宿主桥接",
+    "description": "将 DSH Host 工具连接到本机 dsh-creative-studio Core API 的可选适配器。"
+  }
+}

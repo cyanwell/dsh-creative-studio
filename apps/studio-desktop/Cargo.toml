@@ -1,0 +1,23 @@
+[package]
+name = "dsh-creative-studio-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native eframe GUI client for dsh-creative-studio Core"
+
+[[bin]]
+name = "dsh-creative-studio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }

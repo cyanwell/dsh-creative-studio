@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/studio-api",
+  "crates/studio-core",
+  "crates/prompt-workbench",
+  "apps/studio-server",
+  "apps/studio-desktop",
+]

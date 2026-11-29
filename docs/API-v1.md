@@ -1,0 +1,123 @@
+# Core HTTP API v1
+
+This document describes the implemented loopback HTTP routes. Rust Core owns validation, credentials, jobs, and persistence. The native GUI and optional DSH Host adapter call this same API; it is not a general-purpose proxy.
+
+## Transport and Security
+
+- Default origin: http://127.0.0.1:47321; Core binds only to loopback. The server port is selected with CREATIVE_STUDIO_PORT; the DSH adapter origin is separate configuration.
+- The plain-text GET / route and GET /health are unauthenticated. All other routes require Authorization: Bearer <token>. Normal routes accept the Core API bearer token; profile administration routes require the distinct Core admin bearer token. The Core provisions these in Windows Credential Manager.
+- Do not place bearer values in command examples, tool arguments, logs, source control, or DSH plugin metadata. The desktop client can use a masked, in-process token override; otherwise its Windows credential provider supplies the Core token.
+- Provider API keys are managed by Studio Profiles and resolved by Core just in time through Windows Credential Manager. The DSH bridge cannot create or overwrite provider credentials.
+- Image edit uses bounded multipart/form-data (one JSON metadata field and ordered images parts). It does not use base64-in-JSON. Request bodies have fixed limits in the server; the bridge also applies configured request/response bounds.
+- JSON responses include a requestId. A valid X-Request-Id UUID is used when present; otherwise Core generates one. Job-creating image requests may also carry a requestId in the JSON body. Reusing it with the same operation is idempotent; reusing it for different input is rejected.
+- Responses and DSH tool output omit provider secret bytes and local absolute paths. Never pass local paths, secret-shaped fields, or inline encoded image data through DSH tools.
+
+## Envelope, Jobs, and Errors
+
+Successful response:
+
+~~~json
+{ "requestId": "uuid", "status": "succeeded", "data": {} }
+~~~
+
+A newly created image or video export job returns HTTP 202 Accepted with the same success envelope containing a JobReceipt. A repeated idempotent request may return HTTP 200. The receipt state is one of queued, running, succeeded, failed, or cancelled. HTTP 202 is not job completion. Poll GET /api/v1/jobs/{jobId}.
+
+Failure response:
+
+~~~json
+{ "requestId": "uuid", "error": { "code": "invalid_request", "message": "...", "retryable": false } }
+~~~
+
+Stable API error codes are service_unavailable, unauthorized, invalid_request, profile_not_found, credential_unconfigured, unsupported_capability, catalog_unavailable, upstream_error, rate_limited, job_not_found, cancelled, and internal_error. The bridge may additionally report local transport/attachment errors such as timeout, invalid_origin, attachment_unavailable, and invalid_response.
+
+## Health, Capabilities, and Profiles
+
+- GET /health is unauthenticated and reports Core version, ready state, storage state, and observation time.
+- GET /api/v1/capabilities returns provider profiles, Prompt Workbench import counts, ComfyUI, video, and WD14 capability states. Unknown measurements are represented as absent/null with a reason, not fabricated zeroes.
+- GET /api/v1/profiles returns profile IDs/labels, provider, endpoint, image/text model, per-model capability tables, and a boolean credentialConfigured. It never returns secret values.
+- PUT /api/v1/profiles/{id} updates profile metadata and per-model capabilities. It requires the Core admin bearer token.
+- PUT /api/v1/profiles/{id}/credential accepts { credential } and stores the value in the OS credential store. DELETE /api/v1/profiles/{id}/credential clears it. Both require the Core admin bearer token; responses report only credentialConfigured.
+
+A ModelCapability contains:
+
+- sizes: provider size values accepted as listed (for example an aspect ratio or an exact dimension).
+- sizeTable: aspect ratio -> tier -> exact WIDTHxHEIGHT pixel string. These exact values are forwarded unchanged.
+- supportsCustomSize, qualities, outputFormats, gifSupport, editSupport, and optional provider extraBody.
+
+Custom dimensions must be positive integer WIDTHxHEIGHT values, no edge above 8192 pixels, and at most 32 megapixels. Dimensions are accepted only where the selected model allows custom size. GPT Image 2.x additionally requires each edge to be a multiple of 16, total area 655,360–8,294,400 pixels, a longest edge no greater than 3840, and a longest/shortest edge ratio no greater than 3. Core validates an input size against the selected model before forwarding it.
+
+## Image API
+
+POST /api/v1/images/generate accepts JSON:
+
+~~~json
+{
+  "profileId": "provider-profile",
+  "model": "image-model",
+  "prompt": "a landscape",
+  "size": "1536x1024",
+  "quality": "high",
+  "outputFormat": "png",
+  "requestId": "optional-uuid"
+}
+~~~
+
+size is required and is a model-supported size value or an allowed exact dimension. Supported output formats are profile-specific png, jpeg, webp, and optionally gif. GIF is generation-only and requires the model GIF capability. It accepts 2–16 frames with duration 20–2000 ms in 10 ms increments; defaults are 9 frames and 200 ms when GIF is selected without explicit values. The Core checks returned GIF bytes and frame count. The desktop thumbnail preview displays the first frame; the saved GIF retains its animation.
+
+POST /api/v1/images/edit is multipart: exactly one JSON metadata part and one or more ordered images parts (the server accepts up to 16 inputs; the DSH Host attachment policy may be stricter). Metadata is:
+
+~~~json
+{ "profileId": "provider-profile", "model": "image-model", "prompt": "edit request", "size": "1536x1024", "requestId": "optional-uuid" }
+~~~
+
+Reference images must be PNG, JPEG, or WebP. Core checks the selected model edit capability. GIF output is rejected for edits.
+
+Completed job receipts contain artifact IDs, media types, byte lengths, and optional dimensions. Authorized clients download bytes from GET /api/v1/jobs/{jobId}/assets/{assetId}. The route streams the artifact and does not expose its absolute storage path.
+
+## Prompt Workbench API
+
+- GET /api/v1/prompts/catalog returns import state and counts. Catalog data is user-imported, lives in Studio data storage, and is not bundled in the public repository.
+- POST /api/v1/prompts/import is native-admin-only. The desktop file picker selects a Prompt Workbench folder; Core validates its recognized JSON inventory. It does not accept an arbitrary path from DSH tools.
+- POST /api/v1/prompts/parse accepts { text, showNsfw? }. NSFW matches are hidden unless explicitly opted in.
+- POST /api/v1/prompts/compile accepts { draft, formats?, includeNegative? }. Supported format identifiers are moss, wai, pony, animagine, and krea.
+- POST /api/v1/prompts/expand accepts { profileId, textModel?, prompt, nsfw? }. textModel is independent from the image model. If remote expansion is unavailable, an explicit fallback result does not claim a remote model ran.
+
+The repository does not include the Prompt Workbench character/tag/style corpus. See crates/prompt-workbench/IMPORT_SCHEMA.md.
+
+## ComfyUI API
+
+Authenticated routes are GET /api/v1/comfyui/status, POST /api/v1/comfyui/actions, POST /api/v1/comfyui/generate, and GET /api/v1/comfyui/history/{promptId}. Actions are status, start, idle, and stop. Generate accepts { prompt, workflow? }; it queues the selected ComfyUI API-format graph after replacing its configured positive-prompt node/input. Its receipt indicates queue acceptance; query history for task state.
+
+Configuration is read from the user's Studio data directory's comfyui.json, not from an HTTP write endpoint. It contains a loopback baseUrl, timeoutMs (100–120000), an optional launch spec, selectedWorkflow, and named workflows with an API graph and positivePrompt: { nodeId, inputName } binding. Missing or invalid local config is reported as unconfigured/unavailable. Studio does not invoke DSH model-statusbar routes.
+
+## Local Video Projects
+
+Video routes require bearer auth and are available only when the video service initializes:
+
+- GET /api/v1/video/projects and POST /api/v1/video/projects list/create projects; create body is { name }.
+- GET /api/v1/video/projects/{id} reads a project.
+- PATCH /api/v1/video/projects/{id} applies a batch { edits: [...] }; POST /api/v1/video/projects/{id}/edits applies one typed edit. Operations are trim, split, reorder, delete, and timeline zoom.
+- POST /api/v1/video/media imports one multipart video into Studio-managed media storage. POST /api/v1/video/projects/{id}/clips attaches an existing Studio media ID.
+- POST /api/v1/video/projects/{id}/export accepts { format: "mp4" | "webm" } and queues a job. Poll its receipt and download the result using the jobs/assets routes.
+
+Project and clip state are stored in Studio SQLite; source media are stored in the Studio media directory, not the repository. Export requires configured FFmpeg and ffprobe and is disabled by default. The local video.json supports ffmpegProgram, ffprobeProgram, maxMediaBytes, commandTimeoutMs, and allowExport. maxMediaBytes defaults to 50 MiB and is clamped to the 512 MiB HTTP body limit. Export remains disabled unless allowExport is true. Environment overrides are STUDIO_FFMPEG/FFMPEG_PATH and STUDIO_FFPROBE/FFPROBE_PATH.
+
+This is a local editing/export workflow with typed clip operations, not a claim of a full-featured nonlinear editor. Actual codec availability and exports depend on the user's FFmpeg build.
+
+## DSH Tool Mapping
+
+The Host-only adapter exposes:
+
+- studio_status -> GET /health and GET /api/v1/capabilities.
+- studio_generate_image -> POST /api/v1/images/generate.
+- studio_edit_image -> multipart POST /api/v1/images/edit; the Host resolves DSH image attachment refs and stores result previews through its attachment service.
+- studio_prompt -> Prompt Workbench parse/compile/expand.
+- studio_comfyui -> status/actions/generate/history.
+- studio_video -> fixed video project/media routes.
+- studio_job_status -> GET /api/v1/jobs/{jobId}.
+
+The adapter resolves CREATIVE_STUDIO_PAIRING_TOKEN via the DSH Host Credentials service; it is not a tool parameter. It rejects local file paths, secret-shaped arguments, and encoded inline image data. It forwards cancellation and reports structured errors. The adapter never starts or stops Core. Image/text provider calls and video export may incur costs or local resource use and require explicit user request.
+
+## Verification Scope
+
+Source tests cover request validation, service logic, mocked provider/ComfyUI HTTP responses, routes, and adapter contract cases. Those checks do not establish a successful live provider account, a real ComfyUI workflow, a particular FFmpeg codec/export, or post-install DSH Host credential resolution. Verify those integrations in their target environments before describing them as validated.

@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-creative-studio-host-bridge
+      name: dsh-creative-studio-host-bridge
+      config:
+        apiOrigin: http://127.0.0.1:47321
+        timeoutMs: 45000
+        maxRequestBytes: 16777216
+        maxResponseBytes: 16777216
