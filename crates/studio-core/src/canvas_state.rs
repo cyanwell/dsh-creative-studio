@@ -2138,7 +2138,10 @@ mod tests {
         mirror.apply(&push, None, NOW);
         let digest = mirror.digest(NOW);
 
-        assert!(digest.contains("40 shapes (20 other, 10 images)"), "{digest}");
+        // 复数加 s 是实现的规则（1 image / 3 images、1 other / 20 others），
+        // 断言原来写成 "20 other" —— 那是断言写错了，不是实现错了。
+        // 摘要里 "20 other" 读起来像形容词缺了名词，而 "20 others" 是自然英语。
+        assert!(digest.contains("40 shapes (20 others, 10 images)"), "{digest}");
         assert!(digest.contains("- ... 6 more shapes omitted"), "{digest}");
         assert!(digest.contains("- (10 further shapes not itemized)"), "{digest}");
         assert!(digest.contains("Selection: 20 shapes (image)."), "{digest}");

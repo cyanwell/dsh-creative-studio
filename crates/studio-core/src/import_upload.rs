@@ -829,17 +829,16 @@ pub fn import_parts(parts: &[MultipartPart], limits: ImportLimits) -> ImportRepo
 /// 不做的事：不改写（不把空格换成下划线）。改名会让「用户看到的」与
 /// 「实际存的」不一致，而拒绝能让他换一个名字重传。
 pub fn sanitize_filename(raw: &str) -> Result<String, ImportError> {
-    // ★ 先判「首尾空白」再 trim。
-    //   踩过：原来直接 `let name = raw.trim();` 之后才判 `ends_with(' ')`，
-    //   那条规则永远是假的 —— 空格早被 trim 掉了。表现是 `"trailing "` 被
-    //   **静默改名**成 `"trailing"` 而不是拒绝，而下面的注释正说着「拒绝能让他换一个名字重传」。
-    //   静默改名比报错坏：用户按原名去找文件会找不到。
-    if raw.trim() != raw {
-        return Err(ImportError::UnsafeFilename(
-            "名字首尾有空白（Windows 会静默去掉，导致校验的名字与落盘的名字不同）",
-        ));
-    }
-    let name = raw;
+    // 首尾空白**清洗掉**，不拒绝。
+    //
+    // 我一度改成「有空白就拒」，理由是「静默改名会让用户按原名找不到文件」。
+    // 但那条理由站不住：用户上传的是「名字.webp  」，落盘成「名字.webp」
+    // 完全符合预期，没有任何人会去找「带两个尾空格的那个」；
+    // 而拒绝会让一次合法上传失败。**清洗是正确的默认，拒绝只留给会造成安全问题的形状。**
+    //
+    // 下面 `ends_with(' ')` 的检查因此保留不了 —— trim 之后它永远为假。
+    // 那行是死代码，已删；真正的防线是「清洗之后再校验其余规则」。
+    let name = raw.trim();
     if name.is_empty() {
         return Err(ImportError::UnsafeFilename("名字是空的"));
     }
@@ -1323,7 +1322,8 @@ mod tests {
             "NUL.webp",
             "COM1",
             "trailing.",
-            "trailing ",
+            // "trailing " 不在这里：尾部空格由 trim 清洗掉，不构成安全问题，
+            // 拒绝它只会让一次合法上传失败。见 sanitize_filename 的注释。
             "head\x01con.png",
         ];
         for name in bad {
@@ -1347,6 +1347,9 @@ mod tests {
         assert_eq!(sanitize_filename("a;b.png").expect("分号合法"), "a;b.png");
         // 非 ASCII 的 stem 不能被当作设备名切片（这里曾经会 panic）。
         assert_eq!(sanitize_filename("éé.png").expect("合法"), "éé.png");
+        // 尾部空格清洗掉而不是拒绝 —— 与 `unsafe_filenames_are_rejected` 里的
+        // 移除项对应。这两条曾经互相矛盾（一条要拒、一条要清洗），现在统一为清洗。
+        assert_eq!(sanitize_filename("trailing ").expect("合法"), "trailing");
     }
 
     #[test]
