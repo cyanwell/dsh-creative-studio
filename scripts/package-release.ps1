@@ -305,6 +305,22 @@ try {
             }
         }
         if ($binaryZip) {
+            # ★ 按文件名去重后再交给 -Build 块。
+            #   仓库里有两个同名声明文件（根目录一个、prompt-workbench 下一个），
+            #   而 zip 条目只能用文件名 —— 不去重就会写两遍，解压时后一个覆盖前一个。
+            #   ★ 必须在**块外**算：`-Build` 是个 scriptblock，闭包里取 $licenseFiles 会拿到 $null，
+            #     报出来的错是「不能对 null 值表达式调用方法」，和去重毫无关系，极难查。
+            $exportLicenses = @()
+            $seenLicenseNames = @{}
+            foreach ($license in $licenseFiles) {
+                $licenseFileName = [System.IO.Path]::GetFileName($license.Path)
+                if ($seenLicenseNames.ContainsKey($licenseFileName)) { continue }
+                $seenLicenseNames[$licenseFileName] = $true
+                $exportLicenses += [pscustomobject]@{
+                    FileName = $licenseFileName
+                    Bytes = $contentByObject[$license.ObjectId]
+                }
+            }
             $tempBinary = $binaryZip + $tempSuffix
             $temporary[$binaryZip] = $tempBinary
             New-ZipFile -Path $tempBinary -Build {
@@ -331,16 +347,7 @@ try {
                     desktop = [ordered]@{ executable = 'dsh-creative-studio.exe'; defaultApiOrigin = 'http://127.0.0.1:47321'; apiOriginCanBeChangedInUi = $true }
                 } | ConvertTo-Json -Depth 5
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/release-config.json') -Bytes ([System.Text.UTF8Encoding]::new($false).GetBytes($manifest + [Environment]::NewLine)) -Timestamp $timestamp
-                # 按文件名去重：仓库里有两个同名声明文件（根目录一个、prompt-workbench 下一个），
-                # zip 里只能用文件名当条目名，于是同一个名字被写了两遍 —— 解压时后一个覆盖前一个，
-                # 读的人会以为包里多了一个文件。根目录那份排在前面，保留它。
-                # （PowerShell 块注释里不能出现裸路径，所以这里用 # 而不是 //）
-                $seenLicenseNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-                foreach ($license in $licenseFiles) {
-                    $licenseFileName = [System.IO.Path]::GetFileName($license.Path)
-                    if (-not $seenLicenseNames.Add($licenseFileName)) { continue }
-                    Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + $licenseFileName) -Bytes $contentByObject[$license.ObjectId] -Timestamp $timestamp
-                }
+                foreach ($license in $exportLicenses) { Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + $license.FileName) -Bytes $license.Bytes -Timestamp $timestamp }
             }
         }
         $sumLines = [System.Collections.Generic.List[string]]::new()
