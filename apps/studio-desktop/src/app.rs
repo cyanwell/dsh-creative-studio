@@ -1801,7 +1801,15 @@ impl StudioApp {
                                 let crop = source / target;
                                 egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - crop) * 0.5), egui::pos2(1.0, (1.0 + crop) * 0.5))
                             };
-                            painter.image(texture.id(), rect, uv, Color32::WHITE);
+                            // 圆角绘制：直接 painter.image 是直角，会把外框的圆角盖成尖角。
+                            theme::paint_rounded_image(
+                                painter,
+                                texture.id(),
+                                rect,
+                                uv,
+                                theme::RADIUS_SMALL,
+                                theme::GLASS_LO,
+                            );
                         } else {
                             painter.text(rect.center(), egui::Align2::CENTER_CENTER,
                                 media_type_label(&media_type), egui::FontId::proportional(theme::text::MICRO), theme::FAINT);

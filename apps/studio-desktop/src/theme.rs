@@ -644,6 +644,66 @@ pub const ENTRY_TINTS: [Color32; 6] = [
 ///
 /// 用一条竖渐变画在圆角矩形的上半部分：顶部 alpha 最高，到 60% 高度处归零。
 /// 不做成整块渐变是刻意的：整块会让卡片下半发灰，反而脏。
+/// 把一张纹理画进**圆角**矩形里。
+///
+/// 为什么不能直接 `painter.image`：它是直角矩形，会把外框的圆角盖掉 ——
+/// 缩略图四角变成尖的，而周围卡片都是圆的，一眼就看出来不协调。
+///
+/// 做法：先用 `with_clip_rect` 限定在矩形内画图，再在四个角补四块圆角遮罩
+/// （用外框同色盖住）。这是「画完再盖」而不是真裁剪，但对不透明的玻璃底色
+/// 完全等效，而且不用手写三角剖分。
+pub fn paint_rounded_image(
+    painter: &egui::Painter,
+    texture: egui::TextureId,
+    rect: egui::Rect,
+    uv: egui::Rect,
+    radius: u8,
+    backdrop: Color32,
+) {
+    let clipped = painter.with_clip_rect(rect);
+    clipped.image(texture, rect, uv, Color32::WHITE);
+    if radius > 0 {
+        let r = radius as f32;
+        // ★ 遮罩必须是**不透明**的：`backdrop` 若是半透明色，盖在图片上只会把它染色，
+        //   四角依旧是尖的（第一版就是这么失败的，截图里完全看不出变化）。
+        //   GLASS_LO 是 premultiplied(15,16,18,150)，把它还原成不透明大约是 (26,28,31)。
+        let opaque_mask = Color32::from_rgb(
+            ((backdrop.r() as u32 * 255 / backdrop.a().max(1) as u32).min(255)) as u8,
+            ((backdrop.g() as u32 * 255 / backdrop.a().max(1) as u32).min(255)) as u8,
+            ((backdrop.b() as u32 * 255 / backdrop.a().max(1) as u32).min(255)) as u8,
+        );
+        // ★ 遮罩要盖住的是「方角减去四分之一圆」那一块 —— 即**圆弧外侧**。
+        //   做法：以**角点**为扇形原点，沿圆弧撒点，三角形扇正好填满角上那块多余的区域。
+        //   第一版以圆弧圆心为原点，画出来的是四分之一圆**内部**，方向反了。
+        const SEGMENTS: usize = 8;
+        for (corner, signs) in [
+            (rect.left_top(), (-1.0f32, -1.0f32)),
+            (rect.right_top(), (1.0, -1.0)),
+            (rect.left_bottom(), (-1.0, 1.0)),
+            (rect.right_bottom(), (1.0, 1.0)),
+        ] {
+            // 圆弧圆心：角点往矩形内部退 r。
+            let center = egui::pos2(corner.x - signs.0 * r, corner.y - signs.1 * r);
+            let mut mesh = egui::Mesh::default();
+            // 顶点 0 = 角点本身。
+            mesh.colored_vertex(corner, opaque_mask);
+            for step in 0..=SEGMENTS {
+                let angle = std::f32::consts::FRAC_PI_2 * (step as f32 / SEGMENTS as f32);
+                // 从角点出发、朝矩形内部的那段圆弧。
+                let point = egui::pos2(
+                    center.x + signs.0 * r * angle.cos(),
+                    center.y + signs.1 * r * angle.sin(),
+                );
+                mesh.colored_vertex(point, opaque_mask);
+            }
+            for step in 0..SEGMENTS {
+                mesh.add_triangle(0, step as u32 + 1, step as u32 + 2);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    }
+}
+
 pub fn paint_top_light(painter: &egui::Painter, rect: egui::Rect, _radius: u8, strength: f32) {
     let band = rect.height() * 0.55;
     if band <= 1.0 {
