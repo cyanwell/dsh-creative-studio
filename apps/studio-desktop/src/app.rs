@@ -235,6 +235,9 @@ impl CredentialProvider for VolatileCredentialStore {
 pub struct StudioApp {
     selected: Section,
     api_origin: String,
+    /// 是否已经为「连不上 Core」自动拉起过一次。
+    /// 只试一次：连不上→拉起→还连不上→再拉起 会把机器拖死，也掩盖真因。
+    auto_spawn_attempted: bool,
     pairing_token: String,
     pairing_feedback: Option<&'static str>,
     credentials: Arc<VolatileCredentialStore>,
@@ -385,6 +388,7 @@ impl StudioApp {
             // 但那条路径会让窗口创建成 6×6 的空壳 —— 一个只为验收服务的开关
             // 反过来破坏验收，不如去掉。
             selected: Section::Home,
+            auto_spawn_attempted: false,
             api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
             pairing_feedback: None,
@@ -747,8 +751,30 @@ impl StudioApp {
         match result.result {
             Err(error) => {
                 if label == "health" {
-                    self.core_state = "Core 未连接".to_owned();
-                    self.core_tone = ERR;
+                    // ★ 连不上时**自己尝试拉起一次** Core，而不是让用户去双击脚本。
+                    //
+                    //   为什么：Core 是本地服务、GUI 是它唯一的客户端，让用户手动去
+                    //   双击一个脚本是把这个负担推给了不该承担的人。实测里我自己就
+                    //   在这上面反复卡住 —— 用户只会更糟。
+                    //
+                    //   只试一次（auto_spawn_attempted），避免「连不上→拉起→还连不上→再拉起」
+                    //   的循环：那样会把机器拖死，而且掩盖真正的原因。
+                    if !self.auto_spawn_attempted {
+                        self.auto_spawn_attempted = true;
+                        match spawn_local_core() {
+                            Ok(pid) => {
+                                self.core_state = format!("Core 未连接，已尝试启动（pid {pid}）…");
+                                self.core_tone = WARN;
+                            }
+                            Err(reason) => {
+                                self.core_state = format!("Core 未连接（自动启动失败：{reason}）");
+                                self.core_tone = ERR;
+                            }
+                        }
+                    } else {
+                        self.core_state = "Core 未连接".to_owned();
+                        self.core_tone = ERR;
+                    }
                 }
                 if label == "gallery_recent" || label == "gallery_page_head" || label == "gallery_page_more" {
                     self.gallery_loading = false;
@@ -803,7 +829,14 @@ impl StudioApp {
                                 .map(|item| GalleryEntry { item, texture: None, thumbnail_loading: false, preview: None, preview_loading: false }).collect();
                             self.gallery_selected = 0;
                             self.gallery_thumbnail_requested.clear();
-                            if !self.gallery_items.is_empty() { self.queue_gallery_thumbnail(0); }
+                            // ★ 每一张都要请求，不能只请求第 0 张。
+                            //   踩过：这里原来只 queue(0)，于是首页那排缩略图里
+                            //   只有第一张有画面，其余全是空白卡片 —— 而接口本身是好的
+                            //   （直连 /thumbnail 返回 200 与 83KB PNG），纯属前端没去要。
+                            //   请求会经由 gallery_thumbnail_requested 去重，重复调用无害。
+                            for index in 0..self.gallery_items.len() {
+                                self.queue_gallery_thumbnail(index);
+                            }
                         } else {
                             tone = ERR;
                             status = "Core 返回的最近作品列表格式无效。".to_owned();
@@ -1139,6 +1172,26 @@ impl StudioApp {
     }
 
     fn profile_selector(&mut self, ui: &mut egui::Ui, id: &'static str) {
+        // ★ 空渠道不是一个「下拉框里没有选项」的技术细节，而是用户第一次打开
+        //   云端生图时**必然**遇到的第一个问题。这里必须说清「为什么空」和
+        //   「下一步做什么」，否则他会以为软件坏了 —— 而那正是「云端生图不可用」
+        //   最初被报出来的样子（其实只是没配渠道）。
+        if self.profiles.is_empty() {
+            ui.label(
+                RichText::new("还没有渠道")
+                    .size(12.0)
+                    .color(theme::WARN),
+            );
+            ui.label(
+                RichText::new("云端生图需要先配一个渠道：选服务商、填服务地址与模型、粘一次该家的 API Key。")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            if ui.button("去配置渠道").clicked() {
+                self.selected = Section::Profiles;
+            }
+            return;
+        }
         let selected = self
             .profiles
             .iter()
@@ -3784,6 +3837,37 @@ fn response_status(reply: &ApiReply) -> (Color32, String) {
 
 /// 解析图库分页响应。信封里 data 必须有 items 数组，否则判为无效。
 /// 按字符数截断（中文按字算，不按字节），超出补省略号。
+/// 尝试启动与 GUI 同目录的 `studio-server.exe`。
+///
+/// 为什么由 GUI 来做：Core 是本地服务，GUI 是它唯一的客户端。让用户去双击一个
+/// 脚本，等于把「本地服务怎么起」这个实现细节推给他 —— 而他只想要能出图。
+///
+/// 返回新进程的 pid（仅用于显示），失败时返回可读的原因。
+///
+/// 注意：**不等待它就绪**。拉起之后由既有的 health 轮询去发现它上线；
+/// 在这里阻塞会让界面卡住，那比连不上更糟。
+fn spawn_local_core() -> Result<u32, String> {
+    // 只在开发/便携布局里这么干：可执行文件旁边就得有 studio-server.exe。
+    let exe = std::env::current_exe().map_err(|error| format!("读不到自身路径：{error}"))?;
+    let Some(directory) = exe.parent() else {
+        return Err("可执行文件没有父目录".into());
+    };
+    let server = directory.join(if cfg!(windows) { "studio-server.exe" } else { "studio-server" });
+    if !server.is_file() {
+        return Err(format!(
+            "同目录下没有 studio-server（{}）。若已单独部署 Core，请用「连接设置」填地址",
+            server.display()
+        ));
+    }
+    let mut command = std::process::Command::new(&server);
+    command.current_dir(directory);
+    // 把输出留给自己，别污染 GUI 的 stdout；失败原因仍能从 spawn 错误里拿到。
+    command.stdout(std::process::Stdio::null());
+    command.stderr(std::process::Stdio::null());
+    let child = command.spawn().map_err(|error| format!("启动失败：{error}"))?;
+    Ok(child.id())
+}
+
 fn truncate_chars(text: &str, limit: usize) -> String {
     let mut out = String::with_capacity(text.len());
     for (index, ch) in text.chars().enumerate() {

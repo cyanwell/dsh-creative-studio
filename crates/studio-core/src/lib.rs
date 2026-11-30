@@ -1,11 +1,14 @@
+pub mod canvas_state;
 pub mod capability_tables;
 pub mod channel_model_discovery;
 pub mod comfy_service;
+pub mod comfy_workflow;
 pub mod danfang;
 pub mod gallery_service;
 pub mod gif_info;
 pub mod image_adapters;
 pub mod image_gen_config;
+pub mod import_upload;
 pub mod inspiration;
 pub mod prompt_service;
 pub mod ratio_labels;
@@ -17,6 +20,7 @@ pub mod test_route;
 pub mod vault;
 pub mod video_service;
 pub mod workspace_save;
+pub mod zip_bundle;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
@@ -108,6 +112,51 @@ pub(crate) type GeneratedImage = (Vec<u8>, String, u32, u32);
 /// 为什么需要：`canonicalize()` 在 Windows 上返回带前缀的路径，它绕过了 MAX_PATH
 /// 与路径规范化 —— 对内部使用是好事，但 `savedTo` 要给人看、要交给别的程序，
 /// 带前缀会让一部分工具打不开。只在**输出**处剥，内部的越界判断仍然用真实路径。
+/// 等一组 future 全部完成，按输入顺序返回结果。
+///
+/// 为什么手写：`futures` crate 不在本仓依赖里，而构建是 `--locked --offline`，
+/// 加不了新依赖。这里只需要「全部完成」这一个语义，不值得为它引一整个 crate。
+///
+/// 实现方式：把已完成的填进槽位、只剩最后一个时直接 await，
+/// 这样不需要 `Unpin`，也不需要 `F: Future + Unpin` 的约束。
+async fn join_all_owned<'a, F, T>(mut futures: Vec<std::pin::Pin<Box<F>>>) -> Vec<T>
+where
+    F: std::future::Future<Output = T> + 'a,
+{
+    use std::task::Poll;
+    let mut results: Vec<Option<T>> = (0..futures.len()).map(|_| None).collect();
+    while !futures.is_empty() {
+        // 只剩一个时直接 await：省掉一次 poll_fn 的包装，也避免空转。
+        if futures.len() == 1 {
+            let last = futures.pop().expect("len checked");
+            let value = last.await;
+            if let Some(slot) = results.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(value);
+            }
+            break;
+        }
+        std::future::poll_fn(|cx| {
+            let mut progressed = false;
+            let mut index = 0;
+            while index < futures.len() {
+                match futures[index].as_mut().poll(cx) {
+                    Poll::Ready(value) => {
+                        if let Some(slot) = results.iter_mut().find(|slot| slot.is_none()) {
+                            *slot = Some(value);
+                        }
+                        futures.remove(index);
+                        progressed = true;
+                    }
+                    Poll::Pending => index += 1,
+                }
+            }
+            if progressed { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+    }
+    results.into_iter().flatten().collect()
+}
+
 fn strip_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
@@ -857,29 +906,72 @@ impl StudioCore {
             ImageJobPayload::Generate(request) => request.count.unwrap_or(1).clamp(1, 4),
             ImageJobPayload::Edit(_) => 1,
         };
-        let mut generated: Vec<(Vec<u8>, String, u32, u32)> = Vec::with_capacity(count as usize);
-        let mut failure: Option<ApiError> = None;
-        for index in 0..count {
-            let attempt = match &payload {
-                ImageJobPayload::Generate(request) => self.generate_image_once(request).await,
-                ImageJobPayload::Edit(request) => self.edit_image_once(request).await,
-            };
+        // ★ 多张生成改成「并发 2 + 每张独立成败」，照 dsh-image-gen 的 runPool。
+        //
+        //   原来是**串行 + 一张失败就 break**，两个后果都是用户能直接感受到的：
+        //   - 4 张要等 4 倍时间（上游本来就是并行的，串行纯属自找）
+        //   - 第 2 张失败会把剩下的全放弃，用户拿 0 张；而按 TS 的语义
+        //     他应该拿到 1、3、4 三张 —— 重新生成三张的钱和时间都白花
+        //
+        //   并发度 2 是 TS 的选择，照抄：更高会让上游限流，更低没意义。
+        //   注意锁：generate_image_once 内部对 db 是「取了就 drop、不跨 await」，
+        //   所以并发安全（这点核对过，不是想当然）。
+        const GENERATION_CONCURRENCY: usize = 2;
+        let mut attempts: Vec<Result<(Vec<u8>, String, u32, u32), ApiError>> =
+            Vec::with_capacity(count as usize);
+        let mut next_index: u8 = 0;
+        let mut finished: u8 = 0;
+        while finished < count {
+            // 本轮要同时起飞的任务数：不超过剩余量，也不超过并发度。
+            let inflight = GENERATION_CONCURRENCY.min((count - finished) as usize);
+            let mut batch = Vec::with_capacity(inflight);
+            for _ in 0..inflight {
+                let index = next_index;
+                next_index += 1;
+                let payload_ref = &payload;
+                batch.push(Box::pin(async move {
+                    match payload_ref {
+                        ImageJobPayload::Generate(request) => self.generate_image_once(request).await,
+                        ImageJobPayload::Edit(request) => self.edit_image_once(request).await,
+                    }
+                    .map_err(|error| (index, error))
+                    // 成功也要带上 index 才能保序，所以这里统一包一层。
+                    .map(|image| (index, image))
+                }));
+            }
+            // 在同一处 poll 这两个 future，不 spawn。
+            //
+            // 为什么不用 futures::future::join_all：crate 里没有 futures 依赖，
+            // 而本仓构建是 --locked --offline，加不了新依赖。所以手写一个
+            // 「等这一批全部完成」的小工具（见 join_all_owned）。
+            let results = join_all_owned(batch).await;
+            for result in results {
+                match result {
+                    Ok((_index, image)) => attempts.push(Ok(image)),
+                    Err((_index, error)) => attempts.push(Err(error)),
+                }
+                finished += 1;
+                if count > 1 {
+                    receipt.progress_percent = Some(5 + (90 * finished) / count);
+                    receipt.updated_at = Utc::now().to_rfc3339();
+                    let _ = self.save_job(&receipt);
+                }
+            }
+        }
+        // 只要有一张成功，就让这一批成立；全失败才把第一个错误抛出去做终态。
+        let mut generated: Vec<(Vec<u8>, String, u32, u32)> = Vec::new();
+        let mut first_error: Option<ApiError> = None;
+        for attempt in attempts {
             match attempt {
                 Ok(image) => generated.push(image),
                 Err(error) => {
-                    // 已经有成功的就保留，没有就把错误交给下面统一处理
-                    failure = Some(error);
-                    break;
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
-            if count > 1 {
-                // 进度按张数推进，界面能看到「2/3」这种中间态
-                receipt.progress_percent = Some(5 + (90 * (index + 1)) / count);
-                receipt.updated_at = Utc::now().to_rfc3339();
-                let _ = self.save_job(&receipt);
-            }
         }
-        let generated = match failure {
+        let generated = match first_error {
             Some(error) if generated.is_empty() => Err(error),
             _ => Ok(generated),
         };
@@ -2242,6 +2334,41 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::thread::JoinHandle;
 
+    /// 按序应答的 mock 上游：第 n 次连接回第 n 个响应。
+    ///
+    /// 用途：制造「部分成功」—— 并发 2 时第 1、3 张成功、第 2 张失败，
+    /// 这样才测得出「一张失败不该让其余一起作废」。
+    fn spawn_provider_sequence(
+        responses: Vec<(u16, Vec<u8>)>,
+    ) -> (String, JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_http_request(&mut stream);
+                seen.extend_from_slice(&request);
+                let reason = match status {
+                    200 => "OK",
+                    500 => "Internal Server Error",
+                    _ => "Mock",
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+            seen
+        });
+        (format!("http://{address}"), task)
+    }
+
     fn spawn_provider(status: u16, response_body: Vec<u8>) -> (String, JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -2506,6 +2633,37 @@ mod tests {
             completed.state,
             completed.error
         );
+        std::fs::remove_dir_all(data_dir).ok();
+    }
+
+    /// 多张生成：**一张失败不该让其余成功的一起作废**。
+    ///
+    /// 锁的是这次改动：原来是串行 + 一张失败就 break，用户拿 0 张；
+    /// 而按 dsh-image-gen 的 runPool 语义，他应该拿到其余成功的几张 ——
+    /// 否则重新生成三张的钱和时间都白花。
+    ///
+    /// 这里用一个「第 2 次请求返回 500」的 mock 上游来制造部分失败。
+    #[tokio::test]
+    async fn a_partial_failure_keeps_the_images_that_did_succeed() {
+        // 第 1 次成功、第 2 次失败、第 3 次成功：三个并发位里必然有一个失败。
+        let (base_url, _server) = spawn_provider_sequence(vec![
+            (200, response_image(&png_bytes())),
+            (500, "upstream boom".to_string()),
+            (200, response_image(&png_bytes())),
+        ]);
+        let (core, data_dir) = open_mock_core(base_url);
+        let mut generate = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        generate.count = Some(3);
+        let (queued, _) = core.enqueue_image_job(Uuid::new_v4(), &generate).unwrap();
+        let completed = core.run_image_job(queued.job_id).await.unwrap();
+        assert_eq!(
+            completed.state,
+            JobState::Succeeded,
+            "有一张成功就应当整体成立，实际：{:?}",
+            completed.error
+        );
+        let assets = completed.assets.unwrap_or_default();
+        assert_eq!(assets.len(), 2, "应当保住那两张成功的，实际 {} 张", assets.len());
         std::fs::remove_dir_all(data_dir).ok();
     }
 
