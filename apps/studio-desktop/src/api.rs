@@ -317,6 +317,14 @@ pub enum ApiCall {
     GalleryThumbnail { job_id: String, asset_id: String, edge: Option<u32> },
     /// 预览用的高清图（edge=1280）。网格仍用 GalleryThumbnail（320）。
     GalleryPreview { job_id: String, asset_id: String },
+    /// 把一批作品打成 ZIP 存到本地。
+    ///
+    /// `asset_ids` 用 "jobId:assetId" 形状 —— 与缩略图端点同一套标识。
+    /// 下载到 `destination` 而不是回传字节：ZIP 动辄几 MB，塞进进程内存再画没意义。
+    GalleryZip {
+        asset_ids: Vec<String>,
+        destination: PathBuf,
+    },
     SaveLocalAsset { source: PathBuf, destination: PathBuf },
     SaveProfile {
         id: String,
@@ -482,6 +490,7 @@ impl ApiClient {
                 true,
             ),
             ApiCall::GalleryThumbnail { job_id, asset_id, edge } => self.gallery_thumbnail(&job_id, &asset_id, edge),
+            ApiCall::GalleryZip { asset_ids, destination } => self.gallery_zip(&asset_ids, &destination),
             ApiCall::GalleryPreview { job_id, asset_id } => self.gallery_thumbnail(&job_id, &asset_id, Some(1280)),
             ApiCall::SaveLocalAsset { source, destination } => {
                 std::fs::copy(&source, &destination)
@@ -796,6 +805,73 @@ impl ApiClient {
                 is_gif,
                 preview,
             }),
+            thumbnail_preview: None,
+        })
+    }
+
+    /// 把一批作品打成 ZIP 存到本地。
+    ///
+    /// 与缩略图不同，它**不把字节留在 ApiReply 里**：ZIP 动辄几十 MB，
+    /// 塞进内存再画没意义，写完就丢。回复体只带「存到哪、多少字节、跳过了几张」。
+    fn gallery_zip(
+        &self,
+        asset_ids: &[String],
+        destination: &std::path::Path,
+    ) -> Result<ApiReply, ApiError> {
+        // 上限与 Core 侧一致（Core 是 200 张）；这里只防「界面传了离谱的批量」。
+        const MAX_ASSETS: usize = 200;
+        if asset_ids.is_empty() {
+            return Err(ApiError::local("empty_selection", "没有选中任何作品。"));
+        }
+        if asset_ids.len() > MAX_ASSETS {
+            return Err(ApiError::local(
+                "too_many_assets",
+                format!("一次最多打包 {MAX_ASSETS} 张，当前 {} 张。", asset_ids.len()),
+            ));
+        }
+        let token = self.credentials.pairing_token().filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ApiError::local("credential_unconfigured", "尚未在内存中配置 Core 配对码。"))?;
+        let url = format!("{}/api/v1/gallery/batch/zip", self.origin);
+        let payload = json!({
+            "assetIds": asset_ids,
+            "favorite": true,
+        });
+        let request = self.client.post(url)
+            .bearer_auth(token.as_str())
+            .json(&payload);
+        let (mut response, request_id) = self.send(request)?;
+        if !response.status().is_success() {
+            return self.read_response(response, &request_id);
+        }
+        // X-Skipped-Count 是 Core 用来说明「有几张没打进去」的，转发给界面。
+        let skipped = response
+            .headers()
+            .get("x-skipped-count")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        // 落盘：先写临时文件再改名，避免中途失败留下半个 zip 让用户以为下好了。
+        let staging = destination.with_extension("zip.part");
+        {
+            let mut file = std::fs::File::create(&staging)
+                .map_err(|error| ApiError::local("zip_write", format!("无法创建下载文件：{error}")))?;
+            std::io::copy(&mut response, &mut file)
+                .map_err(|error| ApiError::local("zip_write", format!("下载中断：{error}")))?;
+        }
+        let bytes = std::fs::metadata(&staging).map(|meta| meta.len()).unwrap_or(0);
+        std::fs::rename(&staging, destination)
+            .map_err(|error| ApiError::local("zip_write", format!("无法保存下载文件：{error}")))?;
+        Ok(ApiReply {
+            http_status: 200,
+            body: json!({
+                // 路径直接转字符串即可；去 `\\?\` 前缀是历史包袱（Windows 长路径 API 会加），
+                // 用户看到它只会困惑。
+                "savedTo": destination.to_string_lossy().trim_start_matches(r"\\?\").to_string(),
+                "bytes": bytes,
+                "skipped": skipped,
+            }),
+            request_id: Some(request_id),
+            downloaded_asset: None,
             thumbnail_preview: None,
         })
     }

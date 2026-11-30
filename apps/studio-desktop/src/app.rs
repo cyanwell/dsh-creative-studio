@@ -238,6 +238,25 @@ pub struct StudioApp {
     /// 是否已经为「连不上 Core」自动拉起过一次。
     /// 只试一次：连不上→拉起→还连不上→再拉起 会把机器拖死，也掩盖真因。
     auto_spawn_attempted: bool,
+    /// 自动拉起 Core 之后，下一次该去复查 health 的时刻。
+    ///
+    /// 为什么需要它：拉起成功只说明「进程起来了」，不等于「服务已经在监听」。
+    /// 踩过：拉起后只报了一次「已尝试启动」，之后再没复查，于是界面一直停在未连接 ——
+    /// 而实际上 Core 已经跑起来了（pid 在、端口在听）。**拉了不复查，等于没拉。**
+    core_recheck_at: Option<std::time::Instant>,
+    /// 还剩几次复查机会。
+    ///
+    /// 只复查一次是不够的：实测 Core 从「进程起来」到「能应答」有时超过 3 秒，
+    /// 一次失败就放弃，界面会永远停在未连接 —— 而 Core 明明已经在跑。
+    /// 6 次 × 2 秒 = 最多等 12 秒，够了；再多就是掩盖真正的问题。
+    core_recheck_left: u8,
+    /// Core 是否真的应答过（health 成功过）。
+    ///
+    /// ★ 为什么不能靠 `core_tone != ERR` 判断：WARN 也 `!= ERR`。
+    ///   踩过——复查代码写成「不是 ERR 就当连上了」，而拉起后状态正是 WARN，
+    ///   于是第一次复查就自己清掉了，一次 health 都没发出去，界面永远停在未连接。
+    ///   **用颜色表达状态，再拿颜色反推状态，就是这个下场。**
+    core_connected: bool,
     pairing_token: String,
     pairing_feedback: Option<&'static str>,
     credentials: Arc<VolatileCredentialStore>,
@@ -389,6 +408,9 @@ impl StudioApp {
             // 反过来破坏验收，不如去掉。
             selected: Section::Home,
             auto_spawn_attempted: false,
+            core_recheck_at: None,
+            core_recheck_left: 0,
+            core_connected: false,
             api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
             pairing_feedback: None,
@@ -484,6 +506,37 @@ impl StudioApp {
         };
         app.refresh_all();
         app
+    }
+
+    /// 自动拉起 Core 之后，隔一会儿自己去复查一次。
+    ///
+    /// 为什么需要：`spawn` 成功只说明**进程起来了**，不等于它已经在监听。
+    /// 实测踩过：拉起的 pid 确实活着、端口也在听，但界面因为「只报了一次已尝试启动」
+    /// 而一直停在未连接 —— 用户会以为自动启动没用。
+    ///
+    /// 只复查一次（清掉时刻），避免变成轮询：真有别的问题时，反复重试会把机器拖重。
+    fn recheck_core_if_due(&mut self) {
+        let Some(due) = self.core_recheck_at else { return };
+        if std::time::Instant::now() < due {
+            // 时间还没到，让 egui 过一会儿再叫醒我们，别在这里忙等。
+            return;
+        }
+        if self.core_connected {
+            // 已经连上了，不用再复查。
+            self.core_recheck_at = None;
+            self.core_recheck_left = 0;
+            return;
+        }
+        if self.core_recheck_left == 0 {
+            self.core_recheck_at = None;
+            self.core_state = "Core 未连接（自动启动后 12 秒内仍无应答）".to_owned();
+            self.core_tone = ERR;
+            return;
+        }
+        self.core_recheck_left -= 1;
+        // 排下一次：即便这次还没起来，2 秒后还会再试。
+        self.core_recheck_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        self.queue(Section::Home, "health", ApiCall::Health);
     }
 
     fn queue(&self, section: Section, label: &str, call: ApiCall) {
@@ -763,8 +816,13 @@ impl StudioApp {
                         self.auto_spawn_attempted = true;
                         match spawn_local_core() {
                             Ok(pid) => {
-                                self.core_state = format!("Core 未连接，已尝试启动（pid {pid}）…");
+                                self.core_state = format!("Core 未连接，已尝试启动（pid {pid}），正在等它就绪…");
                                 self.core_tone = WARN;
+                                // 2 秒后开始复查，最多 6 次（共约 12 秒）。
+                                // 端口从「进程在」到「能应答」通常 1–3 秒，但冷启动可能更久。
+                                self.core_recheck_at =
+                                    Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                                self.core_recheck_left = 6;
                             }
                             Err(reason) => {
                                 self.core_state = format!("Core 未连接（自动启动失败：{reason}）");
@@ -772,6 +830,7 @@ impl StudioApp {
                             }
                         }
                     } else {
+                        self.core_connected = false;
                         self.core_state = "Core 未连接".to_owned();
                         self.core_tone = ERR;
                     }
@@ -820,6 +879,27 @@ impl StudioApp {
                 let (mut tone, mut status) = response_status(&reply);
                 if label.starts_with("asset_save:") {
                     self.save_status = if tone == ERR { "另存失败，查看下方错误详情" } else { "作品已另存" }.to_owned();
+                }
+                // 打包下载的反馈必须落到 save_status 上，否则用户点了按钮后
+                // 界面上什么都不会变 —— 他会以为没点着，然后再点一次。
+                if label == "gallery_zip" {
+                    if tone == ERR {
+                        self.save_status = "打包下载失败，查看下方错误详情".to_owned();
+                    } else {
+                        let bytes = reply.body.get("bytes").and_then(|value| value.as_u64()).unwrap_or(0);
+                        let skipped = reply.body.get("skipped").and_then(|value| value.as_u64()).unwrap_or(0);
+                        let size = if bytes >= 1024 * 1024 {
+                            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                        } else {
+                            format!("{} KB", bytes / 1024)
+                        };
+                        self.save_status = if skipped > 0 {
+                            // 少了几张要说清 —— 静默少一张比整包失败更让人困惑。
+                            format!("已打包 {size}（有 {skipped} 张取不到，已跳过）")
+                        } else {
+                            format!("已打包 {size}")
+                        };
+                    }
                 }
                 if label == "gallery_recent" {
                     self.gallery_loading = false;
@@ -1065,6 +1145,7 @@ impl StudioApp {
                         self.core_state = "Core 已连接，但当前不可用".to_owned();
                         self.core_tone = ERR;
                     } else if let Some(ready) = data.get("ready").and_then(Value::as_bool) {
+                        self.core_connected = ready;
                         self.core_state = if ready { "Core 已就绪" } else { "Core 未就绪" }.to_owned();
                         self.core_tone = if ready { OK } else { WARN };
                     } else {
@@ -1441,6 +1522,38 @@ impl StudioApp {
                 ui.label(RichText::new("从 Core 获取的图片、GIF 与视频").size(theme::text::MICRO).color(FAINT));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // ★ 「打包下载」：把当前这一批存成一个 zip。
+                //
+                //   为什么是「全部」而不是多选：这个页面上一共 8 张，用户想带走的是「这一批」，
+                //   让他一个个勾选再按下载，比直接给一个按钮更麻烦。多选留给图库页（后续）。
+                //   没有作品时禁用，而不是点了报错。
+                let can_bundle = !self.gallery_loading && !self.gallery_items.is_empty();
+                if ui.add_enabled(can_bundle, egui::Button::new("打包下载")).clicked() {
+                    let ids: Vec<String> = self
+                        .gallery_items
+                        .iter()
+                        .map(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id))
+                        .collect();
+                    // 让用户选存哪 —— 默认名带日期，他直接回车就行。
+                    // 不引 chrono：desktop 的依赖里没有它，而为了一行文件名加一个 crate
+                    // 不值得。用 Unix 秒数当后缀，够区分且不会撞名。
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_secs())
+                        .unwrap_or(0);
+                    let default_name = format!("studio-gallery-{stamp}.zip");
+                    if let Some(destination) = rfd::FileDialog::new()
+                        .add_filter("ZIP 压缩包", &["zip"])
+                        .set_file_name(&default_name)
+                        .save_file()
+                    {
+                        self.queue(
+                            Section::Home,
+                            "gallery_zip",
+                            ApiCall::GalleryZip { asset_ids: ids, destination },
+                        );
+                    }
+                }
                 if ui.add_enabled(!self.gallery_loading, egui::Button::new("刷新作品列表")).clicked() {
                     self.gallery_loading = true;
                     self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
@@ -3553,6 +3666,7 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.recheck_core_if_due();
         self.poll_results(ctx);
         self.draw_top_bar(ctx);
         self.draw_navigation(ctx);
