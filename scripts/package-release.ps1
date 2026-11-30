@@ -310,16 +310,15 @@ try {
             #   而 zip 条目只能用文件名 —— 不去重就会写两遍，解压时后一个覆盖前一个。
             #   ★ 必须在**块外**算：`-Build` 是个 scriptblock，闭包里取 $licenseFiles 会拿到 $null，
             #     报出来的错是「不能对 null 值表达式调用方法」，和去重毫无关系，极难查。
-            $exportLicenses = @()
-            $seenLicenseNames = @{}
+            $exportLicenses = [System.Collections.Generic.List[object]]::new()
+            $seenLicenseNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($license in $licenseFiles) {
                 $licenseFileName = [System.IO.Path]::GetFileName($license.Path)
-                if ($seenLicenseNames.ContainsKey($licenseFileName)) { continue }
-                $seenLicenseNames[$licenseFileName] = $true
-                $exportLicenses += [pscustomobject]@{
+                if (-not $seenLicenseNames.Add($licenseFileName)) { continue }
+                $exportLicenses.Add([pscustomobject]@{
                     FileName = $licenseFileName
                     Bytes = $contentByObject[$license.ObjectId]
-                }
+                })
             }
             $tempBinary = $binaryZip + $tempSuffix
             $temporary[$binaryZip] = $tempBinary
