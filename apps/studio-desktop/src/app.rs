@@ -1397,7 +1397,7 @@ impl StudioApp {
         });
         if self.core_tone == ERR {
             egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, WARN)).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                ui.label(RichText::new("Core 尚未连接。请在与此程序相同的目录中双击 start-studio.cmd 启动 Core。桌面端不会自动启动或管理 Core 的生命周期。").color(TEXT));
+                ui.label(RichText::new("Core 尚未连接。请在与此程序相同的目录中运行 run-studio-server.cmd（或 start-studio.ps1）启动 Core。桌面端不会自动启动或管理 Core 的生命周期 —— 那是刻意的：GUI 崩掉不该把正在出图的任务一起带走。").color(TEXT));
             });
             ui.add_space(8.0);
         }
@@ -1834,7 +1834,7 @@ impl StudioApp {
                             painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, &model, egui::FontId::proportional(11.5), Color32::from_rgb(150, 200, 255));
                             ty += 17.0;
                             let prompt = item.prompt.clone().unwrap_or_else(|| "（没有记录提示词）".to_owned());
-                            painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, truncate_chars(&prompt, 26), egui::FontId::proportional(12.0), TEXT);
+                            painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, truncate_middle(&prompt, 26), egui::FontId::proportional(12.0), TEXT);
                             ty += 18.0;
                             let size_label = match (item.width, item.height) {
                                 (Some(w), Some(h)) => format!("{w}×{h} · {}", gallery_created_at(&item.created_at)),
@@ -2818,13 +2818,50 @@ impl StudioApp {
             };
             let mut right_panel = |ui: &mut egui::Ui, this: &mut Self| {
                 ui.label(RichText::new("时间线与片段编辑").strong().color(ACCENT)); this.draw_timeline(ui);
-                ui.horizontal_wrapped(|ui| { ui.label("片段 ID"); ui.add_sized([130.0, 26.0], egui::TextEdit::singleline(&mut this.clip_id)); ui.label("缩放"); ui.add(egui::Slider::new(&mut this.timeline_zoom, 0.5..=3.0).step_by(0.1)); if ui.button("应用缩放").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Zoom { scale: this.timeline_zoom } }); } });
+                // 片段 ID 单独一行：它是后面所有操作的入参，值得独占一行而不是挤在按钮之间。
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("片段 ID");
+                    ui.add_sized([160.0, 26.0], egui::TextEdit::singleline(&mut this.clip_id));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("缩放");
+                    ui.add(egui::Slider::new(&mut this.timeline_zoom, 0.5..=3.0).step_by(0.1));
+                    if ui.button("应用缩放").clicked() {
+                        this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Zoom { scale: this.timeline_zoom } });
+                    }
+                });
                 ui.horizontal_wrapped(|ui| { ui.label("入点（毫秒）"); ui.add(egui::DragValue::new(&mut this.trim_start_ms).speed(100.0)); ui.label("出点（毫秒）"); ui.add(egui::DragValue::new(&mut this.trim_end_ms).speed(100.0)); if ui.button("裁切片段").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Trim { clip_id: this.clip_id.clone(), start_ms: this.trim_start_ms, end_ms: this.trim_end_ms } }); } ui.label("分割位置（毫秒）"); ui.add(egui::DragValue::new(&mut this.split_at_ms).speed(100.0)); if ui.button("分割").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Split { clip_id: this.clip_id.clone(), at_ms: this.split_at_ms } }); } });
                 ui.horizontal_wrapped(|ui| { ui.label("移动到序号"); ui.add(egui::DragValue::new(&mut this.reorder_index).range(0..=10000)); if ui.button("调整顺序").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Reorder { clip_id: this.clip_id.clone(), to_index: this.reorder_index } }); } if ui.button("删除片段").clicked() { this.queue(Section::Video, "video_edit", ApiCall::VideoEdit { project_id: this.selected_project_id.clone(), edit: VideoEdit::Delete { clip_id: this.clip_id.clone() } }); } });
                 ui.horizontal_wrapped(|ui| { egui::ComboBox::from_id_salt("video_export_format").selected_text(this.export_format.clone()).show_ui(ui, |ui| { for f in ["mp4", "webm"] { if ui.selectable_label(this.export_format == f, f).clicked() { this.export_format = f.to_owned(); } } }); if ui.button("导出").clicked() { this.queue(Section::Video, "video_export", ApiCall::VideoExport { project_id: this.selected_project_id.clone(), format: this.export_format.clone() }); } });
                 this.draw_result(ui, "video_edit"); this.draw_result(ui, "video_export"); this.draw_generated_assets(ui); ui.label(RichText::new("导入使用 Core 管理的媒体引用。导出任务会在后台查询，完成后可另存到本地。").small().color(MUTED));
             };
-            if wide { let panel_style = ui.style().clone(); ui.columns(2, |c| { theme::glass_card().show(&mut c[0], |ui| left_panel(ui, self)); egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| right_panel(ui, self)); }); } else { egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| left_panel(ui, self)); ui.add_space(8.0); egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| right_panel(ui, self)); }
+            // ★ 两栏里每一栏都要有自己的裁剪边界。
+            //   踩过：只用 ui.columns(2, ...) 时，`horizontal_wrapped` 里的固定宽度控件
+            //   （130px 的输入框 + 一串按钮）不会换行，而是直接**溢出到列外** ——
+            //   截图里输入框横穿到面板外、几个控件叠在一起，就是这么来的。
+            //   columns 只给初始宽度，不裁剪子节点的溢出。
+            if wide {
+                let panel_style = ui.style().clone();
+                ui.columns(2, |c| {
+                    theme::glass_card().show(&mut c[0], |ui| left_panel(ui, self));
+                    egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // 把内容夹在列宽之内，别让它按内容自然伸展。
+                                ui.set_max_width(ui.available_width());
+                                right_panel(ui, self);
+                            });
+                    });
+                });
+            } else {
+                egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| left_panel(ui, self));
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    right_panel(ui, self)
+                });
+            }
         });
     }
 
@@ -3759,6 +3796,37 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
+/// 测试入口：把中间省略暴露给 tests.rs（它在另一个模块里）。
+#[cfg(test)]
+pub(crate) fn truncate_middle_for_test(text: &str, limit: usize) -> String {
+    truncate_middle(text, limit)
+}
+
+/// 中间省略：保住头尾，只吃掉中间那一段。
+///
+/// ★ 为什么卡片标题要用它：图库里同一批图的提示词往往长得很像
+///   （`test image image-09f67d00…` 与 `test image image-3ab2d70d…`），
+///   **区别恰恰在尾部**。从尾部截断会让四张卡片看起来一模一样，
+///   用户没法分辨哪张是哪张 —— 截图里就是这个样子。
+fn truncate_middle(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_owned();
+    }
+    // 头部略多于尾部：开头通常是「这是什么类型」，尾部是「哪一张」。
+    let head = limit * 3 / 5;
+    let tail = limit.saturating_sub(head + 1);
+    let mut out = String::with_capacity(text.len());
+    for ch in chars.iter().take(head) {
+        out.push(*ch);
+    }
+    out.push('…');
+    for ch in chars.iter().skip(chars.len() - tail) {
+        out.push(*ch);
+    }
+    out
+}
+
 fn decode_gallery_page(body: &Value) -> Option<api::GalleryPage> {
     let data = body.get("data")?;
     let items = data.get("items")?.as_array()?;
@@ -4392,7 +4460,18 @@ mod tests {
         ] {
             assert!(!source.contains(&english), "English UI text remains: {english}");
         }
-        assert!(source.contains("start-studio.cmd"));
+                // ★ 这条原来断言的是 `start-studio.cmd` —— 而打包产出里根本没有这个文件，
+        //   只有 `run-studio-server.cmd` 与 `start-studio.ps1`。
+        //   于是提示让用户去双击一个不存在的东西：照做必然失败，且看不出为什么。
+        //   测试当初把这个错名字锁住了，等于替错误背书。
+        assert!(source.contains("run-studio-server.cmd"));
+        // 只扫**用户可见的那句话**，不扫整份源码 —— 注释里要能写「原来错成什么」.
+        // 否则这条断言会连解释一起禁掉，下一个人就看不出这里曾经错过。
+        let hint = source
+            .lines()
+            .find(|line| line.contains("Core 尚未连接"))
+            .expect("连接提示应当还在");
+        assert!(!hint.contains("start-studio.cmd"), "别再提示一个不存在的文件：{hint}");
 
         let error = ApiError {
             code: "service_unavailable".to_owned(),

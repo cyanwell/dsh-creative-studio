@@ -116,3 +116,22 @@ impl CredentialProvider for NoCredentials {
         None
     }
 }
+/// 卡片标题用中间省略：头尾都要留住，因为同批图的区别常在尾部。
+///
+/// 踩过：四张卡片的提示词是 `test image image-09f67d00…` / `…-3ab2d70d…` 这种形状，
+/// 尾部截断后看起来一模一样，用户分不出哪张是哪张。
+#[test]
+fn middle_truncation_keeps_both_the_start_and_the_distinguishing_tail() {
+    let long = "test image image-09f67d00abcd";
+    let shown = crate::app::truncate_middle_for_test(long, 20);
+    assert!(shown.starts_with("test image"), "头部要留住：{shown}");
+    assert!(shown.ends_with("abcd"), "尾部要留住（区分就在这儿）：{shown}");
+    assert!(shown.contains('…'), "中间要省略：{shown}");
+    assert!(shown.chars().count() <= 20, "不能超过预算：{shown}");
+
+    // 短文本原样返回，不加省略号。
+    assert_eq!(crate::app::truncate_middle_for_test("short", 20), "short");
+    // 恰好等于预算时也不该加省略号。
+    let exact: String = "a".repeat(20);
+    assert_eq!(crate::app::truncate_middle_for_test(&exact, 20), exact);
+}
