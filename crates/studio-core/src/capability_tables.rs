@@ -32,11 +32,11 @@ pub type Rows = [(&'static str, &'static [(&'static str, &'static str)])];
 
 /// TS 的 StudioOption：值 + 给人看的标签。
 /// 界面要标签（「1:1 方形」「标准（推荐）」），接口要值，两者不能混。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StudioOption {
-    pub value: String,
-    pub label: String,
-}
+///
+/// ★ 复用 studio_api 那一份，不在这里另定义一个同名的。
+///   同名不同源最危险的地方在于**能编译**：一处产出、另一处消费时类型不匹配才报错，
+///   而在此之前读代码的人会以为是同一个东西。
+pub use studio_api::StudioOption;
 
 // ─────────────────────────── 数据表 ───────────────────────────
 

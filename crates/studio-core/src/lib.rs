@@ -31,7 +31,7 @@ use studio_api::{
     ApiError, ApiErrorCode, ArtifactRef, CapabilitiesResponse, CapabilityStatus, CompatEditFormat,
     HealthResponse, ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, JobState,
     ModelCapability, OutputFormat, ProfileSummary, ProfileUpsertRequest, PromptCatalogStatus,
-    Provider,
+    Provider, StudioConfigResponse, StudioOption, StudioProviderProfile,
 };
 use image_gen_config::{
     ImageChannel, ImageGenConfig, max_reference_images, workspace_image_name, write_workspace_image,
@@ -116,6 +116,18 @@ fn strip_verbatim_prefix(path: &str) -> String {
         return rest.to_owned();
     }
     path.to_owned()
+}
+
+
+/// 从可选项里挑默认值：**首选值必须在列表里**，否则退回第一项。
+///
+/// 这里不能「反正有个默认就行」—— 一个不在列表里的默认值，
+/// 前端显示成空、发出去被拒，而两边都看不出是默认值的问题。
+fn pick_default(options: &[StudioOption], preferred: &str) -> String {
+    if options.iter().any(|option| option.value == preferred) {
+        return preferred.to_owned();
+    }
+    options.first().map(|option| option.value.clone()).unwrap_or_default()
 }
 
 fn ordered_model_options(
@@ -306,6 +318,76 @@ impl StudioCore {
         }
     }
 
+
+    /// 工作台该显示成什么样 —— 每家通道的比例/清晰度选项、默认值、能不能编辑/GIF。
+    ///
+    /// 为什么要单独一个方法而不是让前端自己算：
+    /// 选项与默认值必须**与真正发请求时用的表是同一份**。前端自己推一份，
+    /// 就会出现「界面显示能选 2K、发出去报不支持」这种撕裂 —— 那正是我们踩过的坑。
+    pub fn describe_studio(&self) -> Result<StudioConfigResponse, CoreError> {
+        let profiles = self.profiles()?;
+        let mut rows = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let Ok(provider) = parse_provider_slug(&profile.provider) else {
+                continue;
+            };
+            let model = profile.model.trim();
+            let capability = profile
+                .models
+                .get(model)
+                .cloned()
+                .unwrap_or_else(|| image_adapters::builtin_capability(provider));
+            // 直接复用 capability_tables 的选项函数 —— 它已经把标签一起给了。
+            // ★ 关键是**同一份数据**：界面能选的必须就是发请求时查的那张表，
+            //   否则会出现「界面显示 2K、发出去报不支持」。这正是我们踩过的坑。
+            let ratio_options = crate::capability_tables::ratio_options(provider, model);
+            let quality_options = crate::capability_tables::quality_options(provider, model);
+            // 默认值必须从各自的可选集合里取：
+            // 默认比例不在选项里 → 前端会显示一个选不中的值；
+            // 默认清晰度不在**该比例**的档位里 → 一发就报错（这条踩过）。
+            let default_ratio = pick_default(
+                ratio_options.as_slice(),
+                crate::capability_tables::default_ratio(provider, model),
+            );
+            let default_quality = pick_default(
+                quality_options.as_slice(),
+                crate::capability_tables::default_quality(provider, model),
+            );
+            rows.push(StudioProviderProfile {
+                provider: profile.provider.clone(),
+                channel: None,
+                label: if profile.label.trim().is_empty() {
+                    profile.id.clone()
+                } else {
+                    profile.label.clone()
+                },
+                model: profile.model.clone(),
+                edit_model: None,
+                supports_gif: capability.gif_support,
+                supports_gif_editing: capability.gif_support && capability.edit_support,
+                model_options: profile
+                    .model_options
+                    .iter()
+                    .map(|value| StudioOption {
+                        value: value.clone(),
+                        label: value.clone(),
+                    })
+                    .collect(),
+                configured: profile.credential_configured,
+                supports_editing: capability.edit_support,
+                ratio_options,
+                quality_options,
+                default_ratio,
+                default_quality,
+            });
+        }
+        // 只要有一个渠道在等探测，整体就标 pending（前端据此显示「还在探」）。
+        let pending = self
+            .profiles()
+            .map(|list| list.iter().any(|profile| profile.model_discovery_pending))
+            .unwrap_or(false);
+        Ok(StudioConfigResponse { profiles: rows, model_discovery_pending: pending })
+    }
 
     pub fn profiles(&self) -> Result<Vec<ProfileSummary>, CoreError> {
         let db = self
@@ -2424,6 +2506,37 @@ mod tests {
             completed.state,
             completed.error
         );
+        std::fs::remove_dir_all(data_dir).ok();
+    }
+
+    /// 工作台描述必须给出「能选什么」+「默认选哪个」，且两者自洽。
+    ///
+    /// 锁的是那个踩过的坑：默认值不在可选集合里时，界面显示成空、发出去被拒，
+    /// 而两边都看不出是默认值的问题。
+    #[test]
+    fn studio_description_offers_choices_that_include_their_own_defaults() {
+        let (base_url, _server) = spawn_provider(200, response_image(&png_bytes()));
+        let (core, data_dir) = open_mock_core(base_url);
+        let described = core.describe_studio().expect("描述不该失败");
+        assert_eq!(described.profiles.len(), 1, "mock 环境只有一个渠道");
+        let row = &described.profiles[0];
+        assert!(!row.ratio_options.is_empty(), "比例选项不能是空的");
+        assert!(
+            row.ratio_options.iter().any(|option| option.value == row.default_ratio),
+            "默认比例 {} 必须出现在比例选项里（实际选项：{:?}）",
+            row.default_ratio,
+            row.ratio_options.iter().map(|o| &o.value).collect::<Vec<_>>()
+        );
+        assert!(
+            row.quality_options.iter().any(|option| option.value == row.default_quality),
+            "默认清晰度 {} 必须出现在清晰度选项里（实际选项：{:?}）",
+            row.default_quality,
+            row.quality_options.iter().map(|o| &o.value).collect::<Vec<_>>()
+        );
+        // 标签不能是空串：界面上会显示成一个看不见的选项。
+        for option in row.ratio_options.iter().chain(row.quality_options.iter()) {
+            assert!(!option.label.is_empty(), "选项 {} 的标签是空的", option.value);
+        }
         std::fs::remove_dir_all(data_dir).ok();
     }
 

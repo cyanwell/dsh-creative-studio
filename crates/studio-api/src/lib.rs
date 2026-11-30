@@ -507,6 +507,59 @@ pub struct ProfileSummary {
     pub model_discovery_pending: bool,
 }
 
+/// 一个带标签的可选项（比例 / 清晰度 / 模型）。
+///
+/// 为什么值要带标签：界面上写 "1:1" 不如写「方形」，写 "1K" 不如写「标准（推荐）」。
+/// 标签由服务端给，前端不用再维护一份翻译表（也不会两边不一致）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// 工作台上「一家通道」该显示成什么样。
+///
+/// ★ 这是界面与后端的契约，字段一一对应 dsh-image-gen 的 StudioProviderProfile。
+///   注意 `default_ratio` / `default_quality` 是**算出来的**，不是常量：
+///   默认清晰度必须取自默认比例自己的档位 —— 否则在稀疏表上会直接拒绝或悄悄降采样。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioProviderProfile {
+    pub provider: String,
+    /// 兼容通道的渠道 id；其他通道没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    pub label: String,
+    pub model: String,
+    /// 单独的编辑模型；缺省表示沿用生成模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_model: Option<String>,
+    #[serde(default)]
+    pub supports_gif: bool,
+    #[serde(default)]
+    pub supports_gif_editing: bool,
+    /// 可选的生成模型；空表示只有默认那一个。
+    #[serde(default)]
+    pub model_options: Vec<StudioOption>,
+    pub configured: bool,
+    pub supports_editing: bool,
+    pub ratio_options: Vec<StudioOption>,
+    pub quality_options: Vec<StudioOption>,
+    pub default_ratio: String,
+    pub default_quality: String,
+}
+
+/// 工作台整体配置：一组通道 + 是否有探测在进行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioConfigResponse {
+    pub profiles: Vec<StudioProviderProfile>,
+    /// 后台正在探测端点支持哪些模型。前端据此显示「还在探」。
+    #[serde(default)]
+    pub model_discovery_pending: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileListResponse {

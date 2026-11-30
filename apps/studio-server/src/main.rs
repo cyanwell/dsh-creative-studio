@@ -304,6 +304,24 @@ async fn health(
     success(request_id(&headers), state.core.health())
 }
 
+/// 工作台该显示成什么样：每家通道的比例/清晰度选项、默认值、能不能编辑/GIF。
+///
+/// 为什么单独一个端点而不是让前端自己推：
+/// 选项与默认值必须与真正发请求时查的是**同一份表**。前端各推一份，
+/// 就会出现「界面显示能选 2K、发出去报不支持」—— 这个坑我们踩过。
+async fn studio_description(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SuccessEnvelope<studio_api::StudioConfigResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    state
+        .core
+        .describe_studio()
+        .map(|value| success(id.clone(), value))
+        .map(Json)
+        .map_err(|error| map_core_error(error, id))
+}
+
 async fn capabilities(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -915,6 +933,7 @@ async fn root() -> &'static str {
 fn app_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/capabilities", get(capabilities))
+        .route("/api/v1/studio", get(studio_description))
         .route("/api/v1/image-gen/settings", get(image_gen_settings))
         .route("/api/v1/profiles", get(profiles))
         .route("/api/v1/images/generate", post(generate_image))
