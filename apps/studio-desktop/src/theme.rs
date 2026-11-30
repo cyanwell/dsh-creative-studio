@@ -640,6 +640,39 @@ pub const ENTRY_TINTS: [Color32; 6] = [
 ];
 
 /// 一张入口卡：图标 + 标题 + 说明 + 分类色点，悬停时整卡抬升。
+/// 从顶边往下衰减的一层白光 —— 玻璃「上亮下暗」的那一半。
+///
+/// 用一条竖渐变画在圆角矩形的上半部分：顶部 alpha 最高，到 60% 高度处归零。
+/// 不做成整块渐变是刻意的：整块会让卡片下半发灰，反而脏。
+pub fn paint_top_light(painter: &egui::Painter, rect: egui::Rect, _radius: u8, strength: f32) {
+    let band = rect.height() * 0.55;
+    if band <= 1.0 {
+        return;
+    }
+    let top_alpha = (18.0 * strength).clamp(0.0, 255.0) as f32;
+    if top_alpha < 1.0 {
+        return;
+    }
+    // ★ 用 Mesh 做**真正的顶点渐变**，而不是分段近似。
+    //
+    //   第一版是 24 条横线叠出来的，结果在深色背景上能看到一道道横纹（截图里很明显），
+    //   比不做还难看。原因是每一段是常量色，段与段之间的跳变肉眼可见。
+    //   Mesh 把颜色放在**顶点**上，由光栅化逐像素插值，中间没有任何台阶。
+    let mut mesh = egui::Mesh::default();
+    let bright = Color32::from_rgba_unmultiplied(255, 255, 255, top_alpha as u8);
+    let clear = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
+    let top = rect.top();
+    let bottom = (rect.top() + band).min(rect.bottom());
+    // 四个顶点：左上亮、右上亮、左下透、右下透。
+    mesh.colored_vertex(egui::pos2(rect.left(), top), bright);
+    mesh.colored_vertex(egui::pos2(rect.right(), top), bright);
+    mesh.colored_vertex(egui::pos2(rect.left(), bottom), clear);
+    mesh.colored_vertex(egui::pos2(rect.right(), bottom), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub fn entry_card(ui: &mut egui::Ui, index: usize, title: &str, subtitle: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(210.0, 112.0), egui::Sense::click());
     let hovered = response.hovered();
@@ -665,8 +698,24 @@ pub fn entry_card(ui: &mut egui::Ui, index: usize, title: &str, subtitle: &str) 
             Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
         );
     }
+    // ★ 静息态也要有层次。
+    //
+    //   原来这里是一块 `GLASS` 纯色填充 —— 而 GLASS 与背景几乎同色，于是每张卡
+    //   看上去都像贴着背景的一张纸。悬停时的高光/流光很好看，但用户不悬停时
+    //   看到的就是「平的」。
+    //
+    //   玻璃最基本的特征是**上亮下暗**：光线从上方来，靠近顶边的那一小段更亮。
+    //   用两层叠出来：底色 + 一层从上到下衰减的白。这一层不加任何悬停条件。
     painter.rect_filled(body, radius, if hover > 0.35 { GLASS_HI } else { GLASS });
+    paint_top_light(painter, body, RADIUS_CARD, 1.0);
+    // 描边分两层：外面一层暗（把卡片从背景里「切」出来），里面一层亮（玻璃边缘受光）。
     painter.rect_stroke(body, radius, Stroke::new(1.0, EDGE), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        body.shrink(0.5),
+        egui::CornerRadius::same(RADIUS_CARD.saturating_sub(1)),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+        egui::StrokeKind::Inside,
+    );
     // 镜面高光跟随指针（规范第 4 件）：只给当前悬停的这张卡画
     if hover > 0.05 {
         if let Some(pointer) = ui.ctx().pointer_hover_pos() {
