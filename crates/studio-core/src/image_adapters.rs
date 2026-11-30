@@ -675,9 +675,22 @@ fn dashscope_image_url(value: &Value) -> Option<&str> {
     None
 }
 
+/// 下载公网成品图的超时。
+///
+/// 比整次请求的超时短：这张图已经生成完了，下载只是取件，
+/// 卡住时应当尽快报错，而不是把整个任务的预算耗光。
+const MAX_IMAGE_DOWNLOAD_TIMEOUT_MS: u64 = 60_000;
+
 /// 下载上游给回的成品图。
-/// 这里不做同源要求（DashScope 的图在 OSS 域名上），但要求 HTTPS 或回环、
-/// 且 URL 里不许带凭据 —— 否则一条被改过的响应就能把服务端当跳板。
+///
+/// ★ 这里是 SSRF 的入口：地址由**上游响应**决定，不是用户填的。
+///   一条被改过的响应就能让服务端去请求 `http://169.254.169.254/...` 或内网面板，
+///   然后把结果当成「图片」带回来。
+///
+/// 所以分两条路：
+/// - **回环**（本机 ComfyUI / 本地中转）：走原来的直连。这条路径是「用户自己配置的本地服务」，
+///   拦掉它等于把本地功能全关了 —— ssrf_download 一律拦回环，不能用在这条路上。
+/// - **公网**：走 `ssrf_download::download_public_image`，它有地址黑名单 + DNS 钉扎。
 async fn download_image(client: &reqwest::Client, location: &str) -> Result<Vec<u8>, ApiError> {
     if location.len() > 2048 {
         return Err(invalid("上游返回的图片地址超过 2048 字符"));
@@ -685,6 +698,26 @@ async fn download_image(client: &reqwest::Client, location: &str) -> Result<Vec<
     let url = reqwest::Url::parse(location).map_err(|_| invalid("上游返回的图片地址不合法"))?;
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(invalid("上游返回的图片地址带有凭据或片段"));
+    }
+    let is_loopback = url
+        .host_str()
+        .map(|host| host == "localhost" || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false))
+        .unwrap_or(false);
+    if !is_loopback {
+        // 公网：交给带 SSRF 防护的下载器。
+        // 它自己会拒绝非 https、非默认端口、私网地址，并且把 DNS 钉在已校验的 IP 上。
+        let (bytes, _content_type) = crate::ssrf_download::download_public_image(
+            location,
+            MAX_IMAGE_BYTES as usize,
+            MAX_IMAGE_DOWNLOAD_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|error| ApiError {
+            code: ApiErrorCode::UpstreamError,
+            message: format!("下载上游成品图失败：{error}"),
+            retryable: false,
+        })?;
+        return Ok(bytes);
     }
     if !crate::provider_url_may_receive_key(&url) {
         return Err(ApiError {

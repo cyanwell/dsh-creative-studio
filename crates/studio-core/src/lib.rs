@@ -6,13 +6,17 @@ pub mod gallery_service;
 pub mod gif_info;
 pub mod image_adapters;
 pub mod image_gen_config;
+pub mod inspiration;
 pub mod prompt_service;
 pub mod ratio_labels;
+pub mod reference_image;
 pub mod redact;
 mod sha256;
 pub mod ssrf_download;
 pub mod test_route;
+pub mod vault;
 pub mod video_service;
+pub mod workspace_save;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
@@ -318,9 +322,25 @@ impl StudioCore {
         for row in rows {
             let (id, label, provider, base_url, model, text_model, models) = row?;
             let credential_configured = self.provider_credential_configured(&id);
-            // 选择器的候选 = 配置里的默认模型在前，能力表里登记的其他模型追加在后。
-            // 端点发现的结果在 channel_model_discovery 里，接线时再合并进来。
-            let model_options = ordered_model_options(&model, &models);
+            // 选择器的候选 = 配置里的默认模型在前 + 能力表里的 + 端点发现的。
+            //
+            // ★ 为什么要问端点：配置里能写的模型是「猜的」。中转站的目录随时会变，
+            //   而官方行只写默认模型 —— 厂商实际在服务、操作者没敲过的模型就永远不可见。
+            //   这里用缓存里的发现结果加宽；缓存冷时先按配置显示，后台补齐后下次变宽。
+            let configured = ordered_model_options(&model, &models);
+            let (model_options, refresh) = match parse_provider_slug(&provider) {
+                Ok(parsed) => {
+                    let view = crate::channel_model_discovery::widen_models_for_base(
+                        parsed,
+                        &base_url,
+                        &configured,
+                        credential_configured,
+                        std::time::Instant::now(),
+                    );
+                    (view.models, view.refresh)
+                }
+                Err(_) => (configured, false),
+            };
             profiles.push(ProfileSummary {
                 id,
                 label,
@@ -331,7 +351,9 @@ impl StudioCore {
                 models,
                 credential_configured,
                 model_options,
-                model_discovery_pending: false,
+                // pending 表示「后台还会来一次」。前端据此显示「还在探」，
+                // 而不是把「暂时只有配置里的模型」当成「这家只有这些」。
+                model_discovery_pending: refresh,
             });
         }
         Ok(profiles)
@@ -354,7 +376,22 @@ impl StudioCore {
             params![id, profile.label, profile.provider, profile.base_url, profile.model, profile.text_model, models_json],
         )?;
         let credential_configured = self.provider_credential_configured(id);
-        let model_options = ordered_model_options(&profile.model, &profile.models);
+        // 保存后立刻返回加宽结果 —— 用户刚填完就应该看到「这家还能选什么」，
+        // 而不是等下一次轮询。缓存里没有就先给配置里的，并标记 pending。
+        let configured = ordered_model_options(&profile.model, &profile.models);
+        let (model_options, refresh) = match parse_provider_slug(&profile.provider) {
+            Ok(parsed) => {
+                let view = crate::channel_model_discovery::widen_models_for_base(
+                    parsed,
+                    &profile.base_url,
+                    &configured,
+                    credential_configured,
+                    std::time::Instant::now(),
+                );
+                (view.models, view.refresh)
+            }
+            Err(_) => (configured, false),
+        };
         Ok(ProfileSummary {
             id: id.to_owned(),
             label: profile.label,
@@ -365,7 +402,7 @@ impl StudioCore {
             models: profile.models,
             credential_configured,
             model_options,
-            model_discovery_pending: false,
+            model_discovery_pending: refresh,
         })
     }
 
