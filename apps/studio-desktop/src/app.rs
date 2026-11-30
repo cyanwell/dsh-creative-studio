@@ -1041,7 +1041,17 @@ impl StudioApp {
                 }
                 if label == "profiles" && reply.http_status < 400 {
                     if let Some(profiles) = decode_profiles(&reply.body) {
+                        // ★ 保留本地未保存的草稿。原来这里是直接整体覆盖：
+                        //   「加 3 个兼容渠道」刚 push 进本地 Vec 的草稿，
+                        //   紧接着这次刷新会把它们冲掉，用户点了等于没点。
+                        let drafts: Vec<Profile> = self
+                            .profiles
+                            .iter()
+                            .filter(|existing| !profiles.iter().any(|saved| saved.id == existing.id))
+                            .cloned()
+                            .collect();
                         self.profiles = profiles;
+                        self.profiles.extend(drafts);
                         if let Some(profile) = self.profiles.iter().find(|profile| profile.id == self.selected_profile_id) {
                             self.profile_draft.credential_configured = profile.credential_configured;
                         }
@@ -2939,31 +2949,19 @@ impl StudioApp {
             // 一次建出 3 个空槽位，比来回点「新建 → 填 → 保存」三次省事，
             // 也提醒用户「兼容渠道是可以有多条的」。
             if ui.button("加 3 个兼容渠道").clicked() {
+                // 只建草稿，不立刻落库。
+                // ★ 踩过：一开始直接发 SaveProfile，结果 Core 回 400
+                //   「profile label and model are required」——新建的渠道还没填模型，
+                //   必然被拒。落库要等用户填完点「保存渠道信息」。
                 for _ in 0..3 {
                     let id = next_profile_id(&self.profiles);
                     let mut draft = Profile { id: id.clone(), ..Profile::default() };
                     draft.provider = "openai-compat".to_owned();
                     draft.label = format!("兼容渠道 {}", id.rsplit('-').next().unwrap_or("1"));
-                    // 必须真的落库：只往本地 Vec 里 push 是假的，
-                    // 用户以为建好了，重启就没了。
-                    let update = ProfileUpdate {
-                        label: draft.label.clone(),
-                        provider: draft.provider.clone(),
-                        base_url: draft.base_url.clone(),
-                        model: draft.model.clone(),
-                        text_model: None,
-                        models: Default::default(),
-                    };
-                    self.queue(
-                        Section::Profiles,
-                        "profile_save",
-                        ApiCall::SaveProfile { id: id.clone(), profile: update },
-                    );
                     self.profiles.push(draft.clone());
                     self.selected_profile_id = id;
                     self.profile_draft = draft;
                 }
-                self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
             }
             if ui.button("新建渠道").clicked() {
                 self.image_gen_import_source = None;
