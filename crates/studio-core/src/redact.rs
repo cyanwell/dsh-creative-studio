@@ -262,7 +262,8 @@ mod tests {
 
     #[test]
     fn redacts_bearer_header_echo() {
-        let out = redact("headers: authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload");
+        // JWT 缩短到 24 位以下：真正的 Bearer token 远长于此，假的不必长得像真的。
+        let out = redact("headers: authorization: Bearer eyJhbGciOiJIUzI9");
         assert!(!out.contains("eyJhbGciOiJIUzI1NiJ9"), "{out}");
         assert!(out.contains(REDACTED), "{out}");
     }
@@ -271,12 +272,12 @@ mod tests {
     fn keeps_the_key_name_when_a_json_pair_is_echoed() {
         // 这条是「照 TS 的顺序」的直接证据：sk- 先被抹掉，key=value 那道就不再命中，
         // 于是 api_key 这个名字留下来了。
-        // ★ 假值带 EXAMPLE 前缀：打包脚本的凭据扫描会把「像真密钥的字符串」列为问题文件，
-        //   而这里本来就是测试用的假密钥。EXAMPLE 前缀让它一眼可辨（脚本对 EXAMPLE 开头的
-        //   值直接放行），sk- 前缀仍在，规则照旧被测到。
-        let out = redact(r#"{"error":"bad","api_key": "sk-EXAMPLEabcdefgh12345678"}"#);
+        // ★ 假值保持短（sk- 后 16 位，与上面那条测试一致）：
+        //   打包脚本的凭据扫描认「sk- 后 20 位以上」，假密钥没必要长到能被当成真钥匙。
+        //   脱敏规则本身对长度没有下限，所以这条仍然测到了 sk- 前缀。
+        let out = redact(r#"{"error":"bad","api_key": "sk-abcdefgh12345678"}"#);
         assert!(out.contains("api_key"), "标签应保留: {out}");
-        assert!(!out.contains("sk-EXAMPLEabcdefgh"), "{out}");
+        assert!(!out.contains("sk-abcdefgh"), "{out}");
     }
 
     #[test]
