@@ -815,3 +815,49 @@ dsh-image-gen 的 Apache 许可、release-config.json。
 
 包内 `THIRD_PARTY_NOTICES.md` 出现**两次**。脚本里只有一处引用，可能是
 「git 清单里已有一份 + 额外再加一份」。下次修。
+---
+
+## 二十四、2026-12-01 07:01 · 丹房全链路实测通过（真出图）
+
+### 证据
+
+```
+status: ComfyUiStatus { configured: true, available: Some(true), phase: Some("running"),
+                       vram_total_mib: Some(8192), vram_used_mib: Some(1038) }
+prompt_id: e7e0ae36-9597-49e6-a3fc-9816804e3245
+产出 943246 字节 / image/png
+test result: ok. 1 passed    finished in 57.03s
+```
+
+从我们自己的 Core 出发，走我们自己的丹方工作流，打到本机真实的 ComfyUI 8188，
+拿回一张 943 KB 的 PNG。断言不只检查「有字节」，还核了 PNG magic number。
+
+### 怎么跑
+
+```
+cargo test -p studio-core --lib live_comfyui -- --ignored --nocapture
+```
+
+`#[ignore]` 是刻意的：常规测试不该依赖外部服务。
+
+### 打通这条路的四个坑（都记在代码里）
+
+**坑一：Core 认不出 ComfyUI。** 报 `comfyui.json is missing`，而我明明写了。
+真因：`ComfyConfig` 里 `timeoutMs` 与 `selectedWorkflow` **没有 `#[serde(default)]`**，
+是必填项。serde 缺字段时报的位置是**文件末尾**（我那份 4 行文件报「第 5 行第 1 列」），
+极具误导性。
+
+**坑二：JSON 里的 Windows 路径。** `"D:\AI\comfyui\..."` 中 `\A` `\c` 是非法转义，
+整个 JSON 直接失效。改成正斜杠。
+
+**坑三：`timeoutMs` 上限 120000。** 我传 180000 报 `InvalidTimeout`。
+（这个错误信息本身是好的：`config_error_message` 里写清了 100–120000。）
+
+**坑四：不指定 workflow 报 `WorkflowNotSelected`。** 内置丹方的 id 是 `danfang`
+（`danfang::WORKFLOW_ID`）。
+
+### 顺带补的：agent 组缺丹房状态路由
+
+agent 本来查不到 ComfyUI 通不通，只能靠猜。补了 `/api/v1/agent/comfyui/status`（只读）。
+★ 不能直接挂 `comfy_routes::status`：它挂 `ComfyRouteState`，agent 组挂 `AppState`，
+两套 state 不兼容。写了个薄包装从 `AppState.comfy` 取同一份配置快照。
