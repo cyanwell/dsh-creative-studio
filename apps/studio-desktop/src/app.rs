@@ -3685,6 +3685,18 @@ impl StudioApp {
 
     fn draw_result(&self, ui: &mut egui::Ui, key: &str) {
         if let Some(result) = self.results.get(key) {
+            // ★ 成功时不画状态行。
+            //
+            //   原来无论成败都画一行「最近作品 · UTF-8 200 · 请求 ID 9f6a421f-…」，
+            //   那是**给开发者看的**：HTTP 状态码、字符集、请求 ID 对用户毫无意义，
+            //   却永久占着页面底部一块地方，让整个软件看起来像调试窗口。
+            //
+            //   失败时才说话，而且说人话（错误文案本身已经翻译过了）。
+            //   原始响应仍然可展开 —— 那是排查时真需要的东西，但默认收起。
+            let failed = result.tone == ERR || result.status.contains("失败") || result.status.contains("未连接");
+            if !failed {
+                return;
+            }
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 // 状态点 + 标题 + 状态词：比原来两个裸标签更像一个状态行
