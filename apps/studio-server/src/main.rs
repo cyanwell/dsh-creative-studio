@@ -8,6 +8,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
+    routing::delete,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -813,6 +814,33 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// DELETE /api/v1/jobs/{job_id}/assets/{asset_id} —— 删除一张作品。
+async fn delete_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    // 参数名必须与路由里的 {id} 一致 —— 换个名字看起来更清楚，但 axum 按名字绑定。
+    Path((job_id, asset_id)): Path<(String, String)>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let (Ok(job_id), Ok(asset_id)) = (
+        Uuid::parse_str(&job_id),
+        Uuid::parse_str(&asset_id),
+    ) else {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "job 或 asset 的 id 不是合法 UUID",
+            false,
+        ));
+    };
+    let removed = state
+        .core
+        .delete_asset(job_id, asset_id)
+        .map_err(|error| map_gallery_error(error, id))?;
+    Ok(success(id, serde_json::json!({ "removed": removed })))
+}
+
 /// POST /api/v1/canvas/{session}/state —— 客户端把画布状态推上来。
 ///
 /// 校验在 Core 里（纯函数），这里只做「解 JSON → 交给 Core → 把带字段路径的错误原样回出去」。
@@ -1241,7 +1269,14 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/canvas/{session}/state", post(canvas_push))
         .route("/api/v1/canvas/{session}/digest", get(canvas_digest))
         .route("/api/v1/jobs/{id}", get(job_status))
-        .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
+        // ★ 同一条路径既 GET（下载）又 DELETE（删除）。
+        //   踩过：另起一条 `/jobs/{job_id}/assets/{asset_id}` 会与这条冲突 ——
+        //   参数名不同不算不同路由，axum 在**运行时**直接 panic，
+        //   而 `cargo check` 和 `cargo build` 都是绿的。只有真启动才看得见。
+        .route(
+            "/api/v1/jobs/{id}/assets/{asset_id}",
+            get(asset_download).delete(delete_asset),
+        )
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let admin = Router::new()

@@ -463,6 +463,71 @@ impl StudioCore {
         })
     }
 
+    /// 删除一张作品。
+    ///
+    /// 为什么必须有：图库里攒了一批废稿却删不掉，是**用户能天天碰到**的痛点。
+    /// 而 dsh-image-gen 有这个路由，我们没有 —— 这是功能缺口，不是「锦上添花」。
+    ///
+    /// 做三件事，缺一不可：
+    ///   ① 从 job 的 artifacts 里摘掉这一条（否则列表还在，点开 404）
+    ///   ② 删原图文件
+    ///   ③ 删缩略图缓存（否则下次同 id 会读到旧图）
+    ///
+    /// 返回「是否真的删了」：已经不存在时返回 false，而不是报错 —— 重复删除
+    /// 是用户双击的结果，不该变成一个红字。
+    pub fn delete_asset(&self, job_id: Uuid, asset_id: Uuid) -> Result<bool, GalleryError> {
+        let encoded = {
+            let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+            db.query_row(
+                "SELECT receipt_json FROM jobs WHERE id=?1",
+                [job_id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        let Some(encoded) = encoded else {
+            return Ok(false);
+        };
+        let mut receipt: JobReceipt = serde_json::from_str(&encoded)?;
+        let before = receipt.artifacts.len();
+        let mut removed_media: Option<String> = None;
+        receipt.artifacts.retain(|item| {
+            let matches = Uuid::parse_str(&item.asset_id).ok() == Some(asset_id);
+            if matches {
+                removed_media = Some(item.media_type.clone());
+            }
+            !matches
+        });
+        if receipt.artifacts.len() == before {
+            // 本来就不在：不算错误，但也不再动文件。
+            return Ok(false);
+        }
+        // ① 先改数据库：即使后面删文件失败，列表也不会留下「点开 404」的条目。
+        {
+            let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+            let updated = serde_json::to_string(&receipt)?;
+            db.execute(
+                "UPDATE jobs SET receipt_json=?1 WHERE id=?2",
+                rusqlite::params![updated, job_id.to_string()],
+            )?;
+        }
+        // ② 删原图。用与读取同一套路径校验，不让删除跑到 assets 目录外。
+        if let Some(media_type) = removed_media {
+            if let Some(path) = image_asset_path(&self.data_dir, job_id, asset_id, &media_type) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        // ③ 删缩略图缓存（两种尺寸共用同一个文件名，只删一次即可）。
+        let cache_path = self
+            .data_dir
+            .join("gallery-thumbnails")
+            .join("image")
+            .join(format!("{job_id}-{asset_id}.png"));
+        let _ = fs::remove_file(&cache_path);
+        Ok(true)
+    }
+
     /// 取某张作品的**原图**字节（不是缩略图）。
     fn original_asset_bytes(
         &self,
@@ -797,6 +862,43 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0, "批量取消应当清空");
         drop(db);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// 删除作品：文件、列表条目、缩略图缓存三样都要跟着走。
+    ///
+    /// 锁这条是因为「删了但列表还在」和「列表没了但文件还在」都是用户能看见的坏状态，
+    /// 前者点开 404，后者悄悄占着磁盘。
+    #[test]
+    fn deleting_an_asset_removes_the_file_and_the_listing_entry() {
+        let directory =
+            std::env::temp_dir().join(format!("studio-gallery-delete-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        let job = Uuid::new_v4();
+        let asset = Uuid::new_v4();
+        insert_image(&core, job, asset, "2026-12-01T00:00:00Z");
+
+        // insert_image 应当同时写了原图；先确认它在，否则这条测试从一开始就没测到东西。
+        let path = image_asset_path(&core.data_dir, job, asset, "image/png")
+            .expect("原图路径应当能算出来");
+        assert!(path.is_file(), "准备阶段：原图应当在磁盘上");
+
+        assert!(core.delete_asset(job, asset).unwrap(), "第一次删除应当真的删掉");
+        assert!(!path.exists(), "原图文件必须被删掉");
+
+        // 列表里也不该再有它 —— 否则界面会留一个点开 404 的卡片。
+        let query = GalleryQuery {
+            limit: Some(10),
+            ..Default::default()
+        };
+        let page = core.gallery_page(&query, None).unwrap();
+        assert!(
+            page.items.iter().all(|item| item.asset_id != asset),
+            "删除后列表里不该再有这张"
+        );
+
+        // 再删一次：返回 false 而不是报错 —— 双击删除不该弹红字。
+        assert!(!core.delete_asset(job, asset).unwrap(), "重复删除应当安静地返回 false");
         std::fs::remove_dir_all(directory).ok();
     }
 
