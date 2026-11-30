@@ -331,7 +331,17 @@ try {
                     desktop = [ordered]@{ executable = 'dsh-creative-studio.exe'; defaultApiOrigin = 'http://127.0.0.1:47321'; apiOriginCanBeChangedInUi = $true }
                 } | ConvertTo-Json -Depth 5
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/release-config.json') -Bytes ([System.Text.UTF8Encoding]::new($false).GetBytes($manifest + [Environment]::NewLine)) -Timestamp $timestamp
-                foreach ($license in $licenseFiles) { Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + [System.IO.Path]::GetFileName($license.Path)) -Bytes $contentByObject[$license.ObjectId] -Timestamp $timestamp }
+                // ★ 按**文件名**去重：仓库里有两个 THIRD_PARTY_NOTICES.md（根目录一个、
+                //   crates/prompt-workbench/ 下一个），zip 里只能用文件名当条目名，
+                //   于是同一个名字被写了两遍 —— zip 允许同名条目，但解压时后一个覆盖前一个，
+                //   读的人会以为包里多了一个文件。
+                //   根目录那份排在前面（git ls-tree 按路径排序），保留它。
+                $seenLicenseNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($license in $licenseFiles) {
+                    $licenseFileName = [System.IO.Path]::GetFileName($license.Path)
+                    if (-not $seenLicenseNames.Add($licenseFileName)) { continue }
+                    Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + $licenseFileName) -Bytes $contentByObject[$license.ObjectId] -Timestamp $timestamp
+                }
             }
         }
         $sumLines = [System.Collections.Generic.List[string]]::new()
