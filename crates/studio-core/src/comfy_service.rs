@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,15 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(8);
 /// start 之后的就绪轮询预算：90 次 × 1 秒。
 pub const START_POLL_ATTEMPTS: u32 = 90;
 pub const START_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 单张参考图的上限。32 MiB 对 8192×8192 的 PNG 还有富余；再往上多半不是参考图。
+const MAX_STAGED_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+/// staging 前就拒绝超大边长。理由见 stage_input_image 里的注释（不是怕文件大，是怕显存）。
+const MAX_STAGED_INPUT_EDGE: u32 = 8192;
+/// input/ 里最多留多少个我们自己的 staging 文件，超出就清最旧的（见 prune_staged_files）。
+const STAGED_KEEP: usize = 64;
+/// 清文件时的年龄门槛，理由见 prune_staged_files。
+const STAGED_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Error)]
 pub enum ComfyError {
@@ -80,6 +89,11 @@ pub struct ComfyConfig {
     pub base_url: Option<String>,
     pub timeout_ms: u64,
     pub launch: Option<ComfyLaunchSpec>,
+    /// ComfyUI 的 input 目录 —— 参考图 staging 的落点。
+    /// 不填就依次退回 launch.workingDirectory/input、环境变量 COMFYUI_HOME/input、本机默认值。
+    /// serde(default) 让已经存在的 comfyui.json（没有这个字段）继续能读。
+    #[serde(default)]
+    pub input_dir: Option<PathBuf>,
     pub selected_workflow: Option<String>,
     #[serde(default)]
     pub workflows: BTreeMap<String, SelectedWorkflow>,
@@ -585,9 +599,14 @@ impl ComfyService {
             let (mut params, mut adjustments) =
                 merge_danfang_params(crate::danfang::DanfangParams::default(), overrides)?;
             params.prompt = prompt.clone();
-            check_unstaged_inputs(&params, &mut adjustments)?;
+            let (staged_init, staged_ref) =
+                stage_danfang_inputs(&self.config, &params, &mut adjustments)?;
             // graph() 是实测调出来的节点图，这里只用它的两个返回值，不碰它的组装逻辑。
-            let (graph, seed) = crate::danfang::graph(&params, None, None)
+            let (graph, seed) = crate::danfang::graph(
+                &params,
+                staged_init.as_deref(),
+                staged_ref.as_deref(),
+            )
                 .map_err(|message| ComfyError::InvalidWorkflow(message.into()))?;
             (graph, Some(seed), adjustments)
         } else {
@@ -988,27 +1007,338 @@ fn check_dimension(
     Ok(snapped)
 }
 
-/// img2img 与 IPAdapter 都要先把本地图放进 ComfyUI 的 input 目录，
-/// 这条上传通道还没接通。与其让 graph() 抛一句英文的 "requires a staged filename"，
-/// 不如在这里说清缺什么、以及现在能用什么。
-fn check_unstaged_inputs(
+/// ComfyUI 的 input 目录：它只接受自己 input/ 下的文件名，不接受任意绝对路径。
+///
+/// 来源优先级（从最明确到最兜底）：comfyui.json 的 inputDir → launch.workingDirectory/input
+/// → 环境变量 COMFYUI_HOME/input → 本机默认值。丹房原版把 `D:\AI\comfyui\ComfyUI` 写死，
+/// 我们留了三个可改的口子。
+///
+/// 显式配了 inputDir 就只认它、不再往下兜：静默改用别的目录会让人以为配置生效了。
+fn comfy_input_dir(config: &ComfyConfig) -> Result<PathBuf, ComfyError> {
+    // 显式配置了就用它，**不再往下兜**：静默改用别的目录，会让人以为配置已经生效。
+    if let Some(dir) = &config.input_dir {
+        return if dir.is_dir() {
+            Ok(dir.clone())
+        } else {
+            Err(ComfyError::InvalidParam(format!(
+                "comfyui.json 里的 inputDir 指向的目录不存在：{}；请改成 ComfyUI 安装目录下的 input",
+                dir.display()
+            )))
+        };
+    }
+    let candidates = input_dir_candidates(config);
+    for candidate in &candidates {
+        if candidate.is_dir() {
+            return Ok(candidate.clone());
+        }
+    }
+    let tried = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("；");
+    Err(ComfyError::InvalidParam(format!(
+        "找不到 ComfyUI 的 input 目录（试过 {tried}）。填参考图必须把图放进 ComfyUI 自己的 input 目录，\
+         请在 comfyui.json 里设置 inputDir 指向它"
+    )))
+}
+
+/// 候选目录单独拆出来，是为了让"试过哪些地方"能原样写进错误消息里 ——
+/// 只报一句"找不到 input 目录"会让人不知道自己该改哪个配置。
+fn input_dir_candidates(config: &ComfyConfig) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = config
+        .launch
+        .as_ref()
+        .and_then(|spec| spec.working_directory.as_ref())
+    {
+        candidates.push(home.join("input"));
+    }
+    if let Some(home) = std::env::var_os("COMFYUI_HOME") {
+        candidates.push(PathBuf::from(home).join("input"));
+    }
+    candidates.push(PathBuf::from(DEFAULT_COMFYUI_HOME).join("input"));
+    candidates
+}
+
+/// 兜底默认值：本机 ComfyUI 的安装目录（2026-11-30 实测 input 存在且可写）。
+const DEFAULT_COMFYUI_HOME: &str = r"D:\AI\comfyui\ComfyUI";
+
+/// 把本地图片搬进 ComfyUI 的 input 目录，返回文件名（只有文件名，不带路径）。
+///
+/// 为什么按内容哈希命名：丹房原版按原始文件名搬，两张同名的图会互相覆盖
+/// （它自己的注释里就写了这个风险）。哈希命名天然去重，并发也不会踩。
+/// 同样的内容已经在，就别重写 —— 这个目录里本来就放着一堆别人的图。
+///
+/// 为什么用嗅探出来的后缀而不是源文件的后缀：扩展名可以是假的（.png 里装 JPEG）。
+/// ComfyUI 按内容读图，但名字对不上会让人排查时误判，落盘用真格式更诚实。
+fn stage_input_image(source: &Path, input_dir: &Path) -> Result<String, ComfyError> {
+    let metadata = std::fs::metadata(source).map_err(|error| {
+        // 文件不存在是最常见的错，单独说清楚"要的是本机绝对路径"，省一轮来回。
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ComfyError::InvalidParam(format!(
+                "找不到参考图 {}：请检查路径是否写对（这里要的是本机绝对路径）",
+                source.display()
+            ))
+        } else {
+            ComfyError::InvalidParam(format!("读不到参考图 {}：{error}", source.display()))
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(ComfyError::InvalidParam(format!(
+            "参考图 {} 不是一个文件（可能给了一个目录）",
+            source.display()
+        )));
+    }
+    if metadata.len() == 0 {
+        return Err(ComfyError::InvalidParam(format!(
+            "参考图 {} 是空文件（0 字节）",
+            source.display()
+        )));
+    }
+    if metadata.len() > MAX_STAGED_INPUT_BYTES {
+        return Err(ComfyError::InvalidParam(format!(
+            "参考图 {} 有 {}，超过 32 MiB 上限；请先转成更小的图再试",
+            source.display(),
+            mib(metadata.len())
+        )));
+    }
+    let bytes = std::fs::read(source).map_err(|error| {
+        ComfyError::InvalidParam(format!("读不到参考图 {}：{error}", source.display()))
+    })?;
+    // metadata 与 read 之间文件可能被替换过，按实际读到的长度再拦一次。
+    if bytes.len() as u64 > MAX_STAGED_INPUT_BYTES {
+        return Err(ComfyError::InvalidParam(format!(
+            "参考图 {} 有 {}，超过 32 MiB 上限；请先转成更小的图再试",
+            source.display(),
+            mib(bytes.len() as u64)
+        )));
+    }
+    // 魔数嗅探，不只信扩展名 —— 扩展名可以随便改
+    let extension = match sniff_image_extension(&bytes) {
+        Some(extension) => extension,
+        None => {
+            return Err(ComfyError::InvalidParam(format!(
+                "参考图 {} 不是 ComfyUI 认识的图片（只收 png / jpeg / webp，按文件内容判断，不看扩展名）",
+                source.display()
+            )))
+        }
+    };
+    // 超大边长在 staging 就拒绝，别等 ComfyUI 在 VAEEncode 里爆显存 ——
+    // 那时用户拿到的是一串 CUDA OOM，既看不出是哪张图的错，也不知道该缩到多少。
+    // 这里隔着一步多说一句，代价只是几 KB 的头读取。
+    let (width, height) = image_dimensions(&bytes).map_err(|detail| {
+        ComfyError::InvalidParam(format!(
+            "参考图 {} 读不出来（文件可能损坏，或者不是完整的 {extension}）：{detail}",
+            source.display()
+        ))
+    })?;
+    if width > MAX_STAGED_INPUT_EDGE || height > MAX_STAGED_INPUT_EDGE {
+        return Err(ComfyError::InvalidParam(format!(
+            "参考图 {} 是 {width}×{height}，单边超过 {MAX_STAGED_INPUT_EDGE} 像素；\
+             请先缩到 {MAX_STAGED_INPUT_EDGE} 以内再试",
+            source.display()
+        )));
+    }
+    let digest = sha256_hex(&bytes);
+    let file_name = format!("studio-{}.{extension}", &digest[..16]);
+    // 写入唯一的越界防线：落盘名必须是单个普通文件名。
+    // 哈希 + 固定后缀本来不可能带分隔符，这里显式挡一道 —— 免得以后有人把命名
+    // 改成"沿用原文件名"，静默留下一个路径穿越。
+    if Path::new(&file_name).components().count() != 1 || file_name.contains("..") {
+        return Err(ComfyError::InvalidParam(format!(
+            "拒绝写入 input 目录之外的名字：{file_name}"
+        )));
+    }
+    let destination = input_dir.join(&file_name);
+    if destination.is_file() {
+        // 同样的内容没必要再写一遍：哈希命名让"同内容"与"同文件名"是同一件事。
+        return Ok(file_name);
+    }
+    write_staged_file(&destination, &bytes, input_dir)?;
+    prune_staged_files(input_dir, STAGED_KEEP, STAGED_MIN_AGE);
+    Ok(file_name)
+}
+
+/// 先写临时文件再改名：ComfyUI 可能在同一时刻扫 input 目录，
+/// 半截文件被它读到就是一次莫名其妙的解码失败。同卷 rename 是原子的。
+fn write_staged_file(destination: &Path, bytes: &[u8], input_dir: &Path) -> Result<(), ComfyError> {
+    let temp = input_dir.join(format!(".studio-tmp-{}", Uuid::new_v4()));
+    if let Err(error) = std::fs::write(&temp, bytes) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(ComfyError::InvalidParam(format!(
+            "写不进 ComfyUI 的 input 目录 {}：{error}\
+             （检查目录是否只读、Studio 是否有权限；ComfyUI 装在别处就用 comfyui.json 的 inputDir 指过去）",
+            input_dir.display()
+        )));
+    }
+    if let Err(error) = std::fs::rename(&temp, destination) {
+        let _ = std::fs::remove_file(&temp);
+        // 并发的另一次 staging 可能刚好先写完了同一个哈希名 —— 那不是失败。
+        if destination.is_file() {
+            return Ok(());
+        }
+        return Err(ComfyError::InvalidParam(format!(
+            "把参考图落到 {} 失败：{error}",
+            destination.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 清理策略：默认不删，只在超过上限时清最旧的。
+///
+/// 为什么不删：哈希命名让"同样的图"落到同一个文件，下次再来直接命中；
+/// 删掉等于让它下次重写一遍 —— 白花一次写入，还多一个写坏的窗口。
+///
+/// 为什么还是要有上限：input/ 是 ComfyUI 自己的目录，用户在里面放着自己的图。
+/// 我们只增不减的话，它的 LoadImage 下拉框会越来越长，我们留下的东西也变成垃圾。
+/// 所以只数"我们自己写的"（studio- 开头 + 我们用的那三种后缀），别人的一张都不碰。
+///
+/// 为什么加"放够一小时才删"：ComfyUI 是执行到 LoadImage 节点时才去读文件，
+/// 排队中的任务还没读过它。刚 stage 完就被清掉 = 任务在 ComfyUI 里报文件不存在，
+/// 而 Studio 这边看起来一切正常。一小时远长于任何正常的排队窗口。
+fn prune_staged_files(input_dir: &Path, keep: usize, min_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(input_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut ours: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("studio-") {
+            continue;
+        }
+        let staged = matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("png") | Some("jpg") | Some("webp")
+        );
+        if !staged {
+            continue;
+        }
+        // 取不到修改时间就当成"刚写的"：宁可留着，也不要误删排队中任务要用的图。
+        let modified = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(now);
+        ours.push((modified, path));
+    }
+    if ours.len() <= keep {
+        return 0;
+    }
+    // 新的在前，后面那些才是候选。
+    ours.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut removed = 0;
+    for (modified, path) in ours.into_iter().skip(keep) {
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if age < min_age {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    // 再顺手收掉写了一半的临时文件：只有在写入过程中进程被杀才会留下，
+    // 极罕见，但留下就是 input 里一个永远没人认领的点文件。
+    // 同样按年龄卡：刚写的可能是另一个线程正在写的，不能碰。
+    if let Ok(entries) = std::fs::read_dir(input_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with(".studio-tmp-") {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .map(|modified| now.duration_since(modified).unwrap_or(Duration::ZERO) >= min_age)
+                .unwrap_or(false);
+            if old_enough && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// 只读文件头拿宽高（into_dimensions 不解码像素），
+/// 所以"8192 以内"这一判的代价是几 KB 的 IO，而不是先把整张图解成几百 MB。
+fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    reader.into_dimensions().map_err(|error| error.to_string())
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// 按文件头判断图片类型。返回 ComfyUI 认的扩展名。
+fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+/// 内容哈希（SHA-256 的十六进制）。
+///
+/// 为什么必须是真 SHA-256，而不是 std 的 DefaultHasher：DefaultHasher 的算法在文档里
+/// 明确写着"不保证稳定"，换一个 Rust 版本就可能算出不同的值 —— 那样同一张图会被当成新图，
+/// 去重失效、input 目录只增不减。自己带一份的实现见 crate::sha256（含官方向量测试）。
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 把丹方要用的本地图片搬进 ComfyUI 的 input 目录，返回给 graph() 的文件名。
+///
+/// 这一步替代了原来的拦截器（一填图就报「这条上传通道还没接通」）：
+/// 丹方只认 input 目录下的文件名，所以必须先把图放进去。
+/// 参数里给的 init_image / ipa_ref 是本地绝对路径，跟 ComfyUI 没有关系。
+fn stage_danfang_inputs(
+    config: &ComfyConfig,
     params: &crate::danfang::DanfangParams,
     adjustments: &mut Vec<String>,
-) -> Result<(), ComfyError> {
-    if params.mode == "img2img" && !params.init_image.is_empty() {
-        return Err(ComfyError::InvalidParam(
-            "img2img 需要先把原图上传到 ComfyUI 的 input 目录，而这条上传通道还没接通；请先用 txt2img，或等上传通道上线".into(),
-        ));
-    }
-    if params.ipa_on && !params.ipa_ref.is_empty() {
-        return Err(ComfyError::InvalidParam(
-            "IPAdapter 需要先把参考图上传到 ComfyUI 的 input 目录，而这条上传通道还没接通；请把 ipaOn 设为 false，或等上传通道上线".into(),
-        ));
-    }
+) -> Result<(Option<String>, Option<String>), ComfyError> {
+    let needs_init = params.mode == "img2img" && !params.init_image.is_empty();
+    let needs_ref = params.ipa_on && !params.ipa_ref.is_empty();
     if params.ipa_on && params.ipa_ref.is_empty() {
         adjustments.push("已开启 IPAdapter 但没有给参考图，按关闭处理".into());
     }
-    Ok(())
+    if !needs_init && !needs_ref {
+        // txt2img 且没开 IPAdapter：完全不该碰文件系统。
+        return Ok((None, None));
+    }
+    let input_dir = comfy_input_dir(config)?;
+    let mut stage = |path: &str, label: &str| -> Result<String, ComfyError> {
+        let name = stage_input_image(Path::new(path), &input_dir)?;
+        adjustments.push(format!("{label}已放进 ComfyUI 的 input 目录：{name}"));
+        Ok(name)
+    };
+    let init = if needs_init {
+        Some(stage(&params.init_image, "原图")?)
+    } else {
+        None
+    };
+    let reference = if needs_ref {
+        Some(stage(&params.ipa_ref, "参考图")?)
+    } else {
+        None
+    };
+    Ok((init, reference))
 }
 
 /// ComfyUI 的 /object_info 把可选项放在 input.required.<名称>[0] 的数组里；
@@ -1187,6 +1517,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:8188".into()),
             timeout_ms: 2500,
             launch: None,
+            input_dir: None,
             selected_workflow: None,
             workflows: BTreeMap::new(),
         }
@@ -1601,6 +1932,309 @@ mod tests {
             status.reason.unwrap().contains("超时"),
             "超时必须能说清是等超了，而不是只留一个 starting"
         );
+    }
+
+    // ── 参考图 staging（img2img / IPAdapter 的上传通道）─────────────────
+
+    fn staging_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("studio-comfy-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 造一张真 PNG：staging 要读文件头拿尺寸，拿假字节糊弄不过去。
+    fn write_png(dir: &Path, name: &str, width: u32, height: u32, shade: u8) -> PathBuf {
+        let path = dir.join(name);
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([shade, shade, shade]));
+        image.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn staging_names_by_content_and_reuses_the_same_file() {
+        let dir = staging_temp_dir("stage-dedupe");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let first = write_png(&dir, "a.png", 8, 8, 10);
+        // 不同文件名、同样的字节：丹房原版按文件名搬，这两张会互相覆盖。
+        let same = write_png(&dir, "different-name.png", 8, 8, 10);
+        let other = write_png(&dir, "c.png", 8, 8, 20);
+
+        let name_a = stage_input_image(&first, &input).unwrap();
+        let name_b = stage_input_image(&same, &input).unwrap();
+        let name_c = stage_input_image(&other, &input).unwrap();
+
+        assert_eq!(name_a, name_b, "内容相同就该落到同一个文件");
+        assert_ne!(name_a, name_c, "内容不同不能撞名");
+        assert!(name_a.starts_with("studio-"), "{name_a}");
+        // studio- + 16 位十六进制 + .png
+        assert_eq!(name_a.len(), "studio-".len() + 16 + ".png".len(), "{name_a}");
+        let staged: Vec<String> = std::fs::read_dir(&input)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staged.len(), 2, "同样的内容只该落一份：{staged:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_names_never_come_from_the_source_file_name() {
+        let dir = staging_temp_dir("stage-name");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        // 源文件名里带 .. —— 落盘名只能来自哈希，所以这个 .. 传不到路径里去。
+        let source = write_png(&dir, "..png", 4, 4, 1);
+        let name = stage_input_image(&source, &input).unwrap();
+        assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+        assert!(!name.contains(".."), "{name}");
+        assert!(input.join(&name).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_rejects_files_that_are_not_png_jpeg_or_webp() {
+        let dir = staging_temp_dir("stage-format");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        // 扩展名对、内容不对：只看扩展名的话，这种会一路走到 ComfyUI 的节点错误里。
+        let fake = dir.join("fake.png");
+        std::fs::write(&fake, b"not an image at all").unwrap();
+        let error = stage_input_image(&fake, &input).unwrap_err().to_string();
+        assert!(error.contains("png / jpeg / webp"), "{error}");
+
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let error = stage_input_image(&empty, &input).unwrap_err().to_string();
+        assert!(error.contains("空文件"), "{error}");
+        assert_eq!(std::fs::read_dir(&input).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_rejects_oversized_files_before_reading_them() {
+        let dir = staging_temp_dir("stage-size");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let huge = dir.join("huge.png");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_STAGED_INPUT_BYTES + 1).unwrap();
+        drop(file);
+        let error = stage_input_image(&huge, &input).unwrap_err().to_string();
+        assert!(error.contains("32 MiB"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&input).unwrap().count(),
+            0,
+            "被拒绝的图不该在 input 里留下任何东西"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_rejects_images_whose_side_exceeds_the_limit() {
+        let dir = staging_temp_dir("stage-edge");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let wide = write_png(&dir, "wide.png", MAX_STAGED_INPUT_EDGE + 1, 1, 7);
+        let error = stage_input_image(&wide, &input).unwrap_err().to_string();
+        assert!(error.contains("8192"), "{error}");
+        assert_eq!(std::fs::read_dir(&input).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_reports_a_missing_source_file() {
+        let dir = staging_temp_dir("stage-missing");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let error = stage_input_image(&dir.join("nope.png"), &input)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("找不到参考图"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configured_input_dir_wins_and_is_not_silently_replaced() {
+        let dir = staging_temp_dir("stage-resolve");
+        let configured = dir.join("configured-input");
+        std::fs::create_dir_all(&configured).unwrap();
+        let with_configured = ComfyConfig {
+            input_dir: Some(configured.clone()),
+            ..config()
+        };
+        assert_eq!(comfy_input_dir(&with_configured).unwrap(), configured);
+
+        // 显式配了但目录不存在：必须报它自己，而不是偷偷退到默认目录 ——
+        // 静默换目录会让人以为配置已经生效了。
+        let missing = dir.join("missing-input");
+        let with_missing = ComfyConfig {
+            input_dir: Some(missing.clone()),
+            ..config()
+        };
+        let error = comfy_input_dir(&with_missing).unwrap_err().to_string();
+        assert!(error.contains("inputDir"), "{error}");
+        assert!(error.contains("missing-input"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_dir_falls_back_to_the_launch_working_directory() {
+        let dir = staging_temp_dir("stage-launch-cwd");
+        let comfy_home = dir.join("ComfyUI");
+        std::fs::create_dir_all(comfy_home.join("input")).unwrap();
+        // 没配 inputDir 时，启动目录（通常就是 ComfyUI 根目录）下的 input/ 是第二顺位。
+        let config = ComfyConfig {
+            launch: Some(ComfyLaunchSpec {
+                executable: "python.exe".into(),
+                args: Vec::new(),
+                working_directory: Some(comfy_home.clone()),
+            }),
+            ..config()
+        };
+        assert_eq!(comfy_input_dir(&config).unwrap(), comfy_home.join("input"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_staged_files_and_spares_foreign_ones() {
+        let dir = staging_temp_dir("stage-prune");
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        for index in 0..6 {
+            let path = dir.join(format!("studio-{index:016x}.png"));
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        std::fs::write(dir.join("user-image.png"), b"x").unwrap();
+        let fresh = dir.join("studio-ffffffffffffffff.png");
+        std::fs::write(&fresh, b"x").unwrap();
+        // 写入途中进程被杀才会留下的临时文件：够老的收掉，刚写的不碰。
+        let stale_temp = dir.join(".studio-tmp-stale");
+        std::fs::write(&stale_temp, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_temp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh_temp = dir.join(".studio-tmp-inflight");
+        std::fs::write(&fresh_temp, b"x").unwrap();
+
+        let removed = prune_staged_files(&dir, 2, STAGED_MIN_AGE);
+        assert_eq!(removed, 6, "7 个我们的文件留 2 个（清 5 个），再加 1 个过期的临时文件");
+        assert!(!stale_temp.exists(), "过期的临时文件该清掉");
+        assert!(fresh_temp.is_file(), "刚写的临时文件可能是别处正在写的，不能碰");
+        assert!(fresh.is_file(), "刚 stage 的图可能还在排队，绝不能清");
+        assert!(
+            dir.join("user-image.png").is_file(),
+            "用户自己放进 input 的图一张都不能动"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generate_stages_img2img_and_ipadapter_images_before_queueing() {
+        let dir = staging_temp_dir("stage-generate");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let init = write_png(&dir, "init.png", 16, 16, 3);
+        let reference = write_png(&dir, "ref.png", 16, 16, 9);
+
+        let transport = Arc::new(RecordingTransport {
+            reply: HttpReply {
+                status: 200,
+                json: Some(json!({"prompt_id": "prompt-stage"})),
+                bytes: Vec::new(),
+            },
+            bodies: Mutex::new(Vec::new()),
+        });
+        let service = ComfyService::with_transport(
+            ComfyConfig {
+                input_dir: Some(input.clone()),
+                ..danfang_config()
+            },
+            transport.clone(),
+        )
+        .unwrap();
+        let receipt = service
+            .generate(ComfyGenerateRequest {
+                prompt: "a red fox".into(),
+                workflow: None,
+                params: Some(DanfangOverrides {
+                    mode: Some("img2img".into()),
+                    init_image: Some(init.to_string_lossy().into_owned()),
+                    ipa_on: Some(true),
+                    ipa_ref: Some(reference.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+
+        let bodies = transport.bodies.lock().unwrap();
+        let graph = &bodies[0]["prompt"];
+        let staged_init = graph["4"]["inputs"]["image"].as_str().unwrap().to_owned();
+        let staged_ref = graph["5"]["inputs"]["image"].as_str().unwrap().to_owned();
+        // 传给 graph() 的必须是 input 目录下的文件名，不是本机绝对路径 ——
+        // 绝对路径 ComfyUI 那边是读不到的。
+        assert!(staged_init.starts_with("studio-"), "{staged_init}");
+        assert!(staged_init.ends_with(".png"), "{staged_init}");
+        assert!(!staged_init.contains(':') && !staged_init.contains('\\'));
+        assert_ne!(staged_init, staged_ref, "原图与参考图内容不同，不该同名");
+        assert!(input.join(&staged_init).is_file());
+        assert!(input.join(&staged_ref).is_file());
+        assert_eq!(graph["11"]["inputs"]["pixels"], json!(["4", 0]));
+        assert!(
+            receipt.adjustments.iter().any(|note| note.contains("原图")),
+            "staged 了什么要能从回执里看出来：{:?}",
+            receipt.adjustments
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generate_stops_before_queueing_when_the_reference_image_is_missing() {
+        let dir = staging_temp_dir("stage-missing-ref");
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let transport = Arc::new(RecordingTransport {
+            reply: HttpReply {
+                status: 200,
+                json: Some(json!({"prompt_id": "must-not-happen"})),
+                bytes: Vec::new(),
+            },
+            bodies: Mutex::new(Vec::new()),
+        });
+        let service = ComfyService::with_transport(
+            ComfyConfig {
+                input_dir: Some(input),
+                ..danfang_config()
+            },
+            transport.clone(),
+        )
+        .unwrap();
+        let error = service
+            .generate(ComfyGenerateRequest {
+                prompt: "a red fox".into(),
+                workflow: None,
+                params: Some(DanfangOverrides {
+                    mode: Some("img2img".into()),
+                    init_image: Some(dir.join("nope.png").to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ComfyError::InvalidParam(_)), "{error:?}");
+        assert!(error.to_string().contains("找不到参考图"), "{error}");
+        // staging 失败必须停在发请求之前：半张图的请求发出去，只会换回一个看不懂的节点错误。
+        assert!(transport.bodies.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

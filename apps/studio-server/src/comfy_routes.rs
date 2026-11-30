@@ -603,6 +603,7 @@ mod tests {
             base_url: Some(base_url),
             timeout_ms: 2500,
             launch: None,
+            input_dir: None,
             selected_workflow: Some("local-test".into()),
             workflows: BTreeMap::from([(
                 "local-test".into(),

@@ -4,6 +4,7 @@ pub mod gallery_service;
 pub mod image_adapters;
 pub mod image_gen_config;
 pub mod prompt_service;
+mod sha256;
 pub mod video_service;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -438,7 +439,30 @@ impl StudioCore {
         request_id: Uuid,
         request: &ImageGenerateRequest,
     ) -> Result<(JobReceipt, bool), CoreError> {
+        // 入队前先看有没有渠道。
+        // ★ 为什么在这里：HTTP 是「入队即回 202」，如果没渠道还放行，
+        //   用户看到的是「已提交」然后一直转圈 —— 那正是「云端生图不可用」的体感。
+        //   在入口就说清「先配一个渠道」，比后台失败友好得多。
+        self.require_a_provider_profile()?;
         self.enqueue_payload(request_id, &ImageJobPayload::Generate(request.clone()))
+    }
+
+    /// 没有任何渠道时，直接给出可执行的下一步，而不是干巴巴的 not found。
+    fn require_a_provider_profile(&self) -> Result<(), CoreError> {
+        let count = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| CoreError::InvalidProfile("profile store lock poisoned".into()))?;
+            db.query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0)
+        };
+        if count > 0 {
+            return Ok(());
+        }
+        Err(CoreError::InvalidProfile(
+            "还没有配置任何渠道，无法出图。请到「渠道设置」新建一个：选服务商、填服务地址与模型、再粘一次该家的 API Key。".into(),
+        ))
     }
 
     pub fn enqueue_image_edit_job(
@@ -608,6 +632,29 @@ impl StudioCore {
                 .join(format!("{asset_id}.{extension}")),
             asset.media_type.clone(),
         )))
+    }
+
+    /// 把一个 job 标记为失败。
+    ///
+    /// ★ 为什么需要它：HTTP 层是「入队即回 202」，真正的执行在后台。
+    ///   原来后台失败只写一行 tracing 日志就吞掉了，job 状态仍停在 Queued ——
+    ///   用户看到的是「一直转圈、不出图、也没有任何错误」。
+    ///   失败必须落到 job 上，GET /jobs/{id} 才看得见。
+    pub fn fail_image_job(&self, job_id: Uuid, error: &CoreError) -> Result<(), CoreError> {
+        let Some(mut receipt) = self.get_job(job_id)? else {
+            return Ok(());
+        };
+        receipt.state = JobState::Failed;
+        receipt.progress_percent = None;
+        receipt.updated_at = Utc::now().to_rfc3339();
+        if receipt.error.is_none() {
+            receipt.error = Some(ApiError {
+                code: ApiErrorCode::InternalError,
+                message: error.to_string(),
+                retryable: false,
+            });
+        }
+        self.save_job(&receipt)
     }
 
     pub async fn run_image_job(&self, job_id: Uuid) -> Result<JobReceipt, CoreError> {
@@ -1169,11 +1216,21 @@ impl StudioCore {
             .unwrap_or(&default_model)
             .trim()
             .to_owned();
-        let capability = models.get(&model).cloned().ok_or_else(|| ApiError {
-            code: ApiErrorCode::UnsupportedCapability,
-            message: "Selected model is not present in the profile capability table".into(),
-            retryable: false,
-        })?;
+        // ★ 模型不在渠道能力表里时，用该家的内置表兜底，而不是直接拒绝。
+        //
+        //   为什么改：dsh-image-gen 那边**根本没有这张表** —— resolveProvider 拿到
+        //   模型字符串就直接用。我们要求每个渠道手写 models_json（含 sizes/qualities/
+        //   edit 支持位），于是界面新建一个渠道、只填了模型名 → 出图 100% 失败在这一行。
+        //   用户看到的是「Selected model is not present in the profile capability table」，
+        //   完全看不出是「你没填能力表」。
+        //
+        //   现在：表里有就以表为准（用户显式配的优先），没有就用内置表兜底。
+        //   内置表也没有的模型（比如自定义中转站的私有模型），给一个「什么都不限制」的
+        //   能力 —— 让请求先出去，让上游去判。这比在本地猜死强。
+        let capability = models
+            .get(&model)
+            .cloned()
+            .unwrap_or_else(|| image_adapters::builtin_capability(provider));
         if editing && !capability.edit_support {
             return Err(ApiError {
                 code: ApiErrorCode::UnsupportedCapability,
@@ -1345,6 +1402,28 @@ fn validate_model_size(
     Ok(())
 }
 
+/// 形如 "1:1" / "16:9" 的比例串。
+fn looks_like_ratio(value: &str) -> bool {
+    let mut parts = value.split(':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(left), Some(right), None) => {
+            let left_ok = !left.is_empty() && left.bytes().all(|b| b.is_ascii_digit());
+            let right_ok = !right.is_empty() && right.bytes().all(|b| b.is_ascii_digit());
+            left_ok && right_ok
+        }
+        _ => false,
+    }
+}
+
+/// 形如 "1K" / "2K" / "512" 的档位串（带 K 的按千像素，纯数字按字面档位）。
+fn looks_like_tier(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 8 {
+        return false;
+    }
+    studio_api::tier_rank(trimmed).is_some()
+}
+
 fn validate_size(capability: &ModelCapability, size: &str) -> Result<(), ApiError> {
     if size.is_empty() || size.len() > 64 {
         return Err(ApiError::invalid(
@@ -1359,6 +1438,17 @@ fn validate_size(capability: &ModelCapability, size: &str) -> Result<(), ApiErro
         return Ok(());
     }
     if size == "auto" && capability.sizes.is_empty() && capability.size_table.is_empty() {
+        return Ok(());
+    }
+    // ★ 比例串（"3:2"）与档位串（"1K"）也要放过。
+    //
+    //   为什么：工作台是按「比例 + 清晰度」发请求的，而 openai / openai-compat
+    //   这一路要的是像素。dsh-image-gen 在那里有 openAIRequestSize（studio.ts:107）
+    //   专门做这个换算；我们直接把串丢给 validate_size，于是任何比例都被判
+    //   「不在能力表里」—— 用户按默认参数点生成必然失败。
+    //
+    //   这里接受比例与档位，真正的像素换算在各适配器里做（它们本来就吃 SizeRequest::Ratio）。
+    if looks_like_ratio(size) || looks_like_tier(size) {
         return Ok(());
     }
     if !capability.supports_custom_size {
@@ -2178,6 +2268,69 @@ mod tests {
         &request[start..]
     }
 
+    /// 后台任务失败必须落到 job 状态上。
+    ///
+    /// 这条锁的是「云端生图不可用」那个体验：HTTP 入队即回 202，
+    /// 若后台失败只写日志，job 会永远停在 queued —— 用户只会看到转圈。
+    #[test]
+    fn failed_background_job_is_marked_failed_with_a_reason() {
+        let (base_url, _server) = spawn_provider(200, response_image(&png_bytes()));
+        let (core, data_dir) = open_mock_core(base_url);
+        let request_id = Uuid::new_v4();
+        let request = request(request_id, Some(OutputFormat::Png), None);
+        let (queued, _) = core.enqueue_image_job(request_id, &request).unwrap();
+        assert_eq!(queued.state, JobState::Queued);
+        core.fail_image_job(queued.job_id, &CoreError::InvalidProfile("渠道不存在".into()))
+            .unwrap();
+        let stored = core.get_job(queued.job_id).unwrap().expect("job 应当还在");
+        assert_eq!(stored.state, JobState::Failed, "失败必须写进状态，不能停在 queued");
+        let error = stored.error.expect("必须带失败原因");
+        assert!(
+            error.message.contains("渠道不存在"),
+            "失败原因要能看见，实际：{}",
+            error.message
+        );
+        assert_eq!(stored.progress_percent, None, "失败的 job 不该还显示进度");
+        std::fs::remove_dir_all(data_dir).ok();
+    }
+
+    /// 渠道没填能力表时，模型名仍然要能出图。
+    ///
+    /// 锁的是断点②：dsh-image-gen 从不要求「每个模型先登记能力」，它拿字符串就用。
+    /// 我们照搬了能力表这个设施，却把它变成了准入证 —— 界面新建渠道只填模型名时，
+    /// 出图 100% 失败在查表那一行，而错误文案「not present in the profile capability
+    /// table」根本看不出是「你没填能力表」。
+    #[tokio::test]
+    async fn generation_works_even_when_the_profile_declares_no_capabilities() {
+        let (base_url, _server) = spawn_provider(200, response_image(&png_bytes()));
+        let relay = base_url.clone();
+        let (core, data_dir) = open_mock_core(base_url);
+        // 把能力表清空 —— 模拟「界面新建渠道，只填了模型名」
+        // baseUrl 指向 mock 服务器：保存时校验是真的（空地址存不住），
+        // 而这里要验证的是「校验全过、请求真的发得出去」，所以必须指向一个能应答的地址。
+        let mut bare = profile(relay);
+        bare.models = BTreeMap::new();
+        bare.model = "some-unlisted-model".into();
+        core.upsert_profile("bare-profile", bare)
+            .expect("渠道本身应当能保存，不该强迫先填能力表");
+        let mut generate = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        generate.profile_id = "bare-profile".into();
+        generate.model = Some("some-unlisted-model".into());
+        // 尺寸也给一个内置表里没有的：兜底表不限制，让上游去判。
+        generate.size = "3:2".into();
+        generate.quality = None;
+        let (queued, _) = core.enqueue_image_job(Uuid::new_v4(), &generate).expect("不该在入队阶段被拒");
+        let completed = core.run_image_job(queued.job_id).await.expect("不该因查表失败");
+        assert_eq!(
+            completed.state,
+            JobState::Succeeded,
+            "能力表为空也应当能出图，实际状态：{:?}，错误：{:?}",
+            completed.state,
+            completed.error
+        );
+        std::fs::remove_dir_all(data_dir).ok();
+    }
+
     #[tokio::test]
     async fn generation_is_idempotent_forwards_size_and_persists_asset() {
         let (base_url, server) = spawn_provider(200, response_image(&png_bytes()));
@@ -2666,7 +2819,10 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("studio-core-ws-none-{}", Uuid::new_v4()));
         let core = StudioCore::open_at_for_test(&dir).unwrap();
-        let stored = core.image_gen_config();
+        // ★ 默认值现在有工作区目录（爀曦 2026-11-30 指定），所以这里要显式清空
+        //   才能测「未配置」这条路径 —— 否则测的就不是它了。
+        let mut stored = core.image_gen_config();
+        stored.workspace_root = None;
         let artifact = core
             .write_image_asset(Uuid::new_v4(), &png_bytes(), "image/png", 2, 2, &stored)
             .unwrap();

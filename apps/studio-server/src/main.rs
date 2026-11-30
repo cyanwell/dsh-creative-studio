@@ -617,6 +617,17 @@ fn schedule_image_job(state: &AppState, receipt: &JobReceipt, created: bool) {
     tokio::spawn(async move {
         if let Err(error) = core.run_image_job(job_id).await {
             tracing::error!(job_id = %job_id, error = %error, "Image job execution failed before a terminal receipt was saved");
+            // ★ 这里原来只写日志就完了：HTTP 早就回了 202「已提交」，
+            //   而任务失败后 job 状态可能永远停在 queued —— 用户看到的是
+            //   「一直转圈、不出图、也没有任何错误」。这正是「云端生图不可用」
+            //   的直接原因。失败必须落到 job 上，查询才看得见。
+            if let Err(save_error) = core.fail_image_job(job_id, &error) {
+                tracing::error!(
+                    job_id = %job_id,
+                    error = %save_error,
+                    "Image job failed AND the failure could not be recorded"
+                );
+            }
         }
     });
 }

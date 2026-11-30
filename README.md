@@ -79,6 +79,7 @@ Core 从 Studio 数据目录读取 comfyui.json。它必须指向 loopback IP；
 {
   "baseUrl": "http://127.0.0.1:8188",
   "timeoutMs": 30000,
+  "inputDir": "D:\\AI\\comfyui\\ComfyUI\\input",
   "launch": null,
   "selectedWorkflow": "default",
   "workflows": {
@@ -102,6 +103,8 @@ Core 从 Studio 数据目录读取 comfyui.json。它必须指向 loopback IP；
 ~~~
 
 baseUrl 必须是 http://127.0.0.1、其他 127.x.x.x 或 http://[::1] 的 HTTP loopback 地址。timeoutMs 范围为 100–120000。若要让 Studio 启停它自己启动的 ComfyUI 进程，提供 launch，其字段为 executable、可选 args 和 workingDirectory；没有启动配置时可连接已运行的 ComfyUI，但进程启停能力不可用。Core 不调用 DSH model-statusbar。
+
+img2img 与 IPAdapter 要把本地图片放进 ComfyUI 自己的 input 目录：Studio 按文件内容（SHA-256 前 16 位）命名后搬进去，交给工作流的是文件名，所以同样的内容只落一份、同名不同图不会互相覆盖。inputDir 就是那个目录；不填时依次退到 launch.workingDirectory/input、环境变量 COMFYUI_HOME/input、本机默认值，显式写了就只认它。单张上限 32 MiB、单边上限 8192 像素，只收 PNG / JPEG / WebP（按文件头判断，不看扩展名）。清理只针对 Studio 自己写入的 studio-* 文件：超过 64 个、且放满一小时才清最旧的，用户自己的图不会被删。
 
 ## 本地视频与 FFmpeg
 

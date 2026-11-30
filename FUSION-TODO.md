@@ -281,3 +281,203 @@ image-gen 有 `canvas_state` / `view_canvas` / `edit_image source=canvas_selecti
 ### 测试基线
 
 `cargo test --workspace --locked --offline --jobs 1` → **156 passed, 0 failed, 1 ignored**（本批新增 19 个：core 18 + server 1）。
+---
+
+## 十一、2026-11-30 18:15 · 爀曦的三个决定
+
+### 1. 工作区固定 `D:\AI\yanqing-soul\51-形象`
+
+已改成 `DEFAULT_WORKSPACE_ROOT` 默认值，开箱即用，不必再填。
+
+**实际落盘路径**：`D:\AI\yanqing-soul\51-形象\dsh-image-gen\image-<asset前8位>.<ext>`
+
+（`workspaceFolder` 默认 `dsh-image-gen`，所以生成图会落在子目录里 —— 那个根目录放着形象定稿 / 形象工程 / 时刻等正式资产，不能混。）
+
+仍然可改：配置项 `workspaceRoot` → 环境变量 `CREATIVE_STUDIO_WORKSPACE`。
+
+### 2. ComfyUI 参考图通道：已接通（2026-11-30）
+
+`check_unstaged_inputs()` 换成 `stage_danfang_inputs()`：把 params.initImage / ipaRef 指向的**本地绝对路径**搬进 ComfyUI 的 input 目录，再把**文件名**交给 `graph()`（danfang.rs 一行没动）。
+
+- **命名**：`studio-<SHA-256 前 16 位>.<嗅探出的后缀>`。丹房原版按原文件名搬（index.js stageInput），两张同名的图会互相覆盖；按内容命名天然去重，并发也不会踩。★ 哈希用自带的 `crate::sha256`，没用 std 的 DefaultHasher —— 后者的算法文档里写明「不保证稳定」，换 Rust 版本就可能变，那样同一张图会被当成新图，去重失效。
+- **目录**：comfyui.json 的 `inputDir` → `launch.workingDirectory/input` → 环境变量 `COMFYUI_HOME/input` → 本机默认 `D:\AI\comfyui\ComfyUI\input`。显式写了 inputDir 就只认它，不再往下兜（静默换目录会让人以为配置生效了）。
+- **校验**：单张 32 MiB；单边 8192 像素（超了在 staging 就拒，别让 ComfyUI 在 VAEEncode 里爆显存、扔一串 CUDA OOM）；魔数嗅探只收 png / jpeg / webp，不看扩展名；0 字节单独报。
+- **写入**：先写 `<input>\.studio-tmp-<uuid>` 再 rename（同卷原子），避免 ComfyUI 同刻扫目录读到半截文件。
+- **清理**：默认不删（同内容复用同一份，删了下次还得重写）；上限 64 个，只数 `studio-*` 且放满一小时才清最旧的 —— 一小时是为了不误删「已排队但 ComfyUI 还没执行到 LoadImage」要用的图。
+- **越界防线**：落盘名必须是单个普通文件名（哈希+固定后缀本来就不可能带分隔符，显式挡一道防以后改成沿用原文件名）。
+
+未确认：`launch.workingDirectory` 配上但不是 ComfyUI 根目录时，推断出的 input 会错 —— 那种情况要在 comfyui.json 显式写 inputDir（错误消息会点名试过哪些路径）。
+
+### 3. 订阅通道（chatgpt-sub / grok-sub / google-sub）：**不做**
+
+明确不做。这条从待办里去掉，不再评估。
+
+原因记一下（免得下次又提）：需要自己做 PKCE 授权码流程 + 本地回环回调 + 令牌加密存储 + 三家厂商各自的 wire 格式，估 3–5 天；而且**授权必须爀曦本人在浏览器点同意**，机器代替不了。
+
+## 十二、剩下的活（去掉订阅通道之后）
+
+| # | 项 | 状态 |
+|---|---|---|
+| 1 | ComfyUI 参考图上传通道 | ✅ 已接通（第十一节第 2 条） |
+| 2 | 桌面端 UI 全面美化（含首页 hero 过大、卡片挤） | 搁置（爀曦说先做功能） |
+| 3 | 多模型对比 | 未做 |
+| 4 | 画布工具（canvas_state / view_canvas） | 前置是工作台要有无限画布，属前端 |
+| 5 | 3D / 全动态交互 | 未做 |
+| ~~6~~ | ~~订阅通道~~ | **不做** |
+---
+
+## 十三、2026-11-30 18:32 · 爀曦反馈：「云端生图几乎全部不可用」
+
+### 诊断结论
+
+**不是 provider 没接。** 七家 provider 的适配器都写完并有测试（156 passed）。
+
+**真因：我们的 Core 里一个渠道都没有。**
+
+```
+GET /api/v1/agent/profiles  →  {"profiles": []}
+```
+
+DSH 侧界面显示「API 已配置 · 4」——它有 4 个渠道，但**那是 DSH 插件的配置，不在我们的 Core 里**。
+我们和 DSH 是两个独立的进程，各存各的渠道。
+
+### 为什么不能自动搬过来
+
+DSH 的渠道配置存在 Cordis 配置系统里，密钥在 `D:\AI\dsh\home\.credentials.yaml`。
+
+**那个文件是密钥，按硬线不读。** 所以渠道必须由爀曦在工作台界面里填一次，而不是我去搬。
+
+### 界面能不能填
+
+能。渠道页有：加载渠道 / 加 3 个兼容渠道 / 新建渠道 三个入口，
+服务商是七选一下拉（带默认端点与模型），密钥单独一栏。
+
+但有两个已知问题：
+1. 空列表时右侧编辑区不渲染（要先点「新建渠道」/「加 3 个兼容渠道」才出来）
+2. 渠道页把 Core 原始 JSON 整个打印出来，很占屏（观感问题，未修）
+
+### 复刻度盘点：DSH 界面里有、我们还没有的
+
+| 功能 | DSH 有 | 我们 | 说明 |
+|---|---|---|---|
+| 文生图 / 图生图 切换 | ✅ | ✅ 丹房有；云端生图页待确认 | 云端侧要单独接 |
+| **单模型 / 多模型对比** | ✅ | ❌ | 一次用多个渠道/模型出图横向比 |
+| 生成数量 1–4 | ✅ | ✅ | 已有的 count |
+| 比例 + 清晰度两级下拉 | ✅ | ✅ | 已有的 ratio/tier |
+| 图库 / 收藏 / 灵感 | ✅ | 图库 ✅、收藏 ✅、**灵感 ❌** | 灵感是提示词灵感库 |
+| 无限画布 | ✅ | ❌ | 前置是前端画布视图 |
+| 继续编辑（垫图） | ✅ | ❌ | 用上次结果当参考图再生成 |
+| 提示词灵感按钮 | ✅ | ❌ | |
+---
+
+## 十四、2026-11-30 18:45 · 拿到 image-gen 真源码，转写路线重定
+
+### 一个转折
+
+之前所有「照搬」都是从 7MB 打包产物里按符号猜。**今天拿到了真源码**：
+
+`D:\AI\yanqing-soul\_research\dsh-image-gen-src\` —— 238 个文件，**45,726 行 TS/TSX**。
+（GitHub 通了：`Invoke-RestMethod` 打 api.github.com 可用，`raw.githubusercontent.com` 能取文件。）
+
+### 真实体量拆分（这决定怎么转写）
+
+| 层 | 文件 | 行数 | 能不能直译成 Rust |
+|---|---|---|---|
+| **服务端 `src/*.ts`** | 51 | **11,584** | ✅ 纯逻辑，可以直译 |
+| **客户端 `src/client`** | 60 | 16,544 | ❌ React 组件，egui 里要**重画**不是直译 |
+| 订阅 `src/subscription` | 8 | 1,455 | —— 爀曦说不做 |
+| 其余（docs/tests/配置） | | ~16,000 | —— |
+
+### 关键结论
+
+**服务端只有 11,584 行，与我们已写的 Rust 核心同量级。** 这部分完全可以「以它为基座转写」，
+而且它正是「云端生图为什么不能用」的关键层（渠道、provider、能力发现、参考图、落盘）。
+
+### 之前吸收漏掉的大块（现在源码在手才看见）
+
+| 模块 | 行数 | 我们 |
+|---|---|---|
+| `channel-model-discovery.ts` | 16,523 B | ❌ 自动发现渠道可用模型 |
+| `workspace-save.ts` | 14,213 B | ⚠️ 有基础版 |
+| `vault-registry.ts` | 13,250 B | ❌ 凭据保管库（多账号） |
+| `inspiration-route.ts` + `inspiration/*` | 14,861 B | ❌ 灵感库 |
+| `gif-*.tsx`（7 个文件） | ~90,000 B | ❌ **整套 GIF 编辑** |
+| `reference-image.ts` | 13,773 B | ⚠️ 有基础版 |
+| `canvas-state.ts` + `canvas-tools.ts` | 21,000 B | ❌ 无限画布 |
+
+### 建议路线（分三条，不混着做）
+
+**A. 服务端转写（主线，可直译）**
+  按依赖顺序把 51 个 ts 转成 Rust：config → shared → capabilities → channel-model-discovery
+  → 各 provider adapter → reference-image → workspace-save → studio。
+  能不能复用现有代码？**能** —— 已经写的 provider 适配器、config、workspace 保存是同一套语义，
+  转写时以源码为准逐个对齐，而不是推倒重来。
+
+**B. 客户端重画（副线，等前端阶段）**
+  React → egui 不是翻译。`studio-view.tsx` 116KB、`gallery-view.tsx` 78KB 只能按功能重画。
+  爀曦已经说过界面先放一放，所以这条排后。
+
+**C. 不做**
+  订阅通道（1,455 行）。
+
+### 下一步
+
+1. 先读服务端源码的骨架（`index.ts` 90KB 是总入口，`shared.ts` 36KB 是公共类型）
+2. 按依赖顺序排转写顺序
+3. 从「云端生图不可用」最相关的那几个模块开始（config / capabilities / channel-model-discovery）
+---
+
+## 十五、读源码发现的架构关键点（2026-11-30 18:50）
+
+### 1. openai-compat 不是「一个 provider」，是「一个 provider 管 N 条渠道」
+
+源码 `config.ts:370` 的 `withOpenAICompatChannel(config, channelId)`：
+
+```ts
+const channel = resolveOpenAICompatChannel(config, channelId)
+return { ...config,
+  openaiCompatLabel: channel.label,
+  openaiCompatBaseURL: channel.baseURL,
+  openaiCompatModel: channel.model,
+  openaiCompatModels: channel.models ?? [],
+  openaiCompatSupportsGif: channel.supportsGif === true,
+  openaiCompatEditModel: channel.editModel ?? "",
+  openaiCompatQuality: channel.quality ?? "",
+  openaiCompatQualityOptions: channel.qualityOptions ?? [],
+  openaiCompatExtraBody: channel.extraBody ?? {},
+  openaiCompatEditSizeMode: channel.editSizeMode ?? "auto",
+  openaiCompatEditFormat: channel.editFormat ?? "multipart",
+  openaiCompatEditExtra: channel.editExtra ?? {},
+  openaiCompatSizes: channel.sizes ?? {},
+  openaiCompatActiveChannel: channel.id,
+}
+```
+
+**每条渠道能带 13 个字段。** 这才是「多加几个兼容渠道」的正确形态 —— 不是建很多 profile，
+而是一个 provider 下面管一个渠道列表，选中哪条就把它的字段展开成当前配置。
+
+我们现在的做法是「建多个 profile」，语义上接近但结构不同：
+- 我们的：`profiles: [{id, provider, baseUrl, model, models}]`，每条是独立一等公民
+- 它的：`config.openaiCompatChannels: [...]` + `openaiCompatActiveChannel`，渠道是 provider 的子属性
+
+**转写时建议按它的结构**，因为渠道选择要跟 `provider` 联动（选 google 时不该显示兼容渠道列表）。
+
+### 2. shared.ts 对 DSH 的依赖很薄
+
+整个 `shared.ts`（36KB）只 import 一个 DSH 类型：`ImageAttachmentRef, ImageMediaType`。
+其余全是自己的逻辑。**这意味着服务端基本可以直译。**
+
+但它也暴露一个必须换的东西：image-gen 强依赖 DSH 的 attachment 体系
+（内容寻址的 `VAULT_KEY_PATTERN = /^[a-f0-9]{64}$/`、`imageUrlFor(ref)` 走 HTTP 路由）。
+我们转成原生程序后，这套要换成自己的（已经有 SQLite 作品库 + 缩略图路由，可以对接）。
+
+### 3. `channel-model-discovery.ts` 解决的问题正是我们的痛点
+
+它的模块头注释原话：
+
+> 「工作台之前只提供配置里写死的模型 id —— 那是猜的。中转站的目录随时会变，
+>  而官方行只写默认模型，厂商实际服务、操作者没敲过的模型就永远不可达。」
+
+**我们的处境完全一样**：`models` 能力表靠手填，填不对就出不了图。
+这个模块会主动问端点「你到底支持什么模型」，缓存 5 分钟，且**从不阻塞渲染**
+（冷缓存先渲染配置里的 id，后台拉完下次渲染就变宽）。

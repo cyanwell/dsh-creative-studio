@@ -30,6 +30,12 @@ pub const DEFAULT_XAI_MODEL: &str = "grok-imagine-image";
 pub const DEFAULT_ZHIPU_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
 pub const DEFAULT_ZHIPU_MODEL: &str = "glm-image";
 pub const DEFAULT_COMFYUI_BASE_URL: &str = "http://127.0.0.1:8188";
+/// 默认工作区根目录。
+///
+/// 这不是猜的 —— 爀曦 2026-11-30 明确指定了这个路径。
+/// 仍然是配置项，可以改；这里只是让「开箱即用」。
+pub const DEFAULT_WORKSPACE_ROOT: &str = r"D:\AI\yanqing-soul\51-形象";
+
 pub const DEFAULT_WORKSPACE_FOLDER: &str = "dsh-image-gen";
 
 /// ComfyUI 一次任务的默认等待上限（lib/index.js:5726）。
@@ -170,8 +176,9 @@ pub struct ImageGenConfig {
 
     // ── 本工作台新增的 3 个字段 ──────────────────────────────────────────
     /// ★ DSH 从 agent.session.header.cwd 取工作区根；本工作台没有 agent 会话，
-    ///   代码里也**没有任何**工作区概念（2026-11-30 grep 确认），所以只能由这里显式给出。
-    ///   None = 未配置 → 只写数据目录，并在回执里如实说明（绝不猜一个路径）。
+    ///   代码里也**没有任何**工作区概念（2026-11-30 grep 确认），所以由这里显式给出。
+    ///   默认值 = 爀曦 2026-11-30 指定的 `D:\AI\yanqing-soul\51-形象`（见 DEFAULT_WORKSPACE_ROOT）。
+    ///   置空 = 不写工作区，只写数据目录，并在回执里如实说明。
     ///   读取顺序：本字段 → 环境变量 CREATIVE_STUDIO_WORKSPACE → 都没有就不写。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
@@ -215,7 +222,7 @@ impl Default for ImageGenConfig {
             save_to_workspace: true,
             workspace_folder: DEFAULT_WORKSPACE_FOLDER.into(),
             show_provider_pill: false,
-            workspace_root: None,
+            workspace_root: Some(DEFAULT_WORKSPACE_ROOT.to_owned()),
             image_timeout_ms: DEFAULT_IMAGE_TIMEOUT_MS,
             subscription_timeout_ms: DEFAULT_SUBSCRIPTION_TIMEOUT_MS,
         }
@@ -584,6 +591,14 @@ mod tests {
     #[test]
     fn defaults_match_dsh_config() {
         let config = ImageGenConfig::default();
+        // 工作区默认指向爀曦指定的形象目录（不是空、不是猜的路径）。
+        assert_eq!(config.workspace_root.as_deref(), Some(DEFAULT_WORKSPACE_ROOT));
+        assert_eq!(config.workspace_folder, "dsh-image-gen");
+        // 拼起来的最终落盘目录必须还在形象资产之外 —— 那个根目录放的是
+        // 形象定稿/形象工程等正式资产，生成图不能混进去。
+        let root = PathBuf::from(DEFAULT_WORKSPACE_ROOT).join(&config.workspace_folder);
+        assert!(root.ends_with("51-形象\\dsh-image-gen") || root.ends_with("51-形象/dsh-image-gen"),
+            "生成图应落到形象目录下的子文件夹，实际 {root:?}");
         assert_eq!(config.provider, "google");
         assert_eq!(config.google_model, "gemini-3.1-flash-image");
         assert_eq!(
@@ -615,7 +630,8 @@ mod tests {
         assert_eq!(config.image_timeout_ms, 150_000);
         assert_eq!(config.subscription_timeout_ms, 300_000);
         // 没有工作区路径可猜 —— 默认必须是 None，而不是某个硬编码目录。
-        assert_eq!(config.workspace_root, None);
+        // 默认工作区是爀曦指定的目录，不再是无
+        assert_eq!(config.workspace_root.as_deref(), Some(DEFAULT_WORKSPACE_ROOT));
     }
 
     #[test]
@@ -679,8 +695,9 @@ mod tests {
                 );
             }
         }
-        // 30 个 DSH 字段 + 3 个本工作台字段；workspaceRoot 为 None 时按约定不序列化。
-        assert_eq!(object.len(), 32);
+        // 30 个 DSH 字段 + 3 个本工作台字段。workspaceRoot 有默认值（爀曦指定目录），
+        // 所以它会出现在序列化结果里 —— 33 是"全部字段都展开"的样子。
+        assert_eq!(object.len(), 33);
     }
 
     #[test]

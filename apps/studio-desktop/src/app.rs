@@ -2992,6 +2992,28 @@ impl StudioApp {
                 ui.set_min_width(180.0);
                 ui.label(RichText::new("已保存渠道").strong().color(MUTED));
                 ui.separator();
+                // 空列表是最常见的第一次见面状态。这里必须给出下一步，
+                // 否则用户看到的是一片空白，不知道"云端生图为什么不能用"。
+                if self.profiles.is_empty() {
+                    ui.label(
+                        RichText::new("还没有渠道 —— 云端生图需要先配一个")
+                            .size(12.0)
+                            .color(WARN),
+                    );
+                    ui.label(
+                        RichText::new("点上方「新建渠道」，选服务商、填服务地址和模型、粘一次密钥，就能出图了。")
+                            .size(11.0)
+                            .color(FAINT),
+                    );
+                    if ui.button("新建第一个渠道").clicked() {
+                        self.profile_draft = Profile {
+                            id: next_profile_id(&self.profiles),
+                            ..Profile::default()
+                        };
+                        self.selected_profile_id = self.profile_draft.id.clone();
+                        self.provider_credential.zeroize();
+                    }
+                }
                 for profile in &self.profiles {
                     let label = if profile.label.is_empty() {
                         profile.id.clone()

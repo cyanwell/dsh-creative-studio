@@ -101,6 +101,50 @@ fn row(ratio: &str, tiers: &[(&str, &str)]) -> (String, BTreeMap<String, String>
     )
 }
 
+/// 模型不在渠道能力表里时的兜底能力。
+///
+/// 为什么需要它：dsh-image-gen 从不要求「每个模型都得先登记能力」，
+/// 它拿模型字符串直接用。我们照搬了「能力表」这个设施，却把它变成了准入证 ——
+/// 界面新建渠道只填模型名时，出图必然失败在查表那一行。
+///
+/// 兜底语义：**尽量不限制，让上游去判**。
+/// - 尺寸：用该家的内置官方表（有就填，没有就空 —— 空表示不预校验）
+/// - 质量：该家支持的档位
+/// - 编辑：除智谱（上游确实没有编辑端点）外都给 true
+/// - GIF：只有 openai / openai-compat 这两家真能出（其余置 false，免得给出做不到的承诺）
+///
+/// ★ 这不是「猜」，是「不代替上游做决定」。猜是编造一个具体像素值，
+///   这里恰恰相反：不知道就给空，让请求带着用户原本的参数出去。
+pub fn builtin_capability(provider: Provider) -> ModelCapability {
+    let size_table = builtin_size_table(provider);
+    let sizes: Vec<String> = size_table.keys().cloned().collect();
+    let qualities: Vec<String> = {
+        let mut collected: Vec<String> = Vec::new();
+        for tiers in size_table.values() {
+            for tier in tiers.keys() {
+                if !collected.contains(tier) {
+                    collected.push(tier.clone());
+                }
+            }
+        }
+        collected
+    };
+    ModelCapability {
+        sizes,
+        size_table,
+        // 上游对自由尺寸的支持各不相同（openai 收任意 WxH、xai 完全不收）。
+        // 这里给 false：不允许「随便填一个像素」，但仍然接受比例档位。
+        supports_custom_size: false,
+        qualities,
+        output_formats: vec!["png".into()],
+        gif_support: matches!(provider, Provider::OpenAi | Provider::OpenAiCompat),
+        edit_support: provider != Provider::Zhipu,
+        // 兜底不指定编辑格式：None = 标准 multipart，跟没配置时的默认一致。
+        edit_format: None,
+        extra_body: None,
+    }
+}
+
 /// 上游官方尺寸表（照 lib/index.js:9500-9561）。
 ///
 /// 内置一份的意义：profile 没配 sizeTable 时请求也能出去 ——
@@ -119,14 +163,40 @@ fn builtin_size_table(provider: Provider) -> BTreeMap<String, BTreeMap<String, S
         ]
         .into_iter()
         .collect(),
+        // 照 dsh-image-gen 的 capabilities.ts:80-88。
+        // ★ 这里原来只有一档 standard：那是历史遗留的「单一中间尺寸」，
+        //   而 TS 侧早就改成 512/1K/2K 三档，且默认档是 1K。
+        //   结果是用户用默认参数点生成 → 「1:1 比例不支持 1K 清晰度（可用档位：standard）」。
+        //   standard 保留为 1K 的别名（TS 侧 dashscopeTier() 就是这么折的）。
         Provider::DashScope => [
-            row("1:1", &[("standard", "1024x1024")]),
-            row("3:2", &[("standard", "1536x1024")]),
-            row("2:3", &[("standard", "1024x1536")]),
-            row("4:3", &[("standard", "1152x864")]),
-            row("3:4", &[("standard", "864x1152")]),
-            row("16:9", &[("standard", "1664x928")]),
-            row("9:16", &[("standard", "928x1664")]),
+            row(
+                "1:1",
+                &[("512", "512x512"), ("1K", "1024x1024"), ("standard", "1024x1024"), ("2K", "2048x2048")],
+            ),
+            row(
+                "3:2",
+                &[("512", "768x512"), ("1K", "1536x1024"), ("standard", "1536x1024"), ("2K", "2046x1364")],
+            ),
+            row(
+                "2:3",
+                &[("512", "512x768"), ("1K", "1024x1536"), ("standard", "1024x1536"), ("2K", "1364x2046")],
+            ),
+            row(
+                "4:3",
+                &[("512", "640x480"), ("1K", "1152x864"), ("standard", "1152x864"), ("2K", "2048x1536")],
+            ),
+            row(
+                "3:4",
+                &[("512", "480x640"), ("1K", "864x1152"), ("standard", "864x1152"), ("2K", "1536x2048")],
+            ),
+            row(
+                "16:9",
+                &[("512", "720x405"), ("1K", "1664x928"), ("standard", "1664x928"), ("2K", "2048x1152")],
+            ),
+            row(
+                "9:16",
+                &[("512", "405x720"), ("1K", "928x1664"), ("standard", "928x1664"), ("2K", "1152x2048")],
+            ),
         ]
         .into_iter()
         .collect(),
@@ -2029,12 +2099,23 @@ mod tests {
             "DashScope 内置表应有 7 个比例，实际 = {:?}",
             dashscope.keys().collect::<Vec<_>>()
         );
+        // ★ 这里原来断言「只有 standard 一档」—— 那是旧表的事实，也是
+        //   「默认参数点生成就报错」的根源：TS 侧早已是 512/1K/2K 且默认 1K，
+        //   我们停在单一中间尺寸上，于是 1K 请求必然查不到档位。
         for (ratio, tiers) in &dashscope {
+            for tier in ["512", "1K", "2K"] {
+                assert!(
+                    tiers.contains_key(tier),
+                    "DashScope {ratio} 缺 {tier} 档，实际 = {:?}",
+                    tiers.keys().collect::<Vec<_>>()
+                );
+            }
+            // standard 是 1K 的历史别名，两者必须指向同一个像素值，
+            // 否则用老配置发出来的请求会拿到一个和界面显示不一样的尺寸。
             assert_eq!(
-                tiers.keys().collect::<Vec<_>>(),
-                vec![&"standard".to_owned()],
-                "DashScope {ratio} 只有 standard 一档，实际 = {:?}",
-                tiers.keys().collect::<Vec<_>>()
+                tiers.get("standard"),
+                tiers.get("1K"),
+                "DashScope {ratio} 的 standard 应等价于 1K"
             );
         }
 
