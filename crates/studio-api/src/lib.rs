@@ -99,6 +99,32 @@ pub struct GalleryQuery {
     pub favorite: Option<String>,
 }
 
+/// 批量操作的请求体。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryBatchRequest {
+    pub asset_ids: Vec<String>,
+    /// 收藏批量：true = 全部设为已收藏，false = 全部取消。
+    /// 缺省视为 true —— 批量入口最常被用来「把选中的都收起来」。
+    #[serde(default = "default_true")]
+    pub favorite: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 批量操作的结果：**分开报生效与跳过**。
+///
+/// 为什么不做成 bool：批量里混着无效 id 时，一个布尔值会让用户
+/// 完全看不出是哪几张没生效 —— 他会以为全成功了。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryBatchResponse {
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GalleryPageResponse {

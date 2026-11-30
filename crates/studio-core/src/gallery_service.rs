@@ -283,6 +283,42 @@ impl StudioCore {
         }
     }
 
+    /// 批量设置收藏状态。
+    ///
+    /// ★ 为什么是「设置」而不是「切换」：批量场景下用户选 10 张点「收藏」，
+    ///   意图是「让它们都变成已收藏」。做成逐个 toggle 的话，其中本来就已收藏的几张
+    ///   会被**取消** —— 那不是用户想要的，而且看起来像 bug。
+    ///
+    /// 返回每一张各自的归属，而不是一个「整体成功」。批量里混着无效 id 时，
+    /// 糊成一个结果会让用户不知道到底哪几张没生效。
+    pub fn set_favorites_batch(
+        &self,
+        asset_ids: &[String],
+        favorite: bool,
+    ) -> Result<(Vec<String>, Vec<String>), GalleryError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+        for asset_id in asset_ids {
+            // 无效 id 单独记下来，不打断整批 —— 一次点击不该因为一条脏数据全废。
+            if Uuid::parse_str(asset_id).is_err() {
+                skipped.push(asset_id.clone());
+                continue;
+            }
+            if favorite {
+                db.execute(
+                    "INSERT OR IGNORE INTO gallery_favorites(asset_id,created_at) VALUES(?1,?2)",
+                    rusqlite::params![asset_id, now],
+                )?;
+            } else {
+                db.execute("DELETE FROM gallery_favorites WHERE asset_id=?1", [asset_id])?;
+            }
+            applied.push(asset_id.clone());
+        }
+        Ok((applied, skipped))
+    }
+
     pub fn image_thumbnail(
         &self,
         job_id: Uuid,
@@ -606,6 +642,63 @@ mod tests {
         let directory = core.data_dir.join("assets").join(job_id.to_string());
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(format!("{asset_id}.png")), png()).unwrap();
+    }
+
+    /// 批量收藏是「设置」不是「切换」：已收藏的再批量收藏，仍然是已收藏。
+    ///
+    /// 锁这条是因为做成 toggle 会**取消**那些本来已收藏的 —— 用户点「收藏」，
+    /// 结果一半变未收藏，看起来像 bug 且不可预期。
+    #[test]
+    fn batch_favorite_sets_the_state_instead_of_flipping_it() {
+        let directory =
+            std::env::temp_dir().join(format!("studio-gallery-batch-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        insert_image(&core, Uuid::new_v4(), first, "2026-11-30T10:00:00Z");
+        insert_image(&core, Uuid::new_v4(), second, "2026-11-30T10:01:00Z");
+
+        // 先把第一张单独收藏起来，模拟「用户之前已经收过一张」。
+        assert!(core.toggle_favorite(&first.to_string()).unwrap());
+
+        let ids = vec![first.to_string(), second.to_string()];
+        let (applied, skipped) = core.set_favorites_batch(&ids, true).unwrap();
+        assert_eq!(applied.len(), 2);
+        assert!(skipped.is_empty());
+
+        // 两张都该是已收藏 —— 第一张**不能**因为「已经是收藏」而被翻成未收藏。
+        let db = core.db.lock().unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gallery_favorites", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2, "批量收藏应当让两张都处于已收藏状态");
+        drop(db);
+
+        // 再批量取消，两张都该清掉。
+        let (applied, _) = core.set_favorites_batch(&ids, false).unwrap();
+        assert_eq!(applied.len(), 2);
+        let db = core.db.lock().unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gallery_favorites", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "批量取消应当清空");
+        drop(db);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// 一条脏 id 不该让整批失败；它要被单独列出来。
+    #[test]
+    fn batch_favorite_reports_invalid_ids_without_dropping_the_batch() {
+        let directory =
+            std::env::temp_dir().join(format!("studio-gallery-batch-bad-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        let good = Uuid::new_v4();
+        insert_image(&core, Uuid::new_v4(), good, "2026-11-30T10:00:00Z");
+        let ids = vec![good.to_string(), "not-a-uuid".to_string()];
+        let (applied, skipped) = core.set_favorites_batch(&ids, true).unwrap();
+        assert_eq!(applied, vec![good.to_string()], "合法的那条要生效");
+        assert_eq!(skipped, vec!["not-a-uuid".to_string()], "脏 id 要被列出来");
+        std::fs::remove_dir_all(directory).ok();
     }
 
     #[test]

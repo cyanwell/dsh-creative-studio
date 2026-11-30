@@ -814,6 +814,50 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// POST /api/v1/gallery/batch/favorite —— 批量设置收藏状态。
+///
+/// 与单个端点的语义差别是**故意的**：单个是 toggle（点一下翻面），
+/// 批量是 set（把选中的都变成指定状态）。混用 toggle 会让「本来已收藏的」被取消，
+/// 而用户点「收藏」时想的是「都收起来」。
+async fn gallery_batch_favorite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<studio_api::GalleryBatchRequest>,
+) -> Result<Json<SuccessEnvelope<studio_api::GalleryBatchResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    // 一次点击不该能提交几万条：夹住批量规模，超了直接说清。
+    const MAX_BATCH: usize = 500;
+    if input.asset_ids.len() > MAX_BATCH {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            format!("一次最多 {MAX_BATCH} 条，收到 {}", input.asset_ids.len()),
+            false,
+        ));
+    }
+    let core = state.core.clone();
+    let asset_ids = input.asset_ids.clone();
+    let favorite = input.favorite;
+    let result = tokio::task::spawn_blocking(move || core.set_favorites_batch(&asset_ids, favorite))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Batch favorite task failed",
+                true,
+            )
+        })?
+        .map_err(|error| map_gallery_error(error, id))?;
+    let (applied, skipped) = result;
+    Ok(success(
+        id,
+        studio_api::GalleryBatchResponse { applied, skipped },
+    ).into())
+}
+
 /// POST /api/v1/gallery/assets/{assetId}/favorite —— 切换收藏，返回切换后的状态。
 async fn gallery_toggle_favorite(
     State(state): State<AppState>,
@@ -941,6 +985,7 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/gallery/recent", get(gallery_recent))
         .route("/api/v1/gallery/page", get(gallery_page))
         .route("/api/v1/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
+        .route("/api/v1/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/jobs/{id}", get(job_status))
         .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
