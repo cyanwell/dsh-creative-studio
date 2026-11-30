@@ -1065,6 +1065,9 @@ impl VideoService {
             bytes: metadata.len(),
             width: Some(width),
             height: Some(height),
+            // 视频不走「生成后写工作区」那条链路（那是图片的概念），这里恒为空。
+            saved_to: None,
+            save_error: None,
         })
     }
 

@@ -2935,10 +2935,42 @@ impl StudioApp {
             if ui.button("加载渠道").clicked() {
                 self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
             }
+            // 中转站往往要配好几家（同一个 openai-compat 协议，不同端点与模型）。
+            // 一次建出 3 个空槽位，比来回点「新建 → 填 → 保存」三次省事，
+            // 也提醒用户「兼容渠道是可以有多条的」。
+            if ui.button("加 3 个兼容渠道").clicked() {
+                for _ in 0..3 {
+                    let id = next_profile_id(&self.profiles);
+                    let mut draft = Profile { id: id.clone(), ..Profile::default() };
+                    draft.provider = "openai-compat".to_owned();
+                    draft.label = format!("兼容渠道 {}", id.rsplit('-').next().unwrap_or("1"));
+                    // 必须真的落库：只往本地 Vec 里 push 是假的，
+                    // 用户以为建好了，重启就没了。
+                    let update = ProfileUpdate {
+                        label: draft.label.clone(),
+                        provider: draft.provider.clone(),
+                        base_url: draft.base_url.clone(),
+                        model: draft.model.clone(),
+                        text_model: None,
+                        models: Default::default(),
+                    };
+                    self.queue(
+                        Section::Profiles,
+                        "profile_save",
+                        ApiCall::SaveProfile { id: id.clone(), profile: update },
+                    );
+                    self.profiles.push(draft.clone());
+                    self.selected_profile_id = id;
+                    self.profile_draft = draft;
+                }
+                self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
+            }
             if ui.button("新建渠道").clicked() {
                 self.image_gen_import_source = None;
+                // ★ id 必须每次不同。原来固定写 "new-profile"：建第二个渠道时
+                // 会直接覆盖掉第一个 —— 而 openai 兼容中转站往往要配好几家。
                 self.profile_draft = Profile {
-                    id: "new-profile".to_owned(),
+                    id: next_profile_id(&self.profiles),
                     label: String::new(),
                     ..Profile::default()
                 };
@@ -3008,11 +3040,38 @@ impl StudioApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("服务商");
-                    ui.add_sized(
-                        [340.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.profile_draft.provider)
-                            .hint_text("OpenAI 兼容"),
-                    );
+                    // 原来这里是自由文本框：用户得自己敲 "dashscope" 这种字符串，
+                    // 敲错也看不出来，而 Core 侧其实有完整的七家枚举。改成下拉，
+                    // 选中顺手把该家的默认端点与模型填上，省得去翻文档。
+                    let current = self.profile_draft.provider.clone();
+                    let shown = provider_display_name(&current);
+                    let mut chosen: Option<&str> = None;
+                    egui::ComboBox::from_id_salt("profile_provider")
+                        .width(320.0)
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (key, label, endpoint, model) in PROVIDER_PRESETS {
+                                if ui.selectable_label(current == *key, *label).clicked() {
+                                    chosen = Some(key);
+                                    let _ = (endpoint, model);
+                                }
+                            }
+                        });
+                    if let Some(key) = chosen {
+                        self.profile_draft.provider = key.to_owned();
+                        if let Some((_, _, endpoint, model)) = PROVIDER_PRESETS.iter().find(|(k, _, _, _)| *k == key) {
+                            // 只在字段还是空的时候填默认值，不覆盖用户已经改过的
+                            if self.profile_draft.base_url.trim().is_empty() {
+                                self.profile_draft.base_url = (*endpoint).to_owned();
+                            }
+                            if self.profile_draft.model.trim().is_empty() {
+                                self.profile_draft.model = (*model).to_owned();
+                            }
+                        }
+                    }
+                    if !PROVIDER_PRESETS.iter().any(|(k, _, _, _)| *k == current.as_str()) {
+                        ui.label(RichText::new("未识别的服务商，Core 会拒绝").size(10.5).color(WARN));
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("服务地址");
@@ -3404,6 +3463,48 @@ fn take_core_api_pairing_token(input: &mut String) -> Option<Zeroizing<String>> 
     };
     input.zeroize();
     token
+}
+
+/// 七家服务商的预设：(键, 显示名, 默认端点, 默认模型)。
+///
+/// 这些默认值照 DSH 的 image-gen 配置抄的（config.d.ts），
+/// 目的不是替用户决定，而是让他选中之后有个能跑的起点 —— 端点填错是最常见的卡点。
+const PROVIDER_PRESETS: &[(&str, &str, &str, &str)] = &[
+    ("google", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/interactions", "gemini-3.1-flash-image"),
+    ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-image-2"),
+    ("openai-compat", "OpenAI 兼容（中转站）", "", ""),
+    ("seedream", "火山方舟 Seedream", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedream-5-0-260128"),
+    ("dashscope", "通义万相 DashScope", "https://dashscope.aliyuncs.com/api/v1", "qwen-image-3.0"),
+    ("xai", "xAI Grok", "https://api.x.ai/v1", "grok-imagine-image"),
+    ("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-image"),
+];
+
+/// 生成一个没被占用的渠道 id。
+///
+/// 用「递增编号」而不是随机串：用户看得懂、能排序、出错时也好指认。
+fn next_profile_id(existing: &[Profile]) -> String {
+    let mut index = 1usize;
+    loop {
+        let candidate = format!("profile-{index}");
+        if !existing.iter().any(|profile| profile.id == candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn provider_display_name(key: &str) -> String {
+    PROVIDER_PRESETS
+        .iter()
+        .find(|(k, _, _, _)| *k == key)
+        .map(|(_, label, _, _)| (*label).to_owned())
+        .unwrap_or_else(|| {
+            if key.is_empty() {
+                "选择服务商".to_owned()
+            } else {
+                format!("{key}（未知）")
+            }
+        })
 }
 
 fn valid_comfy_prompt_id(value: &str) -> bool {

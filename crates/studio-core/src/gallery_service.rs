@@ -574,6 +574,8 @@ mod tests {
                 bytes: 16,
                 width: Some(2),
                 height: Some(2),
+                saved_to: None,
+                save_error: None,
             }],
         }
     }

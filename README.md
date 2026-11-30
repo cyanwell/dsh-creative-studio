@@ -13,8 +13,12 @@ Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API�
 - DSH Host bridge 新增 `studio_preview_image_gen_profile`：用户明确触发后，只预览 Image Gen 配置里的非秘密模型、URL、尺寸表和 credential configured 状态；不写 profile、不读取或转移 key。
 - Channels 支持粘贴上述安全预览 JSON 填入 Profile 草稿，沿用 Core 原有管理员保存路径；API key 不随预览导入。
 - Windows x64 包提供启动脚本，分别运行独立 Core 和原生桌面端。二进制包同时携带项目 LICENSE、THIRD_PARTY_NOTICES 和移植代码所需的 Apache-2.0 LICENSE。
+- 参考图张数改成 provider 级（DashScope 编辑 3 张、订阅通道 5 张、ComfyUI 编辑 1 张，其余不设限）；单张 16 MiB 与合计 48 MiB 的体积上限保留，它们是内存护栏而不是渠道语义。
+- 新增 image-gen 配置全集：30 个字段与 dsh-image-gen 的 Config 同名同默认值（camelCase，含 `openaiBaseURL` 这类全大写拼法），另有 3 个本项目字段。`GET /api/v1/image-gen/settings` 读取，`PUT` 写入（需管理员令牌，因为里面有一个文件系统路径）。配置结构不含任何密钥字段。
+- 生成的成品可同时写进工作区：`saveToWorkspace`（默认真）、`workspaceFolder`（默认 `dsh-image-gen`，空串表示工作区根），回执带 `savedTo` / `saveError`。工作区根没有可继承的来源（本工作台没有 agent 会话），所以是显式配置项 `workspaceRoot`；未配置时只写数据目录并在回执里说明，写失败不影响出图。
+- 图像通道超时改为按通道取值且可配：云端 150 秒（对齐 Image Gen 工作台看门狗）、订阅通道 300 秒、ComfyUI 300 秒起。原先固定的 180 秒取消。`comfyuiTimeoutMs` 已按 1000–3600000 规范化，但 ComfyUI 服务仍按自己的 `comfyui.json` 范围（100–120000）校验，这条尚未接线。
 
-本轮验证：`cargo test --workspace --locked --offline --jobs 1` 为 80 passed、0 failed、1 ignored（需要本机 FFmpeg 的测试）；`studio-server` 和 `dsh-creative-studio-desktop` release build 成功；DSH bridge Node 测试 15/15 通过。另从 Image Gen 当前已配置的 OpenAI-compatible provider 成功生成 1 张 PNG（模型 `gpt-image-2.6-sunburst`；provider 返回的 output 字段为 `1024x1024`，附件元数据为 `1254x1254`）。该调用经过 Image Gen 插件，不是 Studio Core Profile 的 provider 请求。ComfyUI 当前未运行；Host bridge 源码已安装但运行时仍 inactive，需 DSH 手动重载后才能 live 调用。原生窗口启动请求被自动审批拒绝，未做窗口截图验收。
+本轮验证：`cargo test --workspace --locked --offline --jobs 1` 为 156 passed、0 failed、1 ignored（需要本机 FFmpeg 的测试）；`studio-server` 和 `dsh-creative-studio-desktop` release build 成功；DSH bridge Node 测试 15/15 通过。另从 Image Gen 当前已配置的 OpenAI-compatible provider 成功生成 1 张 PNG（模型 `gpt-image-2.6-sunburst`；provider 返回的 output 字段为 `1024x1024`，附件元数据为 `1254x1254`）。该调用经过 Image Gen 插件，不是 Studio Core Profile 的 provider 请求。ComfyUI 当前未运行；Host bridge 源码已安装但运行时仍 inactive，需 DSH 手动重载后才能 live 调用。原生窗口启动请求被自动审批拒绝，未做窗口截图验收。
 
 ## 功能
 

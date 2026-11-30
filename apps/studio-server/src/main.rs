@@ -20,7 +20,11 @@ use studio_api::{
     ProfileListResponse,
     ProfileUpsertRequest, ProviderCredentialRequest, SuccessEnvelope, validate_gif_options,
 };
-use studio_core::{CoreError, StudioCore, gallery_service::{GalleryError, GalleryThumbnail}};
+use studio_core::{
+    CoreError, StudioCore,
+    gallery_service::{GalleryError, GalleryThumbnail},
+    image_gen_config::ImageGenConfig,
+};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -323,6 +327,42 @@ async fn capabilities(
             success(id, value)
         })
         .map_err(|e| map_core_error(e, id))
+}
+
+/// dsh-image-gen 侧配置的保存回执：真正落库的那一份 + 规范化改了什么。
+///
+/// 为什么带 notes：静默改用户填的数是最坏的一种「智能」—— 用户看到 1000
+/// 会以为是自己填的。改了就说改了。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageGenSettingsResponse {
+    config: ImageGenConfig,
+    notes: Vec<String>,
+}
+
+async fn image_gen_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SuccessEnvelope<ImageGenConfig>>, HttpApiError> {
+    let id = request_id(&headers);
+    state
+        .core
+        .try_image_gen_config()
+        .map(|config| success(id, config))
+        .map_err(|error| map_core_error(error, id))
+}
+
+async fn put_image_gen_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(config): Json<ImageGenConfig>,
+) -> Result<Json<SuccessEnvelope<ImageGenSettingsResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    state
+        .core
+        .save_image_gen_config(&config)
+        .map(|(config, notes)| success(id, ImageGenSettingsResponse { config, notes }))
+        .map_err(|error| map_core_error(error, id))
 }
 
 async fn profiles(
@@ -864,6 +904,7 @@ async fn root() -> &'static str {
 fn app_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/capabilities", get(capabilities))
+        .route("/api/v1/image-gen/settings", get(image_gen_settings))
         .route("/api/v1/profiles", get(profiles))
         .route("/api/v1/images/generate", post(generate_image))
         .route("/api/v1/images/edit", post(edit_image))
@@ -875,6 +916,9 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let admin = Router::new()
+        // 写配置比读配置危险一档：workspaceRoot 是一个文件系统路径，
+        // 能改它就能把生成结果落到机器上任意目录。所以读走 protected、写走 admin。
+        .route("/api/v1/image-gen/settings", put(put_image_gen_settings))
         .route("/api/v1/profiles/{id}", put(upsert_profile))
         .route(
             "/api/v1/profiles/{id}/credential",
@@ -1162,6 +1206,62 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND.as_u16());
         server.abort();
     }
+
+    /// image-gen 配置路由：读走配对令牌，写只认管理员令牌 ——
+    /// 因为这份配置里有一个文件系统路径（workspaceRoot），能改它就能把文件落到任意目录。
+    /// 同时验证规范化说明会如实带回（服务器不静默改用户填的数）。
+    #[tokio::test]
+    async fn image_gen_settings_route_reads_with_pairing_token_and_writes_only_with_admin() {
+        let (address, server, core) = start_mock_server().await;
+        let path = "/api/v1/image-gen/settings";
+
+        let (status, _) = request(address, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (status, response) = request(address, "GET", path, Some("mock-api-token"), "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        // 没存过时返回 DSH 的默认值
+        for expected in [
+            "\"saveToWorkspace\":true",
+            "\"workspaceFolder\":\"dsh-image-gen\"",
+            "\"imageTimeoutMs\":150000",
+            "\"subscriptionTimeoutMs\":300000",
+            "\"comfyuiTimeoutMs\":300000",
+            "\"seedreamWatermark\":true",
+        ] {
+            assert!(response.contains(expected), "缺少 {expected}");
+        }
+        // 没有密钥字段
+        for forbidden in ["apiKey", "secret", "credential"] {
+            assert!(!response.contains(forbidden), "配置响应里出现了 {forbidden}");
+        }
+
+        let body = serde_json::json!({ "imageTimeoutMs": 200_000 }).to_string();
+        let (status, _) = request(address, "PUT", path, Some("mock-api-token"), &body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        // 管理员可以写；旧配置里 500ms 这类小值原样保留，并在 notes 里说明
+        let body = serde_json::json!({
+            "comfyuiTimeoutMs": 500,
+            "saveToWorkspace": false,
+        })
+        .to_string();
+        let (status, response) = request(address, "PUT", path, Some("mock-admin-token"), &body).await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(response.contains("\"comfyuiTimeoutMs\":500"));
+        assert!(response.contains("向后兼容"));
+        assert!(response.contains("\"notes\""));
+        assert_eq!(core.image_gen_config().comfyui_timeout_ms, 500);
+        assert!(!core.image_gen_config().save_to_workspace);
+
+        // 非法值直接拒，且不落库（不能出现「报错了但已经写进去」）
+        let bad = serde_json::json!({ "workspaceFolder": "../escape" }).to_string();
+        let (status, _) = request(address, "PUT", path, Some("mock-admin-token"), &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+        assert_eq!(core.image_gen_config().workspace_folder, "dsh-image-gen");
+        server.abort();
+    }
+
 
     #[tokio::test]
     async fn router_accepts_either_bearer_and_preserves_accepted_job_receipt() {

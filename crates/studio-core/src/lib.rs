@@ -2,6 +2,7 @@ pub mod comfy_service;
 pub mod danfang;
 pub mod gallery_service;
 pub mod image_adapters;
+pub mod image_gen_config;
 pub mod prompt_service;
 pub mod video_service;
 
@@ -20,6 +21,9 @@ use studio_api::{
     ModelCapability, OutputFormat, ProfileSummary, ProfileUpsertRequest, PromptCatalogStatus,
     Provider,
 };
+use image_gen_config::{
+    ImageChannel, ImageGenConfig, max_reference_images, workspace_image_name, write_workspace_image,
+};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
@@ -30,6 +34,8 @@ const ADMIN_TOKEN_USER: &str = "core-admin-token";
 const PROVIDER_KEYRING_SERVICE: &str = "dsh-creative-studio-provider";
 const MAX_PROFILE_ID_BYTES: usize = 128;
 const MAX_PROVIDER_CREDENTIAL_BYTES: usize = 4096;
+/// settings 表里存 dsh-image-gen 那份配置的键（单一 JSON 值）。
+const IMAGE_GEN_CONFIG_KEY: &str = "image_gen.config";
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -73,6 +79,9 @@ struct ImageProviderContext {
     base_url: reqwest::Url,
     capability: ModelCapability,
     api_key: String,
+    /// 这一次请求允许等多久。按通道取（云端 / 订阅 / ComfyUI 三档），
+    /// 不再是过去那个「所有请求 180s 一把梭」。
+    timeout_ms: u64,
 }
 
 /// 生成/编辑成功的统一返回：字节 + MIME + 宽高。
@@ -175,6 +184,51 @@ impl StudioCore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// dsh-image-gen 侧的配置。没存过、或存的那份读不出来，都落到默认值 ——
+    /// 一份坏配置不该让生成整体失败（生成也不依赖它，只依赖超时与落盘策略）。
+    pub fn image_gen_config(&self) -> ImageGenConfig {
+        self.try_image_gen_config().unwrap_or_default()
+    }
+
+    pub fn try_image_gen_config(&self) -> Result<ImageGenConfig, CoreError> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| CoreError::InvalidProfile("settings store lock poisoned".into()))?;
+        let row = db.query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [IMAGE_GEN_CONFIG_KEY],
+            |row| row.get::<_, String>(0),
+        );
+        match row {
+            Ok(json) => Ok(serde_json::from_str(&json)?),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(ImageGenConfig::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// 保存配置：先严格校验（宁可拒绝），再规范化（越界的收进范围），
+    /// 最后把「真正落库的那一份」和「规范化改了什么」一起返回 ——
+    /// 静默改用户填的数是最坏的一种智能。
+    pub fn save_image_gen_config(
+        &self,
+        config: &ImageGenConfig,
+    ) -> Result<(ImageGenConfig, Vec<String>), CoreError> {
+        config.validate().map_err(CoreError::InvalidProfile)?;
+        let (normalized, notes) = config.normalize();
+        let encoded = serde_json::to_string(&normalized)?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| CoreError::InvalidProfile("settings store lock poisoned".into()))?;
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![IMAGE_GEN_CONFIG_KEY, encoded],
+        )?;
+        Ok((normalized, notes))
     }
 
     /// Intended for the native Studio UI pairing surface only. Never log, serialize, or expose this through Core HTTP.
@@ -408,6 +462,9 @@ impl StudioCore {
         let origin = format!("comfyui:{prompt_id}");
         let (bytes, media_type, width, height) = validate_provider_image(bytes.to_vec(), None, None)
             .map_err(|_| CoreError::InvalidProfile("ComfyUI output is not a supported image".into()))?;
+        // 配置必须在拿 db 锁**之前**读：下面写资产时要用它，而资产写入若回过头去读配置，
+        // 就会再锁一次同一把不可重入的 Mutex —— 那就是死锁。
+        let workspace_config = self.image_gen_config();
         let db = self.db.lock().map_err(|_| CoreError::InvalidProfile("job store lock poisoned".into()))?;
         // Prompt identity is the stable idempotency key for ComfyUI imports.
         // A caller may accidentally reuse a request id for another prompt; that
@@ -434,7 +491,8 @@ impl StudioCore {
             Err(error) => return Err(error.into()),
         }
         let job_id = Uuid::new_v4();
-        let artifact = self.write_image_asset(job_id, &bytes, &media_type, width, height)?;
+        let artifact =
+            self.write_image_asset(job_id, &bytes, &media_type, width, height, &workspace_config)?;
         let now = Utc::now().to_rfc3339();
         let receipt = JobReceipt {
             request_id, job_id, state: JobState::Succeeded,
@@ -565,6 +623,9 @@ impl StudioCore {
             return Ok(receipt);
         }
         let payload = self.image_job_payload(job_id)?;
+        // 一次 job 只读一次落盘配置：这既省掉每张图一次 SQLite 读，
+        // 也保证同一次 job 的多张图落到同一个工作区目录（半路改配置不会把兄弟图分家）。
+        let workspace_config = self.image_gen_config();
         receipt.state = JobState::Running;
         receipt.updated_at = Utc::now().to_rfc3339();
         receipt.progress_percent = Some(5);
@@ -609,7 +670,14 @@ impl StudioCore {
                 let mut stored = Vec::with_capacity(images.len());
                 let mut store_failed = false;
                 for (bytes, media_type, width, height) in &images {
-                    match self.write_image_asset(job_id, bytes, media_type, *width, *height) {
+                    match self.write_image_asset(
+                        job_id,
+                        bytes,
+                        media_type,
+                        *width,
+                        *height,
+                        &workspace_config,
+                    ) {
                         Ok(asset) => stored.push(asset),
                         Err(_) => {
                             store_failed = true;
@@ -645,6 +713,11 @@ impl StudioCore {
         Ok(receipt)
     }
 
+    /// 落盘一份成品：数据目录 + （若配置了）工作区。
+    ///
+    /// ★ 配置由调用方传进来，不在这里读 —— 那个读要锁 settings 用的同一把 db 锁，
+    ///   而有的调用方（ComfyUI 导入）正握着它：std::sync::Mutex 不可重入，会直接死锁。
+    ///   顺带的好处是一次 job 只读一次配置，而不是每张图读一次。
     fn write_image_asset(
         &self,
         job_id: Uuid,
@@ -652,6 +725,7 @@ impl StudioCore {
         media_type: &str,
         width: u32,
         height: u32,
+        config: &ImageGenConfig,
     ) -> Result<ArtifactRef, CoreError> {
         let asset_id = Uuid::new_v4();
         let extension = match media_type {
@@ -671,13 +745,67 @@ impl StudioCore {
         let final_path = asset_dir.join(format!("{asset_id}.{extension}"));
         std::fs::write(&temp, bytes)?;
         std::fs::rename(&temp, &final_path)?;
+
+        // ★ 同一份字节再往工作区写一份：用户在文件管理器里能直接看到成品，
+        //   而图库、下载接口仍然指向自家 assets（两处不是「两份数据」，是同一份内容的两个入口）。
+        let (saved_to, save_error) =
+            self.save_workspace_copy(config, &asset_id.to_string(), bytes, media_type);
+
         Ok(ArtifactRef {
             asset_id: asset_id.to_string(),
             media_type: media_type.to_owned(),
             bytes: bytes.len() as u64,
             width: Some(width),
             height: Some(height),
+            saved_to,
+            save_error,
         })
+    }
+
+    /// 把生成好的字节写进工作区（若配置了），返回 (写成的路径, 没写成的原因)。
+    ///
+    /// 三条原则：
+    /// 1. **不许猜路径** —— 没有 workspaceRoot 就不写，并如实说明（DSH 的根来自
+    ///    agent 会话的 cwd，我们这边没有这个东西）。
+    /// 2. **失败不算生成失败** —— 用户要的是图，不是目录结构；原因带回执即可。
+    /// 3. **不静默改文件名** —— 名字由 asset_id 前 8 位决定，重试不会堆出 (1)(2)。
+    fn save_workspace_copy(
+        &self,
+        config: &ImageGenConfig,
+        asset_id: &str,
+        bytes: &[u8],
+        media_type: &str,
+    ) -> (Option<String>, Option<String>) {
+        if !config.save_to_workspace {
+            return (
+                None,
+                Some("saveToWorkspace=false，已仅存到数据目录".into()),
+            );
+        }
+        let Some(root) = config.effective_workspace_root() else {
+            return (
+                None,
+                Some(
+                    "未配置工作区（workspaceRoot / CREATIVE_STUDIO_WORKSPACE），已仅存到数据目录"
+                        .into(),
+                ),
+            );
+        };
+        let Some(name) = workspace_image_name(asset_id, media_type) else {
+            return (
+                None,
+                Some(format!(
+                    "媒体类型 {media_type} 没有对应的工作区扩展名，已仅存到数据目录"
+                )),
+            );
+        };
+        match write_workspace_image(&root, &config.workspace_folder, &name, bytes) {
+            Ok(path) => (Some(path.to_string_lossy().to_string()), None),
+            Err(error) => (
+                None,
+                Some(format!("写入工作区失败：{error}；已仅存到数据目录")),
+            ),
+        }
     }
 
     fn save_job(&self, receipt: &JobReceipt) -> Result<(), CoreError> {
@@ -712,18 +840,6 @@ impl StudioCore {
             return self.generate_openai_image_with(request, &context).await;
         }
         image_adapters::generate(context.provider, request, &context).await
-    }
-
-    async fn generate_openai_image(
-        &self,
-        request: &ImageGenerateRequest,
-    ) -> Result<GeneratedImage, ApiError> {
-        if request.prompt.trim().is_empty() {
-            return Err(ApiError::invalid("prompt must not be empty"));
-        }
-        let context =
-            self.image_provider_context(&request.profile_id, request.model.as_deref(), false)?;
-        self.generate_openai_image_with(request, &context).await
     }
 
     async fn generate_openai_image_with(
@@ -784,7 +900,7 @@ impl StudioCore {
             request.extra_body.as_ref(),
         )?;
         let endpoint = provider_endpoint(&context.base_url, "generations");
-        let client = image_http_client()?;
+        let client = image_http_client(context.timeout_ms)?;
         let response = client
             .post(endpoint)
             .bearer_auth(&context.api_key)
@@ -809,6 +925,10 @@ impl StudioCore {
     ) -> Result<GeneratedImage, ApiError> {
         Self::validate_edit_inputs(request)?;
         let metadata = &request.metadata;
+        // 先只读 provider 一列再判张数：这样「4 张发给只收 3 张的 DashScope」
+        // 会先得到一句能照着改的话，而不是先被「凭据未配置」挡住。
+        let provider = self.profile_provider(&metadata.profile_id)?;
+        Self::validate_reference_count(provider, request.images.len())?;
         let context =
             self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
         if context.provider.uses_openai_images() {
@@ -817,19 +937,12 @@ impl StudioCore {
         image_adapters::edit(context.provider, request, &context).await
     }
 
-    async fn edit_openai_image(
-        &self,
-        request: &ImageEditRequest,
-    ) -> Result<GeneratedImage, ApiError> {
-        Self::validate_edit_inputs(request)?;
-        let metadata = &request.metadata;
-        let context =
-            self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
-        self.edit_openai_image_with(request, &context).await
-    }
-
-    /// 编辑请求的公共校验：这些规则与 provider 无关（不带 GIF、参考图个数与体积），
+    /// 编辑请求里**与 provider 无关**的公共校验：不带 GIF、至少一张、体积与像素。
     /// 抽出来是为了让五家适配器共用同一套，而不是每家各写一份、某家漏一条。
+    ///
+    /// ★ 张数上限**不在这里**：DSH 的真实语义是「张数无全局上限，由各 provider 自限」，
+    ///   所以那条判断要等知道 provider 之后才做（见 validate_reference_count）。
+    ///   字节上限（单张 16 MiB、合计 48 MiB）保留 —— 那是防内存爆的，不是渠道语义。
     fn validate_edit_inputs(request: &ImageEditRequest) -> Result<(), ApiError> {
         let metadata = &request.metadata;
         if metadata.prompt.trim().is_empty() {
@@ -842,9 +955,9 @@ impl StudioCore {
                 retryable: false,
             });
         }
-        if request.images.is_empty() || request.images.len() > 16 {
+        if request.images.is_empty() {
             return Err(ApiError::invalid(
-                "image edit requires between 1 and 16 input images",
+                "image edit requires at least 1 input image",
             ));
         }
         let total_bytes: usize = request.images.iter().map(|image| image.bytes.len()).sum();
@@ -855,6 +968,28 @@ impl StudioCore {
             validate_reference_image(image)?;
         }
         Ok(())
+    }
+
+    /// 张数上限按 provider 取（dsh-image-gen：dashscope 编辑 3 张、订阅通道 5 张、
+    /// ComfyUI 编辑 1 张，其余不设限）。
+    ///
+    /// 报错要能直接照着改：说清「这家最多几张、你给了几张」，
+    /// 而不是一句「parameter invalid」让用户去猜。
+    fn validate_reference_count(provider: Provider, count: usize) -> Result<(), ApiError> {
+        let Some(limit) = max_reference_images(provider) else {
+            return Ok(());
+        };
+        if count <= limit {
+            return Ok(());
+        }
+        Err(ApiError {
+            code: ApiErrorCode::UnsupportedCapability,
+            message: format!(
+                "{} 图生图最多支持 {limit} 张参考图，当前给了 {count} 张，请减少后重试",
+                provider.display_name()
+            ),
+            retryable: false,
+        })
     }
 
     async fn edit_openai_image_with(
@@ -896,7 +1031,7 @@ impl StudioCore {
         )?;
         // Adapted from dsh-image-gen 0.8.5 lib/index.js (generateOpenAICompatibleImage/editOpenAICompatibleImage; Apache-2.0, Copyright (c) 2026 shanliuling); this Rust request encoder is modified for Studio.
         let endpoint = provider_endpoint(&context.base_url, "edits");
-        let client = image_http_client()?;
+        let client = image_http_client(context.timeout_ms)?;
         let response = match context.capability.edit_format.unwrap_or(CompatEditFormat::Multipart) {
             CompatEditFormat::JsonImageUrlArray => {
                 let images = request.images.iter().map(|image| {
@@ -1016,18 +1151,7 @@ impl StudioCore {
         })?;
         // 认不出的 provider 必须当场说清楚是哪一段没接上，而不是等请求发出去变成 404 ——
         // 这条错的形状曾经是「配得上、发不出去」，用户看不出是配置问题还是网络问题。
-        let provider = Provider::from_slug(&provider).ok_or_else(|| ApiError {
-            code: ApiErrorCode::UnsupportedCapability,
-            message: format!(
-                "Unsupported profile provider. This build supports: {}",
-                Provider::ALL
-                    .iter()
-                    .map(|provider| provider.slug())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            retryable: false,
-        })?;
+        let provider = parse_provider_slug(&provider)?;
         // 智谱没有可用的图像编辑端点：上游会回一个和编辑无关的报错，
         // 在这里拦住，用户才知道「不是你的图有问题，是这家不支持」。
         if editing && provider == Provider::Zhipu {
@@ -1082,13 +1206,42 @@ impl StudioCore {
                 message: "Provider credential is not configured".into(),
                 retryable: false,
             })?;
+        // 超时按通道取：七家 BYOK 都走云端那一档（默认 150s，可配）。
+        // 过去的 180s 是「一把梭」，既不区分通道，也不给用户改的余地。
+        let timeout_ms = self
+            .image_gen_config()
+            .timeout_ms(ImageChannel::for_provider(provider));
         Ok(ImageProviderContext {
             provider,
             model,
             base_url,
             capability,
             api_key,
+            timeout_ms,
         })
+    }
+
+    /// 只读 profile 的 provider 一列。
+    ///
+    /// 为什么单独要这一条：张数上限是「这家收几张」的语义，判断它不需要凭据、
+    /// 也不需要能力表 —— 但需要 provider。为了这一条去连 keyring 是白等一次系统调用。
+    fn profile_provider(&self, profile_id: &str) -> Result<Provider, ApiError> {
+        validate_profile_id(profile_id).map_err(|_| ApiError::invalid("profileId is invalid"))?;
+        let db = self.db.lock().map_err(|_| internal_provider_error())?;
+        let slug = db
+            .query_row("SELECT provider FROM profiles WHERE id=?1", [profile_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => ApiError {
+                    code: ApiErrorCode::ProfileNotFound,
+                    message: "Profile was not found".into(),
+                    retryable: false,
+                },
+                _ => internal_provider_error(),
+            })?;
+        drop(db);
+        parse_provider_slug(&slug)
     }
 
     pub fn prompt_catalog_status(&self) -> Result<PromptCatalogStatus, CoreError> {
@@ -1121,6 +1274,23 @@ const MAX_PROVIDER_JSON_BYTES: usize = 90 * 1024 * 1024;
 const MAX_REFERENCE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXTENSION_BODY_BYTES: usize = 64 * 1024;
 
+/// 把 profile 里的 provider slug 变成枚举值，认不出时给出「这个构建支持哪几家」。
+fn parse_provider_slug(slug: &str) -> Result<Provider, ApiError> {
+    Provider::from_slug(slug).ok_or_else(|| ApiError {
+        code: ApiErrorCode::UnsupportedCapability,
+        message: format!(
+            "profile 里的 provider「{}」不是本版本支持的图像通道；可选：{}",
+            slug.trim(),
+            Provider::ALL
+                .iter()
+                .map(|provider| provider.slug())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ),
+        retryable: false,
+    })
+}
+
 fn internal_provider_error() -> ApiError {
     ApiError {
         code: ApiErrorCode::InternalError,
@@ -1137,9 +1307,13 @@ fn provider_unreachable() -> ApiError {
     }
 }
 
-fn image_http_client() -> Result<reqwest::Client, ApiError> {
+/// 图像通道的 HTTP 客户端。
+///
+/// 超时由调用方按通道给（云端 150s / 订阅 300s / ComfyUI 300s 起），
+/// 不再是一个写死的 180s —— 那个数字既不是 DSH 的看门狗，也不是任何一家的真实上限。
+fn image_http_client(timeout_ms: u64) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| internal_provider_error())
@@ -2179,7 +2353,10 @@ mod tests {
         let raw_request = server.join().unwrap();
         let text = String::from_utf8_lossy(&raw_request);
         assert!(text.contains("POST /v1/images/edits HTTP/1.1"));
-        assert!(text.contains("name=\"image[]\""));
+        // 单图必须发 image 这个单数字段名：一部分中转站只认它，
+        // 恒用 image[] 会让「只改一张图」这种最常见的情况失败。
+        assert!(text.contains("name=\"image\""));
+        assert!(!text.contains("name=\"image[]\""));
         assert!(text.contains("name=\"size\""));
         assert!(text.contains("1536x1024"));
         let gif_edit = ImageEditRequest {
@@ -2190,7 +2367,7 @@ mod tests {
             images: edit.images,
         };
         assert_eq!(
-            core.edit_openai_image(&gif_edit).await.unwrap_err().code,
+            core.edit_image_once(&gif_edit).await.unwrap_err().code,
             ApiErrorCode::UnsupportedCapability
         );
         drop(core);
@@ -2203,7 +2380,7 @@ mod tests {
         let (core, dir) = open_mock_core(base_url);
         let request_id = Uuid::new_v4();
         let gif_request = request(request_id, Some(OutputFormat::Gif), Some(2));
-        assert!(core.generate_openai_image(&gif_request).await.is_err());
+        assert!(core.generate_image_once(&gif_request).await.is_err());
         let _ = server.join().unwrap();
         drop(core);
 
@@ -2216,7 +2393,7 @@ mod tests {
         let request = request(request_id, Some(OutputFormat::Png), None);
         assert!(
             other_core
-                .generate_openai_image(&request)
+                .generate_image_once(&request)
                 .await
                 .unwrap_err()
                 .message
@@ -2227,4 +2404,360 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(other_dir).unwrap();
     }
+
+    /// 智谱没有图像编辑端点：必须在分派前拦住并说清楚原因，
+    /// 让请求打到上游再回一个「和编辑无关」的错，是最难排查的一种失败。
+    #[tokio::test]
+    async fn zhipu_edit_is_rejected_with_a_message_that_names_the_reason() {
+        let dir = std::env::temp_dir().join(format!("studio-core-zhipu-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut profile = profile("https://example.invalid/v1".into());
+        profile.provider = "zhipu".into();
+        core.upsert_profile("mock-profile", profile).unwrap();
+        let metadata = studio_api::ImageEditMetadata {
+            profile_id: "mock-profile".into(),
+            model: Some("test-image".into()),
+            prompt: "edit this".into(),
+            size: None,
+            quality: None,
+            output_format: None,
+            extra_body: None,
+            request_id: Some(Uuid::new_v4()),
+        };
+        let request = ImageEditRequest {
+            metadata,
+            images: vec![ImageInput {
+                filename: "ref.png".into(),
+                media_type: "image/png".into(),
+                bytes: png_bytes(),
+            }],
+        };
+        let error = core.edit_image_once(&request).await.unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::UnsupportedCapability);
+        assert!(error.message.contains("没有图像编辑能力"));
+        // SQLite 还开着时目录删不掉（Windows 上 WAL 被占用），先把连接放掉
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 多图必须发 image[]：单图用单数、多图用数组，两条都要守住，
+    /// 否则「单图失败」或「多图只处理了第一张」会各坏一半。
+    #[tokio::test]
+    async fn multipart_edit_switches_to_array_field_for_multiple_images() {
+        let (base_url, server) = spawn_provider(200, response_image(&png_bytes()));
+        let (core, dir) = open_mock_core(base_url);
+        let request_id = Uuid::new_v4();
+        let metadata = studio_api::ImageEditMetadata {
+            profile_id: "mock-profile".into(),
+            model: Some("test-image".into()),
+            prompt: "edit this".into(),
+            size: Some("1536x1024".into()),
+            quality: None,
+            output_format: Some(OutputFormat::Png),
+            extra_body: None,
+            request_id: Some(request_id),
+        };
+        let edit = ImageEditRequest {
+            metadata,
+            images: (0..2)
+                .map(|_| ImageInput {
+                    filename: "ref.png".into(),
+                    media_type: "image/png".into(),
+                    bytes: png_bytes(),
+                })
+                .collect(),
+        };
+        let (queued, _) = core.enqueue_image_edit_job(request_id, &edit).unwrap();
+        assert_eq!(
+            core.run_image_job(queued.job_id).await.unwrap().state,
+            JobState::Succeeded
+        );
+        let text = String::from_utf8_lossy(&server.join().unwrap()).to_string();
+        assert!(text.matches("name=\"image[]\"").count() == 2);
+        assert!(!text.contains("name=\"image\";"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 认不出的 provider 必须当场报错并列出可选项，
+    /// 而不是一路发到 `…/images/generations` 之后再变成一个 404。
+    #[tokio::test]
+    async fn unknown_provider_is_reported_with_the_supported_slugs() {
+        let dir = std::env::temp_dir().join(format!("studio-core-unknown-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut profile = profile("https://example.invalid/v1".into());
+        profile.provider = "comfyui".into();
+        core.upsert_profile("mock-profile", profile).unwrap();
+        let error = core
+            .generate_image_once(&request(Uuid::new_v4(), None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::UnsupportedCapability);
+        assert!(error.message.contains("seedream"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ── 参考图张数：按 provider 取上限（DSH 语义） ─────────────────────────
+
+    /// DashScope 编辑只收 3 张：报错要能照着改（说清这家几张、你给了几张）。
+    #[test]
+    fn dashscope_edit_limit_is_reported_with_counts() {
+        assert!(StudioCore::validate_reference_count(Provider::DashScope, 3).is_ok());
+        let error = StudioCore::validate_reference_count(Provider::DashScope, 4).unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::UnsupportedCapability);
+        assert!(error.message.contains("3 张"), "{}", error.message);
+        assert!(error.message.contains("4 张"), "{}", error.message);
+        assert!(error.message.contains("DashScope"), "{}", error.message);
+    }
+
+    /// 其余几家没有张数上限：17 张（旧硬限正是 16）不再被误拒。
+    #[test]
+    fn providers_without_a_documented_limit_accept_seventeen_references() {
+        for provider in [
+            Provider::Google,
+            Provider::OpenAi,
+            Provider::OpenAiCompat,
+            Provider::Seedream,
+            Provider::Xai,
+            Provider::Zhipu,
+        ] {
+            assert!(
+                StudioCore::validate_reference_count(provider, 17).is_ok(),
+                "{provider:?}"
+            );
+        }
+        let edit = ImageEditRequest {
+            metadata: studio_api::ImageEditMetadata {
+                profile_id: "mock-profile".into(),
+                model: Some("test-image".into()),
+                prompt: "edit".into(),
+                size: None,
+                quality: None,
+                output_format: Some(OutputFormat::Png),
+                extra_body: None,
+                request_id: None,
+            },
+            images: (0..17)
+                .map(|_| ImageInput {
+                    filename: "ref.png".into(),
+                    media_type: "image/png".into(),
+                    bytes: png_bytes(),
+                })
+                .collect(),
+        };
+        // 旧的「1–16 张」必须已经从公共校验里消失，但「至少一张」还得在。
+        assert!(StudioCore::validate_edit_inputs(&edit).is_ok());
+        let empty = ImageEditRequest {
+            images: Vec::new(),
+            ..edit.clone()
+        };
+        assert!(StudioCore::validate_edit_inputs(&empty).is_err());
+    }
+
+    /// 4 张发给 DashScope：整条 job 失败，错误是能照着改的中文；
+    /// 而且这条判断在凭据与网络之前就发生（这里的 baseUrl 根本不可达）。
+    #[tokio::test]
+    async fn dashscope_edit_job_fails_on_reference_count_before_network() {
+        let dir = std::env::temp_dir().join(format!("studio-core-dashscope-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut profile = profile("http://127.0.0.1:9/v1".into());
+        profile.provider = "dashscope".into();
+        core.upsert_profile("mock-profile", profile).unwrap();
+        let request_id = Uuid::new_v4();
+        let edit = ImageEditRequest {
+            metadata: studio_api::ImageEditMetadata {
+                profile_id: "mock-profile".into(),
+                model: Some("test-image".into()),
+                prompt: "edit".into(),
+                size: None,
+                quality: None,
+                output_format: Some(OutputFormat::Png),
+                extra_body: None,
+                request_id: Some(request_id),
+            },
+            images: (0..4)
+                .map(|_| ImageInput {
+                    filename: "ref.png".into(),
+                    media_type: "image/png".into(),
+                    bytes: png_bytes(),
+                })
+                .collect(),
+        };
+        let (queued, _) = core.enqueue_image_edit_job(request_id, &edit).unwrap();
+        let receipt = core.run_image_job(queued.job_id).await.unwrap();
+        assert_eq!(receipt.state, JobState::Failed);
+        let error = receipt.error.unwrap();
+        assert!(error.message.contains("3 张"), "{}", error.message);
+        assert!(error.message.contains("4 张"), "{}", error.message);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ── 工作区落盘 ────────────────────────────────────────────────────────
+
+    /// 同一份字节写两处：回执带绝对路径，工作区那份与数据目录那份逐字节相同。
+    #[test]
+    fn workspace_copy_keeps_identical_bytes_and_reports_the_path() {
+        let dir = std::env::temp_dir().join(format!("studio-core-ws-{}", Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut config = ImageGenConfig::default();
+        config.workspace_root = Some(workspace.to_string_lossy().into_owned());
+        core.save_image_gen_config(&config).unwrap();
+
+        let bytes = png_bytes();
+        let stored = core.image_gen_config();
+        let artifact = core
+            .write_image_asset(Uuid::new_v4(), &bytes, "image/png", 2, 2, &stored)
+            .unwrap();
+        let saved = artifact.saved_to.clone().expect("应写出工作区路径");
+        assert!(
+            saved.starts_with(&*workspace.to_string_lossy()),
+            "工作区路径不对：{saved}"
+        );
+        assert!(saved.ends_with(".png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        assert_eq!(artifact.save_error, None);
+        // 默认目录是 dsh-image-gen（DSH 的默认值）
+        assert!(saved.replace('\\', "/").contains("/dsh-image-gen/"));
+        // 回执里的字段名必须与 DSH 一致，界面/导入两头都认
+        let encoded = serde_json::to_value(&artifact).unwrap();
+        assert!(encoded.get("savedTo").is_some());
+        assert!(encoded.get("saveError").is_none());
+        // 数据目录那一份也还在：两处是同一份内容的两个入口
+        assert!(core.data_dir().join("assets").exists());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 工作区写失败不能让整次生成失败：图仍然要有，原因如实回报。
+    #[test]
+    fn workspace_write_failure_keeps_the_asset_and_reports_the_reason() {
+        let dir = std::env::temp_dir().join(format!("studio-core-ws-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 把「工作区根」的位置先占成一个普通文件：create_dir_all 必然失败
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut config = ImageGenConfig::default();
+        config.workspace_root = Some(blocked.to_string_lossy().into_owned());
+        core.save_image_gen_config(&config).unwrap();
+
+        let stored = core.image_gen_config();
+        let artifact = core
+            .write_image_asset(Uuid::new_v4(), &png_bytes(), "image/png", 2, 2, &stored)
+            .unwrap();
+        assert_eq!(artifact.saved_to, None);
+        let reason = artifact.save_error.expect("失败原因必须带回执");
+        assert!(reason.contains("写入工作区失败"), "{reason}");
+        assert!(reason.contains("已仅存到数据目录"), "{reason}");
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 没配置工作区就不猜路径：只写数据目录，并在回执里说明原因。
+    #[test]
+    fn unconfigured_workspace_saves_only_to_the_data_directory() {
+        if std::env::var_os("CREATIVE_STUDIO_WORKSPACE").is_some() {
+            // 这台机器用环境变量指定了工作区时，这条断言本就不该成立
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("studio-core-ws-none-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let stored = core.image_gen_config();
+        let artifact = core
+            .write_image_asset(Uuid::new_v4(), &png_bytes(), "image/png", 2, 2, &stored)
+            .unwrap();
+        assert_eq!(artifact.saved_to, None);
+        let reason = artifact.save_error.expect("应当说明为什么没写工作区");
+        assert!(reason.contains("未配置工作区"), "{reason}");
+        assert!(reason.contains("已仅存到数据目录"), "{reason}");
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ── 超时按通道取 ──────────────────────────────────────────────────────
+
+    /// 配置里的 imageTimeoutMs 真的进到了 provider 上下文（不是只存在库里）。
+    #[test]
+    fn provider_context_carries_the_configured_cloud_timeout() {
+        let (core, dir) = open_mock_core("https://example.invalid/v1".into());
+        // 默认 = DSH 的 150s 看门狗
+        let context = core
+            .image_provider_context("mock-profile", Some("test-image"), true)
+            .unwrap();
+        assert_eq!(context.timeout_ms, 150_000);
+
+        let mut config = ImageGenConfig::default();
+        config.image_timeout_ms = 9_000;
+        core.save_image_gen_config(&config).unwrap();
+        let context = core
+            .image_provider_context("mock-profile", Some("test-image"), true)
+            .unwrap();
+        assert_eq!(context.timeout_ms, 9_000);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ── 配置结构 ──────────────────────────────────────────────────────────
+
+    /// 配置在 settings 表里往返：camelCase 落库、读回一模一样，
+    /// 非法值在保存时就被拒（不留到下一轮生成时才炸）。
+    #[test]
+    fn image_gen_config_roundtrips_through_settings_and_rejects_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("studio-core-config-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        assert_eq!(core.image_gen_config(), ImageGenConfig::default());
+
+        let mut config = ImageGenConfig::default();
+        config.image_timeout_ms = 200_000;
+        config.save_to_workspace = false;
+        config.workspace_folder = String::new();
+        config.comfyui_timeout_ms = 500; // 旧配置里的小值
+        let (saved, notes) = core.save_image_gen_config(&config).unwrap();
+        assert_eq!(saved.comfyui_timeout_ms, 500);
+        assert!(notes.iter().any(|note| note.contains("向后兼容")), "{notes:?}");
+        assert_eq!(core.try_image_gen_config().unwrap(), saved);
+
+        let raw: String = {
+            let db = core.db.lock().unwrap();
+            db.query_row(
+                "SELECT value FROM settings WHERE key='image_gen.config'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        for key in [
+            "\"imageTimeoutMs\":200000",
+            "\"comfyuiTimeoutMs\":500",
+            "\"saveToWorkspace\":false",
+            "\"workspaceFolder\":\"\"",
+            "\"seedreamWatermark\":true",
+        ] {
+            assert!(raw.contains(key), "落库 JSON 缺少 {key}");
+        }
+        // 配置里永远不该出现密钥
+        for forbidden in ["apiKey", "secret", "token", "password"] {
+            assert!(!raw.contains(forbidden), "配置里出现了凭据字段：{forbidden}");
+        }
+
+        let mut invalid = ImageGenConfig::default();
+        invalid.workspace_folder = "../escape".into();
+        assert!(matches!(
+            core.save_image_gen_config(&invalid),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut invalid = ImageGenConfig::default();
+        invalid.provider = "midjourney".into();
+        let error = core.save_image_gen_config(&invalid).unwrap_err();
+        assert!(format!("{error}").contains("midjourney"));
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

@@ -17,7 +17,7 @@
 | ComfyUI 模型清单 | 🔧 实现中 |
 | ComfyUI 启动等就绪 | 🔧 实现中 |
 | ComfyUI stop 杀进程树 | 🔧 实现中 |
-| image-gen 配置全集 | ⏳ 盘点中 |
+| image-gen 配置全集 | ✅ 30 个 DSH 字段 + 3 个自有字段（见第十一节） |
 | 多 workflow 管理 | ⏳ 待做 |
 | 参数持久化 | ⏳ 待做 |
 | DSH 调度插件 | ⏳ 待做（依赖鉴权方案） |
@@ -109,10 +109,10 @@
 | 6 | DashScope 端点与 body 完全不同 | 通义不能用 |
 | 7 | 单图恒用 `image[]`，部分中转站只认 `image` | 单图编辑失败 |
 | 8 | 编辑格式缺 `xaiJson` | xai 编辑失败 |
-| 9 | 参考图硬限 16 张 | 误拒合法请求 |
-| 10 | 工作区落盘缺失（`saveToWorkspace` / `workspaceFolder`） | 用户可见行为缺失 |
+| 9 | 参考图硬限 16 张 | ✅ 已改成 provider 级（第十一节） |
+| 10 | 工作区落盘缺失（`saveToWorkspace` / `workspaceFolder`） | ✅ 已实现，但工作区根是显式配置项（第十一节） |
 | 11 | 订阅通道整块没有 | 免 Key 通道不可用 |
-| 12 | 超时统一 180s 一把梭 | 长任务被砍、短任务等太久 |
+| 12 | 超时统一 180s 一把梭 | ✅ 已按通道分档（ComfyUI 那条未接线，见第十一节） |
 
 ### 6.5 两个文档与代码不一致（以代码为准）
 
@@ -169,3 +169,115 @@
 4. img2img / IPAdapter 的本地图片上传通道
 5. 多 workflow 管理 + 参数持久化
 6. 桌面端 UI 接参数面板（用户说先放一放，功能优先）
+---
+
+## 八、订阅通道（OAuth 免 Key）—— 需要拍板
+
+### 它是什么
+
+image-gen 有 11 个 provider，其中 3 个是**订阅通道**：`chatgpt-sub` / `grok-sub` / `google-sub`。
+特点：**不用买 API Key**，用你已付费的 ChatGPT / Grok / Google 账号（走 OAuth 登录授权）生图。
+
+### 为什么它不能像其他 provider 一样直接照搬
+
+| 依赖 | 说明 |
+|---|---|
+| `@deepseek-ai/dsh-credentials` | 令牌存储走 DSH 的凭据服务，**不是文件**。Rust 工作台没有这个服务。 |
+| Cordis `Context` | 登录流程挂在 Cordis 插件生命周期上 |
+| 浏览器授权 | PKCE + 回环监听，**必须由本人在浏览器里点同意**，机器代替不了 |
+| 三家各自的 wire 格式 | Codex / Grok / Antigravity 端点与请求体都不同 |
+
+### 规模判断
+
+这不是「再写一个 adapter」，而是一整套独立子系统：
+
+1. PKCE 授权码流程 + 本地回环回调服务
+2. 令牌存储（Rust 侧要自己加密落盘，或复用 Windows 凭据管理器）
+3. 令牌刷新 + 按账号加锁（避免并发刷新互相踢）
+4. 三家厂商的生图 / 编辑端点
+5. 登录状态 UI + 登出
+
+**保守估计 3–5 天**（不含调试真实账号）。
+
+### 两条可选路线
+
+**A. 在 Rust 工作台里实现**（完整吸收）
+- 优点：工作台真正独立，不依赖 DSH
+- 代价：3–5 天；必须你本人参与浏览器授权；令牌存储要自己做安全设计
+
+**B. 继续通过 DSH 的 image-gen 插件用订阅通道**（不吸收）
+- 优点：零成本，现在就能用
+- 代价：工作台里看不到订阅渠道，得切到 DSH 会话里用
+
+### 我的建议
+
+**先做 A 以外的一切**，把订阅通道留到最后 —— 理由是：
+
+1. 它有**外部前置**（你的账号授权），不是我能独自完成的
+2. 它不阻塞其他任何能力（其他 8 个 provider 都不依赖它）
+3. 它最容易出问题（OAuth 端点会变、账号可能被风控）
+
+如果你说做，我就做。只是要先让你知道这不是"顺手"的量。
+---
+
+## 九、两个影响测试策略的事实（2026-11-30 17:25 实测）
+
+### 1. 从外部无法创建渠道配置
+
+`PUT /api/v1/profiles/{id}` 要求 Bearer 令牌，而 `/api/v1/agent/*` 通道**刻意不包含这条路径**。
+
+这不是缺陷 —— 是设计：Agent 能出图、能看图库，但**不能改渠道和密钥**。
+
+**后果**：想验证「某一家的请求体对不对」，不能靠外部 HTTP 造渠道 + 打假服务器。
+**正确做法**：在 Rust 进程内用 mock transport 写集成测试（`MockTransport` 已有现成用法）。
+
+### 2. 预览数据目录里没有渠道
+
+`/api/v1/agent/profiles` 返回 `{"profiles": []}` —— `.preview-home` 是干净的测试库，只注入了图库数据，没有任何 provider 配置。
+
+**后果**：本地跑起来只能看图库，出图会因为没渠道而失败（入队后停在 queued）。
+要真跑出图，需要在桌面端界面上配一个渠道（或者用主数据目录跑）。
+
+### 由此得出的验证纪律
+
+| 要验证什么 | 用什么方式 |
+|---|---|
+| 请求体形状对不对 | **进程内 `MockTransport` 测试**（不看真网络） |
+| 端到端能不能出图 | 桌面端配好渠道后手动跑；或临时库 + 桌面端写渠道 |
+| Agent 通道能不能用 | 无令牌 HTTP 实测（已验证 7/7） |
+| 插件能不能被调 | Node 直接 import + 注册 + execute（已验证） |
+
+## 十、画布工具（canvas_state / view_canvas）的判断
+
+image-gen 有 `canvas_state` / `view_canvas` / `edit_image source=canvas_selection` 三个工具，
+本质是「**读取无限画布上的节点与选区，把选区当参考图传给编辑接口**」。
+
+规模很小（三个类型文件共 8KB，index.js 里只出现 10 次），但**前置条件是工作台得有无限画布**。
+
+我们的工作台还没有画布视图 —— 所以这块**不是工具问题，是前端问题**，等画布做出来再接。
+优先级排在 UI 那一批里。
+
+---
+
+## 十一、2026-11-30 17:45 进度更新（image-gen 第二批：张数 / 工作区 / 超时 / 配置）
+
+> 这一批只动 `studio-core`（+ `studio-api` 的 ArtifactRef、`studio-server` 的配置路由、文档）。
+> `danfang.rs`、`comfy_service.rs`、鉴权链**一律没碰**。
+
+| 6.4 编号 | 项 | 状态 | 证据 |
+|---|---|---|---|
+| #9 | 参考图硬限 16 张 | ✅ provider 级 | `image_gen_config::max_reference_images`：dashscope 编辑 3 / 订阅通道 5 / ComfyUI 编辑 1 / 其余无上限；公共校验只保留「至少 1 张 + 单张 16 MiB + 合计 48 MiB」。超限报中文：「<家> 图生图最多支持 3 张参考图，当前给了 4 张」 |
+| #10 | 工作区落盘 | ✅ 实现（根必须显式配置） | `ArtifactRef.savedTo` / `.saveError`；默认 `saveToWorkspace=true`、`workspaceFolder=dsh-image-gen`（空串=工作区根）。★ DSH 的根来自 `agent.session.header.cwd`，我们**没有**这个概念（全仓 grep 无 workspace/cwd），所以根做成配置项 `workspaceRoot`（兜底环境变量 `CREATIVE_STUDIO_WORKSPACE`）；未配置就只写数据目录并如实说明，绝不猜路径 |
+| #12 | 超时 180s 一把梭 | ✅ 按通道 | 云端 150s（= DSH 看门狗）/ 订阅 300s / ComfyUI 300s 起；三个都可配（`imageTimeoutMs` / `subscriptionTimeoutMs` / `comfyuiTimeoutMs`）。★ ComfyUI 那条**未接线**：`comfy_service.rs` 仍按 100–120000 校验 `comfyui.json`，本次约束不许改它；配置层已按 1000–3600000 规范化，且 <1000 的旧值原样保留、不静默抬成 1000 |
+| — | image-gen 配置全集 | ✅ 30 个 DSH 字段 + 3 个自有字段 | `crates/studio-core/src/image_gen_config.rs`；键 `image_gen.config`（settings 表单条 JSON）；`GET /api/v1/image-gen/settings`（protect）/ `PUT`（admin） |
+| #11 | 订阅通道 | ⏳ 仍未做 | 见第八节：OAuth + 令牌存储，等你拍板 |
+
+### 这一批踩到的两个坑（记下来，下次别重踩）
+
+1. **serde 的 camelCase 会把 `base_url` 变成 `baseUrl`，而 DSH 的字段名是 `openaiBaseURL`（URL 全大写）。** 五个 `*BaseURL` 字段全部显式 `#[serde(rename)]` 才对得上。靠 rename_all 自动生成会「看起来像对齐，导入时全丢」。
+2. **std::sync::Mutex 不可重入。** 新加的「写资产时顺手读配置」在 ComfyUI 导入路径上撞了：那条路径握着 job 库的锁调用写资产，写资产又去锁同一把 → 死锁（测试直接挂住，不是失败）。修法是把配置提到锁外读、作为参数传进去，顺带一次 job 只读一次配置。
+   回归护栏：`loopback_router_imports_only_completed_output_and_is_idempotent`（它挂了 60s 以上就是这个死锁）。
+
+### 测试基线
+
+`cargo test --workspace --locked --offline --jobs 1` → **156 passed, 0 failed, 1 ignored**（本批新增 19 个：core 18 + server 1）。

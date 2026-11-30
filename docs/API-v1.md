@@ -64,7 +64,7 @@ POST /api/v1/images/generate accepts JSON:
 
 size is required and is a model-supported size value or an allowed exact dimension. Supported output formats are profile-specific png, jpeg, webp, and optionally gif. GIF is generation-only and requires the model GIF capability. It accepts 2–16 frames with duration 20–2000 ms in 10 ms increments; defaults are 9 frames and 200 ms when GIF is selected without explicit values. The Core checks returned GIF bytes and frame count. The desktop thumbnail preview displays the first frame; the saved GIF retains its animation.
 
-POST /api/v1/images/edit is multipart: exactly one JSON metadata part and one or more ordered images parts (the server accepts up to 16 inputs; the DSH Host attachment policy may be stricter). Metadata is:
+POST /api/v1/images/edit is multipart: exactly one JSON metadata part and one or more ordered images parts. There is no global image-count cap: each provider limits itself (dashscope edits accept 3, the logged-in subscription channels 5, ComfyUI edits 1; every other provider is uncapped). Exceeding a provider's limit returns unsupported_capability with the provider name, its limit, and the number supplied. Per-image (16 MiB) and total (48 MiB) byte limits remain, as memory guards rather than channel semantics. Metadata is:
 
 ~~~json
 { "profileId": "provider-profile", "model": "image-model", "prompt": "edit request", "size": "1536x1024", "requestId": "optional-uuid" }
@@ -73,6 +73,23 @@ POST /api/v1/images/edit is multipart: exactly one JSON metadata part and one or
 Reference images must be PNG, JPEG, or WebP. Core checks the selected model edit capability. GIF output is rejected for edits. Model capabilities may declare `editFormat` as `multipart` (default), `jsonImageUrlArray` (JSON image_url data URLs), or `formReferenceImages` (multipart JSON base64 array). Core validates the selected format and emits the corresponding request body.
 
 Completed job receipts contain artifact IDs, media types, byte lengths, and optional dimensions. Authorized clients download bytes from GET /api/v1/jobs/{jobId}/assets/{assetId}. The route streams the artifact and does not expose its absolute storage path.
+
+When workspace saving is configured, each artifact also carries optional `savedTo` (the absolute path of the copy written into the workspace) and `saveError` (why no copy was written: workspace not configured, saving disabled, or a write failure). A workspace write never fails the job; the artifact stays valid and the reason is reported instead. Sessions time out per channel: cloud image calls use imageTimeoutMs (default 150000, matching the DSH workbench watchdog), subscription calls use subscriptionTimeoutMs (default 300000), and ComfyUI uses comfyuiTimeoutMs (default 300000).
+## Image Generation Settings
+
+- GET /api/v1/image-gen/settings returns the stored image-generation configuration, or the defaults when nothing has been saved.
+- PUT /api/v1/image-gen/settings replaces it. It requires the Core admin bearer token, because the record contains a filesystem path (workspaceRoot) that decides where generated files land. The response is { config, notes }; notes lists every automatic normalization (clamped or cleared values) so a changed value is never silent.
+
+The record mirrors the dsh-image-gen plugin Config field-for-field: the same camelCase names (including openaiBaseURL, seedreamBaseURL, xaiBaseURL, zhipuBaseURL, comfyuiBaseURL) and the same defaults, so an exported Config can be imported directly. It holds no credential fields; provider keys stay in Windows Credential Manager and are resolved per call.
+
+PUT replaces the whole record: omitted fields fall back to their documented defaults rather than keeping their previous values. The record's own `provider`/`*Model`/`*BaseURL` fields are defaults for import and for prefilling a new profile; image requests still resolve channel, endpoint, and model from the selected profile.
+
+Three fields are this project's own: workspaceRoot (there is no agent session cwd to inherit, so the workspace root is explicit; unset means generated files stay in the Studio data directory), imageTimeoutMs and subscriptionTimeoutMs (the DSH plugin hard-codes 150000 and 300000; here they are configurable with the same defaults).
+
+Workspace saving is saveToWorkspace (default true) into `<workspaceRoot>/<workspaceFolder>` (workspaceFolder defaults to dsh-image-gen; an empty string means the workspace root). workspaceFolder must stay inside the workspace: absolute paths, drive prefixes, and `..` segments are rejected. CREATIVE_STUDIO_WORKSPACE is used as the workspaceRoot fallback when the setting is absent.
+
+comfyuiTimeoutMs is stored and normalized to the DSH range (1000–3600000) but is not yet wired to the ComfyUI service, which still validates comfyui.json timeoutMs in its own 100–120000 range. Legacy values below 1000 are preserved rather than raised.
+
 ## Recent Works Gallery
 
 - GET /api/v1/gallery/recent?limit=N returns successful, readable image/GIF assets and exported MP4/WebM assets, sorted newest-first by completion time. limit defaults to 12 and is capped at 32; negative or non-integer values are rejected.

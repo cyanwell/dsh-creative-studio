@@ -32,6 +32,7 @@ const XAI_RATIOS: &[&str] = &[
 ];
 
 /// 用户在 `size` 里能表达的三种意图。
+#[derive(Debug)]
 enum SizeRequest {
     Auto,
     Ratio(String),
@@ -343,7 +344,7 @@ async fn generate_google(
             "image_size": image_size,
         },
     });
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(google_endpoint(&context.base_url))
         // 刻意不用 Bearer：Google 这条路径认 x-goog-api-key（lib/index.js:7397）。
@@ -378,7 +379,7 @@ async fn edit_google(
             "image_size": image_size,
         },
     });
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(google_endpoint(&context.base_url))
         .header("x-goog-api-key", &context.api_key)
@@ -537,7 +538,7 @@ async fn post_dashscope(
     body: Value,
     context: &ImageProviderContext,
 ) -> Result<GeneratedImage, ApiError> {
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(dashscope_endpoint(&context.base_url))
         .bearer_auth(&context.api_key)
@@ -668,7 +669,7 @@ async fn generate_xai(
     let (ratio, resolution) = xai_shape(&request.size, tier_of(request.quality.as_deref()))?;
     let mut body = json!({ "model": context.model, "prompt": request.prompt });
     apply_xai_shape(&mut body, ratio, resolution);
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(provider_endpoint(&context.base_url, "generations"))
         .bearer_auth(&context.api_key)
@@ -710,7 +711,7 @@ async fn edit_xai(
         body["images"] = json!(references);
     }
     apply_xai_shape(&mut body, ratio, resolution);
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(provider_endpoint(&context.base_url, "edits"))
         .bearer_auth(&context.api_key)
@@ -752,23 +753,24 @@ fn seedream_size(
 /// - 要透明背景时必须同时改成 png，否则拿到的是一张「透明的黑影」；
 /// - `background` 只允许出现在「编辑 + 恰好一张参考图」的请求里 ——
 ///   生成端带上它上游直接 400（`transparent background requires exactly one input image`）。
+/// 返回 (body 片段, 实际下发的格式)。第二个值是给响应校验用的：
+/// 要了透明背景时我们发的是 png，再拿用户请求的 jpeg 去校验，会把「上游其实没错」判成失败。
 fn seedream_output_body(
-    capability: &ModelCapability,
     extras: &serde_json::Map<String, Value>,
     requested: Option<OutputFormat>,
     allow_background: bool,
-) -> Result<Value, ApiError> {
+) -> Result<(Value, OutputFormat), ApiError> {
     let transparent = extras
         .get("background")
         .and_then(Value::as_str)
         .is_some_and(|value| value.eq_ignore_ascii_case("transparent"));
-    let output_format = if transparent {
-        "png".to_owned()
+    let format = if transparent {
+        OutputFormat::Png
     } else {
         match requested {
-            None => "jpeg".to_owned(),
-            Some(OutputFormat::Png) => "png".to_owned(),
-            Some(OutputFormat::Jpeg) => "jpeg".to_owned(),
+            None => OutputFormat::Jpeg,
+            Some(OutputFormat::Png) => OutputFormat::Png,
+            Some(OutputFormat::Jpeg) => OutputFormat::Jpeg,
             Some(other) => {
                 return Err(unsupported(format!(
                     "Seedream 只支持 png/jpeg 输出，收到 {}",
@@ -777,7 +779,7 @@ fn seedream_output_body(
             }
         }
     };
-    let mut body = json!({ "output_format": output_format });
+    let mut body = json!({ "output_format": format.as_str() });
     if transparent && allow_background {
         body["background"] = json!("transparent");
     }
@@ -788,8 +790,7 @@ fn seedream_output_body(
         }
         body[key] = value.clone();
     }
-    let _ = capability;
-    Ok(body)
+    Ok((body, format))
 }
 
 fn seedream_extras(
@@ -815,8 +816,7 @@ async fn generate_seedream(
     }
     let extras = seedream_extras(&context.capability, request.extra_body.as_ref())?;
     let mut body = json!({ "model": context.model, "prompt": request.prompt, "size": size });
-    let output = seedream_output_body(
-        &context.capability,
+    let (output, format) = seedream_output_body(
         &extras,
         request.output_format,
         // 生成端永远不给 background：Ark 对「无输入图 + transparent」是直接 400。
@@ -830,7 +830,9 @@ async fn generate_seedream(
     // 要 base64 而不是 url：Ark 把 url 放在自己的对象存储域名上，
     // 多一次跨源下载只会多一个失败点。编辑端本来就用 b64（lib/index.js:8225）。
     body["response_format"] = json!("b64_json");
-    post_seedream(body, context, expected_format(request.output_format)).await
+    // format 只用于挑 wire 上的 output_format，不用于校验返回字节（见 post_seedream）
+    let _ = format;
+    post_seedream(body, context).await
 }
 
 async fn edit_seedream(
@@ -856,8 +858,7 @@ async fn edit_seedream(
         "image": images,
         "size": size,
     });
-    let output = seedream_output_body(
-        &context.capability,
+    let (output, format) = seedream_output_body(
         &extras,
         metadata.output_format,
         // 透明背景只在「恰好一张参考图」时合法，多图带上去整条请求会被拒。
@@ -869,15 +870,19 @@ async fn edit_seedream(
         }
     }
     body["response_format"] = json!("b64_json");
-    post_seedream(body, context, expected_format(metadata.output_format)).await
+    // format 只用于挑 wire 上的 output_format，不用于校验返回字节（见 post_seedream）
+    let _ = format;
+    post_seedream(body, context).await
 }
 
+/// 不按 output_format 校验返回字节：Ark 把它当「请求」而不是承诺，
+/// 透明背景等场景它会回 png。拿它硬校验会把「上游其实没错」判成失败。
+/// 仍然走 validate_provider_image —— 可解码、尺寸合法、不超过 64 MiB。
 async fn post_seedream(
     body: Value,
     context: &ImageProviderContext,
-    format: Option<OutputFormat>,
 ) -> Result<GeneratedImage, ApiError> {
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(provider_endpoint(&context.base_url, "generations"))
         .bearer_auth(&context.api_key)
@@ -885,7 +890,7 @@ async fn post_seedream(
         .send()
         .await
         .map_err(|_| crate::provider_unreachable())?;
-    read_provider_image_with(response, &client, &context.base_url, format, None, true).await
+    read_provider_image_with(response, &client, &context.base_url, None, None, true).await
 }
 
 // ────────────────────────────── 智谱 ──────────────────────────────
@@ -925,7 +930,7 @@ async fn generate_zhipu(
         context.capability.extra_body.as_ref(),
         request.extra_body.as_ref(),
     )?;
-    let client = image_http_client()?;
+    let client = image_http_client(context.timeout_ms)?;
     let response = client
         .post(provider_endpoint(&context.base_url, "generations"))
         .bearer_auth(&context.api_key)
@@ -942,4 +947,1111 @@ async fn generate_zhipu(
         true,
     )
     .await
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+
+    /// 一个只会按脚本回答的 HTTP 服务：每次 accept 取一条脚本答复。
+    /// 用它断言「请求体长什么样」，不去真打 API —— 形状错了才是要防的错。
+    fn spawn_mock(replies: Vec<(u16, Vec<u8>)>) -> (String, JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_request(&mut stream));
+                let headers = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            requests
+        });
+        (format!("http://{address}/v1"), task)
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            let Some(header_end) = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|index| index + 4)
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if request.len() >= header_end + length {
+                break;
+            }
+        }
+        request
+    }
+
+    fn request_line(request: &[u8]) -> String {
+        String::from_utf8_lossy(request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn headers_of(request: &[u8]) -> String {
+        let text = String::from_utf8_lossy(request);
+        match text.find("\r\n\r\n") {
+            Some(index) => text[..index].to_ascii_lowercase(),
+            None => text.to_ascii_lowercase(),
+        }
+    }
+
+    fn body_of(request: &[u8]) -> Value {
+        let text = String::from_utf8_lossy(request);
+        let start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
+        serde_json::from_str(&text[start..]).unwrap()
+    }
+
+    fn png() -> Vec<u8> {
+        let image = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    fn openai_shape_response() -> Vec<u8> {
+        json!({"data": [{"b64_json": BASE64.encode(png())}]})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn context(provider: Provider, base_url: String, capability: ModelCapability) -> ImageProviderContext {
+        ImageProviderContext {
+            provider,
+            model: "test-model".into(),
+            base_url: reqwest::Url::parse(&base_url).unwrap(),
+            capability,
+            api_key: "test-key".into(),
+            // 云端通道的默认档（image_gen_config 的 image_timeout_ms）；
+            // 适配器测试不关心超时，但结构体字段必须给值。
+            timeout_ms: 150_000,
+        }
+    }
+
+    fn capability_with(table: &[(&str, &str, &str)]) -> ModelCapability {
+        let mut size_table: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (ratio, tier, size) in table {
+            size_table
+                .entry((*ratio).to_owned())
+                .or_default()
+                .insert((*tier).to_owned(), (*size).to_owned());
+        }
+        ModelCapability {
+            sizes: Vec::new(),
+            size_table,
+            supports_custom_size: false,
+            qualities: Vec::new(),
+            output_formats: Vec::new(),
+            gif_support: false,
+            edit_support: true,
+            edit_format: None,
+            extra_body: None,
+        }
+    }
+
+    fn generate_request(size: &str, quality: Option<&str>) -> ImageGenerateRequest {
+        ImageGenerateRequest {
+            profile_id: "p".into(),
+            model: Some("test-model".into()),
+            prompt: "画一只猫".into(),
+            size: size.into(),
+            quality: quality.map(str::to_owned),
+            output_format: None,
+            frame_count: None,
+            frame_duration_ms: None,
+            extra_body: None,
+            request_id: None,
+            count: None,
+        }
+    }
+
+    fn edit_request(size: Option<&str>, quality: Option<&str>, images: usize) -> ImageEditRequest {
+        ImageEditRequest {
+            metadata: studio_api::ImageEditMetadata {
+                profile_id: "p".into(),
+                model: Some("test-model".into()),
+                prompt: "把背景换成海边".into(),
+                size: size.map(str::to_owned),
+                quality: quality.map(str::to_owned),
+                output_format: None,
+                extra_body: None,
+                request_id: None,
+            },
+            images: (0..images)
+                .map(|_| ImageInput {
+                    filename: "ref.png".into(),
+                    media_type: "image/png".into(),
+                    bytes: png(),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn google_generation_posts_interactions_with_api_key_header_and_ratio() {
+        let (base_url, server) = spawn_mock(vec![(
+            200,
+            json!({"output_image": {"data": BASE64.encode(png()), "mime_type": "image/png"}})
+                .to_string()
+                .into_bytes(),
+        )]);
+        let context = context(
+            Provider::Google,
+            base_url,
+            capability_with(&[("3:2", "2K", "2496x1664")]),
+        );
+        let image = generate(
+            Provider::Google,
+            &generate_request("3:2", Some("2K")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        // 端点、鉴权头：这两条错了要么 404、要么 401
+        assert!(request_line(&request).contains("post /v1/interactions "));
+        assert!(headers_of(&request).contains("x-goog-api-key: test-key"));
+        assert!(!headers_of(&request).contains("authorization:"));
+        // body 的三个关键字段
+        let body = body_of(&request);
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["input"], "画一只猫");
+        assert_eq!(body["response_format"]["type"], "image");
+        assert_eq!(body["response_format"]["aspect_ratio"], "3:2");
+        assert_eq!(body["response_format"]["image_size"], "2K");
+        assert_eq!(image.1, "image/png");
+    }
+
+    #[tokio::test]
+    async fn google_edit_labels_multi_reference_images() {
+        let (base_url, server) = spawn_mock(vec![(
+            200,
+            json!({"steps": [{"type": "model_output", "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "image", "data": BASE64.encode(png()), "mime_type": "image/png"}
+            ]}]})
+            .to_string()
+            .into_bytes(),
+        )]);
+        let context = context(Provider::Google, base_url, capability_with(&[]));
+        edit(Provider::Google, &edit_request(Some("1:1"), None, 2), &context)
+            .await
+            .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        let body = body_of(&request);
+        let blocks = body["input"].as_array().unwrap();
+        // 多图时必须带「图 N (Image N):」前缀，模型才知道「第二张」指谁
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "图 1 (Image 1):");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[2]["text"], "图 2 (Image 2):");
+        assert_eq!(blocks[4]["type"], "text");
+        assert_eq!(body["response_format"]["aspect_ratio"], "1:1");
+    }
+
+    #[tokio::test]
+    async fn dashscope_generation_uses_star_size_and_messages() {
+        let (base_url, server) = spawn_mock(vec![(
+            500,
+            b"{}".to_vec(),
+        )]);
+        let context = context(
+            Provider::DashScope,
+            base_url,
+            capability_with(&[("3:2", "standard", "1536x1024")]),
+        );
+        let error = generate(
+            Provider::DashScope,
+            &generate_request("3:2", None),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::UpstreamError);
+        let request = server.join().unwrap().pop().unwrap();
+        assert!(request_line(&request)
+            .contains("post /v1/services/aigc/multimodal-generation/generation "));
+        assert!(headers_of(&request).contains("authorization: bearer test-key"));
+        let body = body_of(&request);
+        assert_eq!(body["input"]["messages"][0]["role"], "user");
+        assert_eq!(body["input"]["messages"][0]["content"][0]["text"], "画一只猫");
+        // 星号，不是 x —— 写 x 上游会当成无法解析的尺寸
+        assert_eq!(body["parameters"]["size"], "1536*1024");
+        assert!(body["parameters"].get("prompt_extend").is_none());
+    }
+
+    #[tokio::test]
+    async fn dashscope_edit_sets_prompt_extend_and_rejects_a_fourth_image() {
+        let (base_url, server) = spawn_mock(vec![(500, b"{}".to_vec())]);
+        let context = context(
+            Provider::DashScope,
+            base_url.clone(),
+            capability_with(&[("1:1", "standard", "1024x1024")]),
+        );
+        let _ = edit(
+            Provider::DashScope,
+            &edit_request(None, None, 2),
+            &context,
+        )
+        .await;
+        let request = server.join().unwrap().pop().unwrap();
+        let body = body_of(&request);
+        // 编辑必须开 prompt_extend，否则「换背景」这类指令会几乎不生效
+        assert_eq!(body["parameters"]["prompt_extend"], true);
+        // 参考图块就是 {image: data-url}，没有 type 字段（lib/index.js:7284）
+        assert!(body["input"]["messages"][0]["content"][0]["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(
+            body["input"]["messages"][0]["content"][2]["text"],
+            "把背景换成海边"
+        );
+
+        let too_many = edit(
+            Provider::DashScope,
+            &edit_request(None, None, 4),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(too_many.code, ApiErrorCode::UnsupportedCapability);
+        assert!(too_many.message.contains("最多 3 张"));
+    }
+
+    #[tokio::test]
+    async fn xai_generation_omits_size_and_sends_lowercase_resolution() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(Provider::Xai, base_url, capability_with(&[]));
+        generate(
+            Provider::Xai,
+            &generate_request("16:9", Some("2K")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        assert!(request_line(&request).contains("post /v1/images/generations "));
+        let body = body_of(&request);
+        // xAI 没有 size：带上它上游直接拒
+        assert!(body.get("size").is_none());
+        assert_eq!(body["aspect_ratio"], "16:9");
+        assert_eq!(body["resolution"], "2k");
+    }
+
+    #[tokio::test]
+    async fn xai_pixel_size_is_reduced_by_gcd_and_foreign_ratios_are_rejected() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(Provider::Xai, base_url, capability_with(&[]));
+        generate(
+            Provider::Xai,
+            &generate_request("1536x1024", Some("1k")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        assert_eq!(body_of(&request)["aspect_ratio"], "3:2");
+
+        // 1000x999 还原成 1000:999，不是 xAI 支持的比例 —— 不能四舍五入成 1:1
+        let error = generate(
+            Provider::Xai,
+            &generate_request("1000x999", None),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::UnsupportedCapability);
+        assert!(error.message.contains("1000:999"));
+    }
+
+    #[tokio::test]
+    async fn seedream_generation_never_sends_background_and_posts_to_generations() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let mut capability = capability_with(&[("1:1", "2K", "2048x2048")]);
+        capability.extra_body = Some(json!({"background": "transparent", "watermark": false}));
+        let context = context(Provider::Seedream, base_url, capability);
+        generate(
+            Provider::Seedream,
+            &generate_request("1:1", Some("2K")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        let body = body_of(&request);
+        assert_eq!(body["size"], "2048x2048");
+        // 生成端带 background 上游必 400 —— 这条是硬约束
+        assert!(body.get("background").is_none());
+        // 配置了 transparent 就必须改 png：jpeg 会丢掉 alpha
+        assert_eq!(body["output_format"], "png");
+        assert_eq!(body["watermark"], false);
+        assert_eq!(body["response_format"], "b64_json");
+        assert!(request_line(&request).contains("post /v1/images/generations "));
+    }
+
+    #[tokio::test]
+    async fn seedream_edit_posts_to_generations_and_only_single_image_keeps_background() {
+        let (base_url, server) = spawn_mock(vec![
+            (200, openai_shape_response()),
+            (200, openai_shape_response()),
+        ]);
+        let mut capability = capability_with(&[("1:1", "2K", "2048x2048")]);
+        capability.extra_body = Some(json!({"background": "transparent"}));
+        let context = context(Provider::Seedream, base_url, capability);
+
+        edit(
+            Provider::Seedream,
+            &edit_request(None, None, 1),
+            &context,
+        )
+        .await
+        .unwrap();
+        edit(
+            Provider::Seedream,
+            &edit_request(None, None, 2),
+            &context,
+        )
+        .await
+        .unwrap();
+        let requests = server.join().unwrap();
+        let single = body_of(&requests[0]);
+        let multi = body_of(&requests[1]);
+        // 没有 edits 端点：编辑也打 generations
+        assert!(request_line(&requests[0]).contains("post /v1/images/generations "));
+        assert!(single["image"].is_array());
+        assert_eq!(single["background"], "transparent");
+        assert_eq!(single["output_format"], "png");
+        // 多图时 background 必须去掉，否则整条请求被拒
+        assert!(multi.get("background").is_none());
+        assert_eq!(multi["image"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn seedream_auto_size_sends_the_tier_label_instead_of_guessing_pixels() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(
+            Provider::Seedream,
+            base_url,
+            capability_with(&[("1:1", "2K", "2048x2048")]),
+        );
+        generate(
+            Provider::Seedream,
+            &generate_request("auto", Some("4K")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        // auto 时发档位标签本身；替用户挑一个像素等于改了他的尺寸
+        assert_eq!(body_of(&request)["size"], "4K");
+    }
+
+    #[tokio::test]
+    async fn zhipu_generation_sends_hd_quality_and_pixel_size() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(
+            Provider::Zhipu,
+            base_url,
+            capability_with(&[("16:9", "hd", "1728x960")]),
+        );
+        generate(
+            Provider::Zhipu,
+            &generate_request("16:9", Some("hd")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        let body = body_of(&request);
+        assert!(request_line(&request).contains("post /v1/images/generations "));
+        assert_eq!(body["size"], "1728x960");
+        assert_eq!(body["quality"], "hd");
+    }
+
+    #[test]
+    fn builtin_tables_cover_every_advertised_ratio_and_never_round_up() {
+        let seedream = builtin_size_table(Provider::Seedream);
+        assert_eq!(seedream["1:1"]["2K"], "2048x2048");
+        // 1K 已被官方移除：请求 1K 必须求不出值（求出来就是往上取，等于多花钱）
+        assert_eq!(size_for_in(&seedream, "1:1", "1K"), None);
+        let dashscope = builtin_size_table(Provider::DashScope);
+        assert_eq!(dashscope["16:9"]["standard"], "1664x928");
+        let zhipu = builtin_size_table(Provider::Zhipu);
+        assert_eq!(zhipu["9:16"]["hd"], "960x1728");
+    }
+
+    #[test]
+    fn profile_size_table_overrides_the_builtin_one() {
+        let capability = capability_with(&[("1:1", "2K", "1024x1024")]);
+        let table = effective_table(&capability, Provider::Seedream);
+        assert_eq!(table["1:1"]["2K"], "1024x1024");
+        assert_eq!(table.len(), 1);
+        // 没配表时退回内置官方表，而不是报「没有尺寸」
+        let empty = capability_with(&[]);
+        assert!(effective_table(&empty, Provider::Seedream).contains_key("21:9"));
+    }
+
+    // ───────── 以下为补测：五家请求体形状 + 尺寸解析语义 ─────────
+
+    fn google_reply() -> Vec<u8> {
+        json!({"output_image": {"data": BASE64.encode(png()), "mime_type": "image/png"}})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn google_endpoint_keeps_the_api_version_and_never_targets_an_images_path() {
+        let (base_url, server) = spawn_mock(vec![(200, google_reply()), (200, google_reply())]);
+        // 第一种：用户只填到 .../v1beta；第二种：用户把整条 .../v1beta/interactions 都填了
+        let short = context(
+            Provider::Google,
+            base_url.replacen("/v1", "/v1beta", 1),
+            capability_with(&[]),
+        );
+        generate(Provider::Google, &generate_request("1:1", None), &short)
+            .await
+            .unwrap();
+        let full = context(
+            Provider::Google,
+            base_url.replacen("/v1", "/v1beta/interactions", 1),
+            capability_with(&[]),
+        );
+        generate(Provider::Google, &generate_request("1:1", None), &full)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        let short_line = request_line(&requests[0]);
+        let full_line = request_line(&requests[1]);
+        assert!(
+            short_line.contains("post /v1beta/interactions "),
+            "Google 端点应是 .../v1beta/interactions，实际请求行 = {short_line}"
+        );
+        assert!(
+            !short_line.contains("/images/"),
+            "Google 不走 images/* 端点，实际请求行 = {short_line}"
+        );
+        assert!(
+            full_line.contains("post /v1beta/interactions "),
+            "已经带 /interactions 的 base 不该再被拼接一次，实际请求行 = {full_line}"
+        );
+        assert!(
+            !full_line.contains("/interactions/interactions"),
+            "重复拼接 /interactions 会让上游 404，实际请求行 = {full_line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_response_format_carries_ratio_and_image_size_but_no_size_field() {
+        let (base_url, server) = spawn_mock(vec![(200, google_reply())]);
+        let context = context(Provider::Google, base_url, capability_with(&[]));
+        generate(
+            Provider::Google,
+            &generate_request("16:9", Some("1k")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let body = body_of(&server.join().unwrap().pop().unwrap());
+        assert!(
+            body.get("size").is_none(),
+            "Google 只认 response_format.image_size，body 顶层不该出现 size，实际 body = {body}"
+        );
+        assert_eq!(
+            body["response_format"]["aspect_ratio"], "16:9",
+            "aspect_ratio 应原样下发 16:9，实际 = {}",
+            body["response_format"]["aspect_ratio"]
+        );
+        assert_eq!(
+            body["response_format"]["image_size"], "1K",
+            "image_size 应被规整成大写 1K（小写 k 上游不认），实际 = {}",
+            body["response_format"]["image_size"]
+        );
+        assert_eq!(
+            body["response_format"]["mime_type"], "image/jpeg",
+            "没指定输出格式时应按上游默认 jpeg 要，实际 = {}",
+            body["response_format"]["mime_type"]
+        );
+    }
+
+    #[tokio::test]
+    async fn google_pixel_size_is_converted_into_an_aspect_ratio() {
+        let (base_url, server) = spawn_mock(vec![(200, google_reply()), (200, google_reply())]);
+        let context = context(Provider::Google, base_url, capability_with(&[]));
+        for size in ["1024x1024", "1920x1080"] {
+            generate(Provider::Google, &generate_request(size, None), &context)
+                .await
+                .unwrap();
+        }
+        let requests = server.join().unwrap();
+        let square = body_of(&requests[0])["response_format"]["aspect_ratio"].clone();
+        let wide = body_of(&requests[1])["response_format"]["aspect_ratio"].clone();
+        assert_eq!(
+            square, "1:1",
+            "1024x1024 应约成 1:1，实际 = {square}"
+        );
+        assert_eq!(
+            wide, "16:9",
+            "1920x1080 应约成 16:9（gcd 相除，不四舍五入），实际 = {wide}"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_refuses_ratios_outside_its_ten_step_whitelist() {
+        let (base_url, server) = spawn_mock(vec![]);
+        let context = context(Provider::Google, base_url, capability_with(&[]));
+        let error = generate(Provider::Google, &generate_request("7:3", None), &context)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            ApiErrorCode::UnsupportedCapability,
+            "7:3 不在 Google 的 10 档比例里，应报 UnsupportedCapability，实际消息 = {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("7:3"),
+            "错误里要点名被拒的比例，实际 = {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("21:9"),
+            "错误里要列出可选比例，实际 = {}",
+            error.message
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dashscope_pixel_size_is_sent_with_a_star_separator() {
+        let (base_url, server) = spawn_mock(vec![(500, b"{}".to_vec())]);
+        let context = context(Provider::DashScope, base_url, capability_with(&[]));
+        let _ = generate(
+            Provider::DashScope,
+            &generate_request("1024x1024", None),
+            &context,
+        )
+        .await;
+        let body = body_of(&server.join().unwrap().pop().unwrap());
+        let size = body["parameters"]["size"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(
+            size, "1024*1024",
+            "DashScope 尺寸形态是 WIDTH*HEIGHT（星号），写成 x 上游当成无法解析，实际 = {size}"
+        );
+        assert!(
+            !size.contains('x'),
+            "尺寸里不该出现 x 分隔符，实际 = {size}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashscope_edit_pairs_every_reference_image_with_the_prompt() {
+        let (base_url, server) = spawn_mock(vec![(500, b"{}".to_vec())]);
+        let context = context(
+            Provider::DashScope,
+            base_url,
+            capability_with(&[("1:1", "standard", "1024x1024")]),
+        );
+        let _ = edit(Provider::DashScope, &edit_request(None, None, 3), &context).await;
+        let body = body_of(&server.join().unwrap().pop().unwrap());
+        let content = body["input"]["messages"][0]["content"]
+            .as_array()
+            .expect("DashScope messages[0].content 必须是数组");
+        assert_eq!(
+            content.len(),
+            4,
+            "3 张参考图 + 1 句提示词应得到 4 个 content 块，实际 {} 个",
+            content.len()
+        );
+        for (index, block) in content.iter().take(3).enumerate() {
+            let image = block.get("image").and_then(Value::as_str).unwrap_or_default();
+            assert!(
+                image.starts_with("data:image/png;base64,"),
+                "第 {} 个块应是参考图的 data-url，实际 = {block}",
+                index + 1
+            );
+            assert_eq!(
+                block.as_object().map(|object| object.len()),
+                Some(1),
+                "参考图块只该有 image 一个键，实际 = {block}"
+            );
+        }
+        assert_eq!(
+            content[3]["text"], "把背景换成海边",
+            "最后一块必须是提示词文本，实际 = {}",
+            content[3]["text"]
+        );
+        assert_eq!(
+            body["parameters"]["prompt_extend"], true,
+            "编辑必须开 prompt_extend，实际 = {}",
+            body["parameters"]["prompt_extend"]
+        );
+        assert_eq!(
+            body["parameters"]["size"], "1024*1024",
+            "编辑同样要带尺寸，实际 = {}",
+            body["parameters"]["size"]
+        );
+    }
+
+    #[tokio::test]
+    async fn xai_edit_posts_json_references_instead_of_multipart() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(Provider::Xai, base_url, capability_with(&[]));
+        edit(Provider::Xai, &edit_request(Some("1:1"), Some("1K"), 1), &context)
+            .await
+            .unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        let line = request_line(&request);
+        let headers = headers_of(&request);
+        assert!(
+            line.contains("post /v1/images/edits "),
+            "xAI 编辑打 /images/edits，实际请求行 = {line}"
+        );
+        assert!(
+            headers.contains("content-type: application/json"),
+            "xAI 编辑走 JSON，content-type 应是 application/json，实际请求头 = {headers}"
+        );
+        assert!(
+            !headers.contains("multipart/form-data"),
+            "xAI 编辑不该发 multipart，实际请求头 = {headers}"
+        );
+        let body = body_of(&request);
+        assert!(
+            body.get("size").is_none(),
+            "xAI 没有 size 字段，带上它上游直接拒，实际 body = {body}"
+        );
+        assert_eq!(
+            body["aspect_ratio"], "1:1",
+            "显式档位要下发 aspect_ratio，实际 = {}",
+            body["aspect_ratio"]
+        );
+        assert_eq!(
+            body["resolution"], "1k",
+            "resolution 必须是小写 1k，大写上游不认，实际 = {}",
+            body["resolution"]
+        );
+        assert_eq!(
+            body["image"]["type"], "image_url",
+            "单图参考应放在 image 里且 type 为 image_url，实际 = {}",
+            body["image"]
+        );
+        let url = body["image"]["url"].as_str().unwrap_or_default();
+        assert!(
+            url.starts_with("data:image/png;base64,"),
+            "参考图应内联成 data-url，实际 = {url}"
+        );
+        assert!(
+            body.get("images").is_none(),
+            "单图时不该出现复数 images，实际 body = {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn xai_edit_switches_to_an_images_array_when_several_references_are_given() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(Provider::Xai, base_url, capability_with(&[]));
+        edit(Provider::Xai, &edit_request(Some("1:1"), None, 3), &context)
+            .await
+            .unwrap();
+        let body = body_of(&server.join().unwrap().pop().unwrap());
+        let images = body["images"]
+            .as_array()
+            .expect("多图时 xAI 应发 images 数组");
+        assert_eq!(
+            images.len(),
+            3,
+            "3 张参考图应得到 3 个 images 元素，实际 {} 个",
+            images.len()
+        );
+        assert!(
+            body.get("image").is_none(),
+            "多图时不该再带单数 image，实际 body = {body}"
+        );
+        assert!(
+            body.get("resolution").is_none(),
+            "没填清晰度时不该发 resolution（省略=上游默认），实际 body = {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn seedream_output_format_defaults_to_jpeg_when_nothing_is_configured() {
+        let (base_url, server) = spawn_mock(vec![(200, openai_shape_response())]);
+        let context = context(
+            Provider::Seedream,
+            base_url,
+            capability_with(&[("1:1", "2K", "2048x2048")]),
+        );
+        generate(
+            Provider::Seedream,
+            &generate_request("1:1", Some("2K")),
+            &context,
+        )
+        .await
+        .unwrap();
+        let body = body_of(&server.join().unwrap().pop().unwrap());
+        assert_eq!(
+            body["output_format"], "jpeg",
+            "没配 transparent、也没指定格式时，output_format 默认 jpeg（上游默认），实际 = {}",
+            body["output_format"]
+        );
+        assert!(
+            body.get("background").is_none(),
+            "生成端永远不带 background，实际 body = {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn seedream_transparent_background_overrides_an_explicit_jpeg_request() {
+        let (base_url, server) = spawn_mock(vec![
+            (200, openai_shape_response()),
+            (200, openai_shape_response()),
+        ]);
+        let mut capability = capability_with(&[("1:1", "2K", "2048x2048")]);
+        capability.extra_body = Some(json!({"background": "transparent"}));
+        let context = context(Provider::Seedream, base_url, capability);
+
+        let mut generate_call = generate_request("1:1", Some("2K"));
+        generate_call.output_format = Some(OutputFormat::Jpeg);
+        generate(Provider::Seedream, &generate_call, &context).await.unwrap();
+
+        let mut edit_call = edit_request(None, None, 1);
+        edit_call.metadata.output_format = Some(OutputFormat::Jpeg);
+        edit(Provider::Seedream, &edit_call, &context).await.unwrap();
+
+        let requests = server.join().unwrap();
+        let generated = body_of(&requests[0]);
+        let edited = body_of(&requests[1]);
+        assert_eq!(
+            generated["output_format"], "png",
+            "要透明背景时即使请求 jpeg 也必须改 png，否则 alpha 被丢掉、拿到透明黑影，实际 = {}",
+            generated["output_format"]
+        );
+        assert!(
+            generated.get("background").is_none(),
+            "生成端带 background 上游必 400，实际 body = {generated}"
+        );
+        assert_eq!(
+            edited["output_format"], "png",
+            "编辑端同样要跟着 transparent 改成 png，实际 = {}",
+            edited["output_format"]
+        );
+        assert_eq!(
+            edited["background"], "transparent",
+            "编辑且恰好一张参考图时才带 background，实际 = {}",
+            edited["background"]
+        );
+    }
+
+    #[tokio::test]
+    async fn zhipu_always_sends_hd_quality_whatever_tier_was_asked_for() {
+        let (base_url, server) = spawn_mock(vec![
+            (200, openai_shape_response()),
+            (200, openai_shape_response()),
+        ]);
+        let context = context(
+            Provider::Zhipu,
+            base_url,
+            capability_with(&[("16:9", "hd", "1728x960")]),
+        );
+        generate(
+            Provider::Zhipu,
+            &generate_request("16:9", Some("standard")),
+            &context,
+        )
+        .await
+        .unwrap();
+        generate(Provider::Zhipu, &generate_request("16:9", None), &context)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        for index in 0..2 {
+            let body = body_of(&requests[index]);
+            assert_eq!(
+                body["quality"], "hd",
+                "智谱只有 hd 一档，第 {} 次请求实际 quality = {}",
+                index + 1,
+                body["quality"]
+            );
+            let size = body["size"].as_str().unwrap_or_default();
+            assert_eq!(
+                size.split('x').count(),
+                2,
+                "智谱尺寸必须是 WIDTHxHEIGHT，实际 = {size}"
+            );
+        }
+        assert_eq!(
+            body_of(&requests[0])["size"], "1728x960",
+            "16:9 + hd 应求到表里的 1728x960，实际 = {}",
+            body_of(&requests[0])["size"]
+        );
+    }
+
+    #[tokio::test]
+    async fn zhipu_edit_is_refused_before_any_request_is_sent() {
+        let (base_url, server) = spawn_mock(vec![]);
+        let context = context(Provider::Zhipu, base_url, capability_with(&[]));
+        let error = edit(Provider::Zhipu, &edit_request(None, None, 1), &context)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            ApiErrorCode::UnsupportedCapability,
+            "智谱没有编辑端点，应报 UnsupportedCapability，实际消息 = {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("没有图像编辑能力"),
+            "错误要说清是「没有这个能力」而不是别的，实际 = {}",
+            error.message
+        );
+        // 没有脚本答复：真发了请求这条 join 会一直等在 accept 上
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_size_request_tells_auto_ratio_and_pixels_apart() {
+        assert!(
+            matches!(parse_size_request("").unwrap(), SizeRequest::Auto),
+            "空串应视为 auto"
+        );
+        assert!(
+            matches!(parse_size_request("auto").unwrap(), SizeRequest::Auto),
+            "auto 字面量应视为 auto"
+        );
+        assert!(
+            matches!(parse_size_request("AUTO").unwrap(), SizeRequest::Auto),
+            "auto 不分大小写"
+        );
+        assert!(
+            matches!(parse_size_request("   ").unwrap(), SizeRequest::Auto),
+            "纯空白应视为 auto"
+        );
+        match parse_size_request(" 16:9 ").unwrap() {
+            SizeRequest::Ratio(ratio) => {
+                assert_eq!(ratio, "16:9", "比例应去掉首尾空格再下发，实际 = {ratio}")
+            }
+            _ => panic!("16:9 应解析成比例"),
+        }
+        match parse_size_request("1024x1024").unwrap() {
+            SizeRequest::Pixels(width, height) => assert_eq!(
+                (width, height),
+                (1024, 1024),
+                "像素尺寸应解析成 (1024, 1024)，实际 = ({width}, {height})"
+            ),
+            _ => panic!("1024x1024 应解析成像素尺寸"),
+        }
+        // 星号是 DashScope 的下发形态，不是用户输入形态 —— 输入直接报错，不要猜
+        let starred = match parse_size_request("1024*1024") {
+            Ok(_) => panic!("1024*1024 不是合法尺寸，应报错而不是当成像素尺寸"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            starred.code,
+            ApiErrorCode::InvalidRequest,
+            "1024*1024 不是合法输入，应报 InvalidRequest，实际消息 = {}",
+            starred.message
+        );
+        let zero = match parse_size_request("0x100") {
+            Ok(_) => panic!("0x100 含 0 边，应报错"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            zero.code,
+            ApiErrorCode::InvalidRequest,
+            "0 宽不是合法尺寸，应报 InvalidRequest，实际消息 = {}",
+            zero.message
+        );
+    }
+
+    #[test]
+    fn lookup_size_never_rounds_up_to_a_higher_tier() {
+        // 任务点名的例子：表里只有 1K 与 4K，请求 2K
+        let sparse = capability_with(&[
+            ("1:1", "1K", "1024x1024"),
+            ("1:1", "4K", "4096x4096"),
+        ])
+        .size_table;
+        assert_eq!(
+            lookup_size(&sparse, "1:1", "2K").unwrap(),
+            "1024x1024",
+            "请求 2K 而表里只有 1K/4K 时必须降到 1K，绝不能升到 4K（猜高一档 = 悄悄多花钱）"
+        );
+
+        let dense = capability_with(&[
+            ("1:1", "2K", "2048x2048"),
+            ("1:1", "4K", "4096x4096"),
+        ])
+        .size_table;
+        assert_eq!(
+            lookup_size(&dense, "1:1", "3K").unwrap(),
+            "2048x2048",
+            "表里没有 3K 时应取不超过 3K 的最大档 2K，实际不是 2K"
+        );
+        assert_eq!(
+            lookup_size(&dense, "1:1", "4K").unwrap(),
+            "4096x4096",
+            "恰好请求 4K 时应命中 4K，实际不是 4K"
+        );
+        assert_eq!(
+            lookup_size(&dense, "1:1", "2K").unwrap(),
+            "2048x2048",
+            "恰好请求 2K 时应命中 2K，实际不是 2K"
+        );
+
+        // 所有档位都高于请求档位 → 报错，绝不静默抬高
+        let too_high = lookup_size(&dense, "1:1", "1K").unwrap_err();
+        assert_eq!(
+            too_high.code,
+            ApiErrorCode::UnsupportedCapability,
+            "1K 低于表里所有档位时应报 UnsupportedCapability，实际消息 = {}",
+            too_high.message
+        );
+        assert!(
+            too_high.message.contains("1K")
+                && too_high.message.contains("2K")
+                && too_high.message.contains("4K"),
+            "错误要同时点出请求档位与可用档位，实际 = {}",
+            too_high.message
+        );
+
+        // 比例本身不存在 → 报错，并列出可选比例
+        let missing = lookup_size(&dense, "16:9", "2K").unwrap_err();
+        assert_eq!(
+            missing.code,
+            ApiErrorCode::UnsupportedCapability,
+            "表里没有 16:9 时应报 UnsupportedCapability，实际消息 = {}",
+            missing.message
+        );
+        assert!(
+            missing.message.contains("16:9") && missing.message.contains("1:1"),
+            "错误要同时点出被拒比例与可选比例，实际 = {}",
+            missing.message
+        );
+    }
+
+    #[test]
+    fn lookup_size_falls_back_to_the_lowest_tier_for_unparseable_tier_names() {
+        // 数字档位的表里填了文字档位（老 profile 的 "standard"）：落到最低档，不报错
+        let numeric = capability_with(&[
+            ("1:1", "2K", "2048x2048"),
+            ("1:1", "4K", "4096x4096"),
+        ])
+        .size_table;
+        assert_eq!(
+            lookup_size(&numeric, "1:1", "standard").unwrap(),
+            "2048x2048",
+            "档位名解析不出数值时应落到该比例最低档 2K，实际不是 2K"
+        );
+
+        // 平表（每个比例只有一个尺寸）：按字面命中，否则取该比例唯一那档
+        let flat = capability_with(&[("1:1", "standard", "1024x1024")]).size_table;
+        assert_eq!(
+            lookup_size(&flat, "1:1", "standard").unwrap(),
+            "1024x1024",
+            "平表里按字面命中，实际不是 1024x1024"
+        );
+        assert_eq!(
+            lookup_size(&flat, "1:1", "hd").unwrap(),
+            "1024x1024",
+            "平表里没有该档位时应取该比例唯一那档，而不是报「清晰度不支持」"
+        );
+    }
+
+    #[test]
+    fn only_the_pixel_table_providers_have_builtin_size_tables() {
+        // Google / xAI 只发比例（+清晰度），根本没有像素表 —— 有表反而说明有人误加了一份
+        assert!(
+            builtin_size_table(Provider::Google).is_empty(),
+            "Google 只用 response_format.aspect_ratio + image_size，不该有内置像素表"
+        );
+        assert!(
+            builtin_size_table(Provider::Xai).is_empty(),
+            "xAI 只用 aspect_ratio + resolution，不该有内置像素表"
+        );
+
+        let seedream = builtin_size_table(Provider::Seedream);
+        assert_eq!(
+            seedream.len(),
+            8,
+            "Seedream 内置表应有 8 个比例，实际 = {:?}",
+            seedream.keys().collect::<Vec<_>>()
+        );
+        for (ratio, tiers) in &seedream {
+            assert_eq!(
+                tiers.len(),
+                3,
+                "Seedream {ratio} 应有 2K/3K/4K 三档，实际 = {:?}",
+                tiers.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                !tiers.contains_key("1K"),
+                "Seedream {ratio} 的 1K 档已被官方移除，表里不该有它（有它就会往上取）"
+            );
+        }
+
+        let dashscope = builtin_size_table(Provider::DashScope);
+        assert_eq!(
+            dashscope.len(),
+            7,
+            "DashScope 内置表应有 7 个比例，实际 = {:?}",
+            dashscope.keys().collect::<Vec<_>>()
+        );
+        for (ratio, tiers) in &dashscope {
+            assert_eq!(
+                tiers.keys().collect::<Vec<_>>(),
+                vec![&"standard".to_owned()],
+                "DashScope {ratio} 只有 standard 一档，实际 = {:?}",
+                tiers.keys().collect::<Vec<_>>()
+            );
+        }
+
+        let zhipu = builtin_size_table(Provider::Zhipu);
+        assert_eq!(
+            zhipu.len(),
+            7,
+            "智谱内置表应有 7 个比例，实际 = {:?}",
+            zhipu.keys().collect::<Vec<_>>()
+        );
+        for (ratio, tiers) in &zhipu {
+            assert_eq!(
+                tiers.len(),
+                1,
+                "智谱 {ratio} 只有 hd 一档，实际 = {:?}",
+                tiers.keys().collect::<Vec<_>>()
+            );
+        }
+    }
 }

@@ -462,7 +462,10 @@ pub fn size_for_in(
         .filter_map(|(name, size)| tier_rank(name).map(|rank| (rank, size.as_str())))
         .collect();
     if ranked.is_empty() {
-        return None;
+        // 档位名全是文字（DashScope 的 "standard"、智谱的 "hd"）：这不是分档表，
+        // 而是「每个比例只有一个尺寸」的平表。按字面命中，否则取该比例唯一那档 ——
+        // 直接返回 None 会让「配得上」的请求变成「这个清晰度不支持」。
+        return tiers.get(tier).cloned().or_else(|| tiers.values().next().cloned());
     }
     ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
     let wanted = tier_rank(tier).unwrap_or(ranked[0].0);
@@ -573,6 +576,15 @@ pub struct ArtifactRef {
     pub bytes: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// 同时写进工作区的绝对路径。未配置工作区或关掉了 saveToWorkspace 时不出现。
+    /// 与 dsh-image-gen 的 savedTo 同名同义（lib/index.js:29193）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_to: Option<String>,
+    /// 没写成工作区的原因（写成功时没有这个字段）。
+    /// 落工作区失败不该让整次生成失败 —— 用户要的是图，不是目录结构；
+    /// 但也不能装作写成功了，所以原因如实带回执。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -924,6 +936,20 @@ mod tests {
         assert_eq!(capability.size_for("1:1", "standard").as_deref(), Some("2048x2048"));
         // 表里没有的比例不能拿别的比例顶上
         assert_eq!(capability.size_for("3:2", "2K"), None);
+    }
+
+    /// DashScope 的 "standard"、智谱的 "hd" 不是数值档位：这类表是「每个比例一个尺寸」，
+    /// 不能因为档位名解析不出数值就当成「该清晰度不支持」—— 那会让配得上的请求发不出去。
+    #[test]
+    fn size_for_accepts_flat_tables_with_word_tier_names() {
+        let capability: ModelCapability = serde_json::from_value(json!({
+            "sizeTable": { "16:9": {"hd": "1728x960"} }
+        }))
+        .unwrap();
+        assert_eq!(capability.size_for("16:9", "hd").as_deref(), Some("1728x960"));
+        // 字面命中优先，没命中就取该比例唯一那档，绝不跨比例借值
+        assert_eq!(capability.size_for("16:9", "standard").as_deref(), Some("1728x960"));
+        assert_eq!(capability.size_for("9:16", "hd"), None);
     }
 }
 
