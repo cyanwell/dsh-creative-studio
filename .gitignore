@@ -28,3 +28,9 @@ node_modules/
 /dist/
 /apps/studio-server/apps/
 /apps/studio-desktop/Cargo.lock
+
+# 运行时预览与测试数据（本地跑起来才有的东西，不进版本库）
+/.preview-home/
+/preview-home/
+*.png
+!docs/**/*.png
