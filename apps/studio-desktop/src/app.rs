@@ -257,6 +257,13 @@ pub struct StudioApp {
     ///   于是第一次复查就自己清掉了，一次 health 都没发出去，界面永远停在未连接。
     ///   **用颜色表达状态，再拿颜色反推状态，就是这个下场。**
     core_connected: bool,
+    /// Core 从「没连上」变成「就绪」的那一刻要不要补拉首屏数据。
+    ///
+    /// 踩过：`refresh_all` 在启动时一口气发出 7 个请求，而那时 Core 可能还没起来 ——
+    /// 于是首屏永远是「暂时无法读取最近作品」，顶部却显示绿色「Core 已就绪」。
+    /// 用户看到的是两个互相矛盾的状态，只能自己去点刷新。
+    /// 这里在连上的那一刻**自动补一次**，省掉那一下。
+    pending_first_paint: bool,
     pairing_token: String,
     pairing_feedback: Option<&'static str>,
     credentials: Arc<VolatileCredentialStore>,
@@ -411,6 +418,7 @@ impl StudioApp {
             core_recheck_at: None,
             core_recheck_left: 0,
             core_connected: false,
+            pending_first_paint: false,
             api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
             pairing_feedback: None,
@@ -537,6 +545,24 @@ impl StudioApp {
         // 排下一次：即便这次还没起来，2 秒后还会再试。
         self.core_recheck_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         self.queue(Section::Home, "health", ApiCall::Health);
+    }
+
+    /// Core 刚就绪时，把首屏那几个请求补一遍。
+    ///
+    /// 只补「首屏要看的」，不是把 refresh_all 整个重跑 —— 视频项目、ComfyUI 状态
+    /// 那些不急，重跑反而让界面闪。
+    fn repaint_first_frame_if_pending(&mut self) {
+        if !self.pending_first_paint {
+            return;
+        }
+        self.pending_first_paint = false;
+        if self.gallery_items.is_empty() {
+            self.gallery_loading = true;
+            self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 });
+        }
+        if self.profiles.is_empty() {
+            self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
+        }
     }
 
     fn queue(&self, section: Section, label: &str, call: ApiCall) {
@@ -1145,6 +1171,10 @@ impl StudioApp {
                         self.core_state = "Core 已连接，但当前不可用".to_owned();
                         self.core_tone = ERR;
                     } else if let Some(ready) = data.get("ready").and_then(Value::as_bool) {
+                        // 从「没连上」到「就绪」：补拉首屏（只在真的变化时置位）。
+                        if ready && !self.core_connected {
+                            self.pending_first_paint = true;
+                        }
                         self.core_connected = ready;
                         self.core_state = if ready { "Core 已就绪" } else { "Core 未就绪" }.to_owned();
                         self.core_tone = if ready { OK } else { WARN };
@@ -1463,11 +1493,21 @@ impl StudioApp {
                         }
                     }
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(RichText::new("渠道凭据由 Core 管理。").small().color(MUTED));
-                    ui.label(RichText::new("不依赖 DSH 运行时").small().color(MUTED));
-                    ui.label(RichText::new(&self.font_status).small().color(if self.font_status.starts_with("未找到") { WARN } else { MUTED }));
-                });
+                // ★ 这里原来常年挂着三行字：加载了哪些中文字体、不依赖 DSH 运行时、
+                //   凭据由 Core 管理。那是我自己看了有用的信息，对用户是**噪音** ——
+                //   它让一个做完的软件看起来像还在调试。
+                //
+                //   现在只在**真的出问题**时说话（字体没找到，界面会显示成方框，
+                //   那时用户必须知道为什么）。其余情况留白。
+                if self.font_status.starts_with("未找到") {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.label(
+                            RichText::new("中文字体缺失，界面可能显示为方框")
+                                .small()
+                                .color(WARN),
+                        );
+                    });
+                }
             });
     }
 
@@ -1495,9 +1535,8 @@ impl StudioApp {
                                 ui.add_space(2.0);
                                 ui.label(RichText::new(self.selected.subtitle()).size(theme::text::CAPTION).color(FAINT));
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new("原生 Rust · eframe/egui").size(theme::text::MICRO).color(FAINT));
-                            });
+                            // 原来这里写着「原生 Rust · eframe/egui」——
+                            // 那是技术栈，不是用户需要知道的事。删掉。
                         });
                         ui.add_space(theme::space::L);
                         match self.selected {
@@ -1571,8 +1610,12 @@ impl StudioApp {
         // 没有作品时不要给一个巨大的空框 —— 那是首屏最大的一块"什么都没"，也是截图里最难看的部位。
         let has_works = !self.gallery_items.is_empty();
         // 空态时 hero 只做一条引导，不占首屏主角位置；有作品才展开成封面。
+        //
+        // ★ 高度从 0.42/520 收到 0.28/380：原来封面吃掉首屏一半，
+        //   底下那排缩略图只剩一条缝 —— 而缩略图恰恰是「还能看到别的作品」的唯一入口。
+        //   封面是橱窗，不是全部；留出呼吸和浏览的余地。
         let hero_height = if has_works {
-            (width * 0.42).clamp(340.0, 520.0)
+            (width * 0.28).clamp(260.0, 380.0)
         } else {
             132.0
         };
@@ -1832,9 +1875,17 @@ impl StudioApp {
                 format!("{} 件作品", self.gallery_items.len())
             };
             ui.label(RichText::new(gallery_note).size(theme::text::MICRO).color(theme::FAINT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(&self.font_status).size(theme::text::MICRO).color(theme::FAINT));
-            });
+            // 字体清单只在**缺失**时说话 —— 正常加载了哪些字体是我自己的诊断信息，
+            // 摆在状态栏右侧只会让界面像调试窗口。
+            if self.font_status.starts_with("未找到") {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("中文字体缺失")
+                            .size(theme::text::MICRO)
+                            .color(WARN),
+                    );
+                });
+            }
         });
         self.draw_result(ui, "gallery_recent");
         if let Some((label, _)) = self.results.iter().find(|(label, result)| label.starts_with("gallery_thumbnail:") && result.tone == ERR) {
@@ -3667,6 +3718,7 @@ impl StudioApp {
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.recheck_core_if_due();
+        self.repaint_first_frame_if_pending();
         self.poll_results(ctx);
         self.draw_top_bar(ctx);
         self.draw_navigation(ctx);
