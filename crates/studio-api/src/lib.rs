@@ -134,6 +134,86 @@ pub enum CompatEditFormat {
     FormReferenceImages,
 }
 
+/// 七家图生图通道。
+///
+/// profile 里存的是 slug 字符串，所以这里做的是「双向往返」而不是换一种存法：
+/// 旧 profile 写的 "openai" / "openai-compat" 必须原样还能读出来 —— 加枚举是为了让
+/// 「配得上却发不出去」在编译期暴露成一支必须填的 match，不是为了迁移数据。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum Provider {
+    #[serde(rename = "google")]
+    Google,
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "openai-compat")]
+    OpenAiCompat,
+    #[serde(rename = "seedream")]
+    Seedream,
+    #[serde(rename = "dashscope")]
+    DashScope,
+    #[serde(rename = "xai")]
+    Xai,
+    #[serde(rename = "zhipu")]
+    Zhipu,
+}
+
+impl Provider {
+    pub const ALL: [Self; 7] = [
+        Self::Google,
+        Self::OpenAi,
+        Self::OpenAiCompat,
+        Self::Seedream,
+        Self::DashScope,
+        Self::Xai,
+        Self::Zhipu,
+    ];
+
+    /// 允许大小写与首尾空白：界面里的 provider 是手填文本框，不是下拉框。
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "google" => Some(Self::Google),
+            "openai" => Some(Self::OpenAi),
+            "openai-compat" => Some(Self::OpenAiCompat),
+            "seedream" => Some(Self::Seedream),
+            "dashscope" => Some(Self::DashScope),
+            "xai" => Some(Self::Xai),
+            "zhipu" => Some(Self::Zhipu),
+            _ => None,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::OpenAi => "openai",
+            Self::OpenAiCompat => "openai-compat",
+            Self::Seedream => "seedream",
+            Self::DashScope => "dashscope",
+            Self::Xai => "xai",
+            Self::Zhipu => "zhipu",
+        }
+    }
+
+    /// 报错里给人看的名字。错误信息会直接出现在界面上，slug 认不出是谁。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Google => "Google Gemini",
+            Self::OpenAi => "OpenAI",
+            Self::OpenAiCompat => "OpenAI 兼容",
+            Self::Seedream => "Seedream 即梦",
+            Self::DashScope => "DashScope 通义万相",
+            Self::Xai => "xAI Grok",
+            Self::Zhipu => "智谱 GLM",
+        }
+    }
+
+    /// 只有这两家是 OpenAI Images 协议：/images/generations + /images/edits，
+    /// size 是一个原样转发的字面值。其余五家形状各不相同，各有适配器。
+    pub fn uses_openai_images(self) -> bool {
+        matches!(self, Self::OpenAi | Self::OpenAiCompat)
+    }
+}
+
 impl OutputFormat {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -341,6 +421,63 @@ pub struct ModelCapability {
     pub edit_format: Option<CompatEditFormat>,
     #[serde(default)]
     pub extra_body: Option<Value>,
+}
+
+/// 档位标签的排序权重（照 dsh-image-gen lib/index.js:27211-27215）：
+/// 带 K 的按千像素计、纯数字按 1024 折算，于是 "2K" 与 "2048" 排在同一档 ——
+/// 表里两种写法混用也不会错位。
+pub fn tier_rank(tier: &str) -> Option<f64> {
+    let trimmed = tier.trim();
+    let (number, kilo) = if let Some(rest) = trimmed.strip_suffix('K') {
+        (rest, true)
+    } else if let Some(rest) = trimmed.strip_suffix('k') {
+        (rest, true)
+    } else {
+        (trimmed, false)
+    };
+    let value: f64 = number.trim().parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some(if kilo { value } else { value / 1024.0 })
+}
+
+/// 「比例 → 档位 → 尺寸」表里求确切尺寸。
+///
+/// 语义照 dsh-image-gen lib/index.js:27260-27272，三条都不能松：
+/// - **只向下取「不超过请求档位」的最大档，绝不向上** —— 猜高一档就是悄悄多花用户的钱；
+/// - 档位名解析不出数值（老 profile 里的 "standard"）时，落到该比例的最低档；
+/// - 该比例存在但所有档位都高于请求档位时返回 None，由调用方报错，绝不静默抬高。
+///
+/// 表里档位名不可解析的条目直接跳过（同 openAICompatTable:27229-27230），
+/// 这样一个手误不会把整个比例拖下水。
+pub fn size_for_in(
+    table: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    ratio: &str,
+    tier: &str,
+) -> Option<String> {
+    let tiers = table.get(ratio)?;
+    let mut ranked: Vec<(f64, &str)> = tiers
+        .iter()
+        .filter_map(|(name, size)| tier_rank(name).map(|rank| (rank, size.as_str())))
+        .collect();
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let wanted = tier_rank(tier).unwrap_or(ranked[0].0);
+    ranked
+        .into_iter()
+        .rev()
+        .find(|(rank, _)| *rank <= wanted)
+        .map(|(_, size)| size.to_owned())
+}
+
+impl ModelCapability {
+    /// 从比例 + 档位求上游要的确切尺寸（语义见 [`size_for_in`]）。
+    pub fn size_for(&self, ratio: &str, tier: &str) -> Option<String> {
+        size_for_in(&self.size_table, ratio, tier)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -739,4 +876,54 @@ mod tests {
         assert_eq!(encoded["ipaWeight"], 0.4);
         assert!(encoded.get("ipa_on").is_none());
     }
+
+    #[test]
+    fn provider_slugs_round_trip_and_legacy_names_still_resolve() {
+        for provider in Provider::ALL {
+            assert_eq!(Provider::from_slug(provider.slug()), Some(provider));
+            assert_eq!(
+                serde_json::to_value(provider).unwrap(),
+                json!(provider.slug())
+            );
+        }
+        // 旧 profile 里的大写/空白写法不能因为加了枚举就失效
+        assert_eq!(
+            Provider::from_slug(" OpenAI-Compat "),
+            Some(Provider::OpenAiCompat)
+        );
+        assert_eq!(Provider::from_slug("openai"), Some(Provider::OpenAi));
+        assert_eq!(Provider::from_slug("comfyui"), None);
+        assert!(!Provider::Google.uses_openai_images());
+        assert!(Provider::OpenAiCompat.uses_openai_images());
+    }
+
+    #[test]
+    fn tier_rank_puts_kilo_labels_and_pixel_counts_on_one_scale() {
+        assert_eq!(tier_rank("2K"), Some(2.0));
+        assert_eq!(tier_rank("2048"), Some(2.0));
+        assert_eq!(tier_rank(" 4k "), Some(4.0));
+        assert!(tier_rank("standard").is_none());
+        assert!(tier_rank("0").is_none());
+        assert!(tier_rank("").is_none());
+    }
+
+    #[test]
+    fn size_for_only_rounds_down_and_never_spends_more_than_requested() {
+        let capability: ModelCapability = serde_json::from_value(json!({
+            "sizeTable": {
+                "1:1": {"2K": "2048x2048", "3K": "3072x3072", "4K": "4096x4096"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(capability.size_for("1:1", "3K").as_deref(), Some("3072x3072"));
+        // 没有 5K 这一档：向下取到 4K，而不是报错，也绝不向上
+        assert_eq!(capability.size_for("1:1", "5K").as_deref(), Some("4096x4096"));
+        // 1K 已被官方移除：下面是第一档 2K，向上取就是偷偷多花钱 → 必须是 None
+        assert_eq!(capability.size_for("1:1", "1K"), None);
+        // 解析不出数值的老档位名落到最低档
+        assert_eq!(capability.size_for("1:1", "standard").as_deref(), Some("2048x2048"));
+        // 表里没有的比例不能拿别的比例顶上
+        assert_eq!(capability.size_for("3:2", "2K"), None);
+    }
 }
+

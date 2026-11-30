@@ -124,6 +124,55 @@ struct JobProgress {
     poll_in_flight: bool,
 }
 
+/// 丹房参数面板的本地状态。
+///
+/// 刻意全部用具体类型而不是 Option：界面上「不填」用默认值表达更自然，
+/// 真正要不要透传由 submit 时决定（只把跟默认值不同的字段发出去）。
+struct DanfangForm {
+    mode: String,
+    negative: String,
+    ckpt: String,
+    width: u32,
+    height: u32,
+    steps: u32,
+    cfg: f32,
+    sampler: String,
+    scheduler: String,
+    seed: i64,
+    batch: u32,
+    ipa_on: bool,
+    ipa_weight: f32,
+    prefix: String,
+    ckpt_options: Vec<String>,
+    sampler_options: Vec<String>,
+    scheduler_options: Vec<String>,
+}
+
+impl Default for DanfangForm {
+    fn default() -> Self {
+        // 与 Core 侧 DanfangParams::default() 保持一致，这样"没改过"就等于不改
+        Self {
+            mode: "txt2img".to_owned(),
+            negative: String::new(),
+            ckpt: String::new(),
+            width: 896,
+            height: 1152,
+            steps: 32,
+            cfg: 6.0,
+            sampler: "dpmpp_2m".to_owned(),
+            scheduler: "karras".to_owned(),
+            seed: -1,
+            batch: 1,
+            ipa_on: false,
+            ipa_weight: 0.35,
+            prefix: "yq-panel".to_owned(),
+            ckpt_options: Vec::new(),
+            sampler_options: Vec::new(),
+            scheduler_options: Vec::new(),
+        }
+    }
+}
+
 struct GalleryEntry {
     item: GalleryItem,
     /// 网格用的小图（320px 边长）。便宜，适合铺一屏。
@@ -235,6 +284,11 @@ pub struct StudioApp {
     include_negative: bool,
     expand_nsfw: bool,
     comfy_prompt: String,
+    /// 丹房参数面板。后端已支持 18 个字段透传，界面必须给入口，
+    /// 否则那些能力等于没有 —— 这是"参数透传"的另一半。
+    comfy_params: DanfangForm,
+    /// Core 报回来的宽高吸附说明（比如 900 → 896）
+    comfy_adjustments: Vec<String>,
     comfy_workflow_choice: ComfyWorkflowChoice,
     comfy_custom_workflow: String,
     comfy_prompt_id: String,
@@ -383,6 +437,8 @@ impl StudioApp {
             include_negative: true,
             expand_nsfw: false,
             comfy_prompt: String::new(),
+            comfy_params: DanfangForm::default(),
+            comfy_adjustments: Vec::new(),
             comfy_workflow_choice: ComfyWorkflowChoice::CoreSelected,
             comfy_custom_workflow: String::new(),
             comfy_prompt_id: String::new(),
@@ -872,6 +928,38 @@ impl StudioApp {
                         });
                     }
                     self.finish_gallery_asset_actions(&asset_key, &source_path);
+                }
+                if label == "comfy_options" {
+                    if reply.http_status < 400 {
+                        // Core 在任一路失败时返回空数组，这里照收 —— 界面降级成手填，
+                        // 比整块报错让人不知所措要好。
+                        let pick = |key: &str| -> Vec<String> {
+                            reply.body["data"][key]
+                                .as_array()
+                                .map(|rows| rows.iter().filter_map(|row| row.as_str().map(str::to_owned)).collect())
+                                .unwrap_or_default()
+                        };
+                        self.comfy_params.ckpt_options = pick("ckpt");
+                        self.comfy_params.sampler_options = pick("sampler");
+                        self.comfy_params.scheduler_options = pick("scheduler");
+                        if !self.comfy_params.ckpt_options.is_empty() && self.comfy_params.ckpt.is_empty() {
+                            self.comfy_params.ckpt = self.comfy_params.ckpt_options[0].clone();
+                        }
+                    }
+                }
+                if label == "comfy_generate" {
+                    // 宽高被吸附时 Core 会在 adjustments 里说明，抓出来给用户看，
+                    // 否则「我填 900 结果出 896」会像 bug。
+                    self.comfy_adjustments = reply.body["data"]["adjustments"]
+                        .as_array()
+                        .map(|rows| rows.iter().filter_map(|row| row.as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default();
+                    // 回填实际用的 seed：-1 随机出来的那个值必须能让用户复现
+                    if let Some(seed) = reply.body["data"]["seed"].as_i64() {
+                        if seed >= 0 {
+                            self.comfy_params.seed = seed;
+                        }
+                    }
                 }
                 if label == "comfy_import" {
                     if let Some(receipt) = api::decode_job_receipt(&reply) {
@@ -2471,6 +2559,129 @@ impl StudioApp {
         });
     }
 
+    /// 丹房参数面板。
+    ///
+    /// 后端（`DanfangOverrides`）支持 18 个字段，但界面不给入口就等于没有 ——
+    /// 那正是这一轮要补的另一半。控件按「标签在上、控件在下」排，与云端生图页同构。
+    fn draw_danfang_params(&mut self, ui: &mut egui::Ui) {
+        let half = (ui.available_width() - 9.0) * 0.5;
+        // 模式
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("模式").size(11.0).color(FAINT));
+                egui::ComboBox::from_id_salt("danfang_mode")
+                    .width(half - 8.0)
+                    .selected_text(if self.comfy_params.mode == "img2img" { "图生图" } else { "文生图" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_params.mode, "txt2img".to_owned(), "文生图");
+                        ui.selectable_value(&mut self.comfy_params.mode, "img2img".to_owned(), "图生图");
+                    });
+            });
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("批量").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::DragValue::new(&mut self.comfy_params.batch).range(1..=8));
+            });
+        });
+        // 尺寸：宽 × 高，附 32 倍数提示
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("宽").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::DragValue::new(&mut self.comfy_params.width).range(64..=4096).speed(32));
+            });
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("高").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::DragValue::new(&mut self.comfy_params.height).range(64..=4096).speed(32));
+            });
+        });
+        // SDXL 对 32 倍数敏感，界面上直接提示，别等 Core 吸附后再猜
+        let aligned = self.comfy_params.width % 32 == 0 && self.comfy_params.height % 32 == 0;
+        ui.label(
+            RichText::new(if aligned { "尺寸是 32 的倍数" } else { "不是 32 的倍数，Core 会自动吸附并在结果里说明" })
+                .size(10.5)
+                .color(if aligned { FAINT } else { WARN }),
+        );
+        // 采样参数
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("步数").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::DragValue::new(&mut self.comfy_params.steps).range(1..=150));
+            });
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("CFG").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::DragValue::new(&mut self.comfy_params.cfg).range(0.0..=30.0).speed(0.05));
+            });
+        });
+        // 模型 / 采样器 / 调度器：有清单就给下拉，没有就退回手填
+        for (label, salt, value, options) in [
+            ("模型", "danfang_ckpt", &mut self.comfy_params.ckpt, &self.comfy_params.ckpt_options),
+            ("采样器", "danfang_sampler", &mut self.comfy_params.sampler, &self.comfy_params.sampler_options),
+            ("调度器", "danfang_scheduler", &mut self.comfy_params.scheduler, &self.comfy_params.scheduler_options),
+        ] {
+            ui.label(RichText::new(label).size(11.0).color(FAINT));
+            if options.is_empty() {
+                ui.add_sized([ui.available_width(), 22.0], egui::TextEdit::singleline(value).hint_text("填 ComfyUI 里的名称，或先点「刷新模型清单」"));
+            } else {
+                egui::ComboBox::from_id_salt(salt)
+                    .width(ui.available_width() - 8.0)
+                    .selected_text(if value.is_empty() { "（默认）".to_owned() } else { value.clone() })
+                    .show_ui(ui, |ui| {
+                        for option in options.iter() {
+                            if ui.selectable_label(value.as_str() == option.as_str(), option).clicked() {
+                                *value = option.clone();
+                            }
+                        }
+                    });
+            }
+        }
+        // 种子：-1 表示随机，Core 会回传实际用的那个值
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("种子（-1 随机）").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::DragValue::new(&mut self.comfy_params.seed).range(-1..=i64::MAX));
+            });
+            ui.allocate_ui_with_layout(Vec2::new(half, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("文件名前缀").size(11.0).color(FAINT));
+                ui.add_sized([half - 8.0, 22.0], egui::TextEdit::singleline(&mut self.comfy_params.prefix));
+            });
+        });
+        // 负面提示词
+        ui.label(RichText::new("负面提示词").size(11.0).color(FAINT));
+        ui.add(egui::TextEdit::multiline(&mut self.comfy_params.negative).desired_rows(2).hint_text("不想出现的东西"));
+        if !self.comfy_adjustments.is_empty() {
+            for note in self.comfy_adjustments.clone() {
+                ui.label(RichText::new(note).size(10.5).color(WARN));
+            }
+        }
+    }
+
+    /// 只把跟默认值不同的字段发出去。
+    /// 全发等于让「界面的默认值」覆盖掉「Core 配置里的默认值」，那会悄悄改掉用户的设定。
+    fn danfang_overrides(&self) -> Option<api::DanfangOverridesRequest> {
+        let form = &self.comfy_params;
+        let defaults = DanfangForm::default();
+        let mut overrides = api::DanfangOverridesRequest::default();
+        let mut any = false;
+        if form.mode != defaults.mode { overrides.mode = Some(form.mode.clone()); any = true; }
+        if !form.negative.trim().is_empty() { overrides.negative = Some(form.negative.clone()); any = true; }
+        if !form.ckpt.trim().is_empty() { overrides.ckpt = Some(form.ckpt.clone()); any = true; }
+        if form.width != defaults.width { overrides.width = Some(form.width); any = true; }
+        if form.height != defaults.height { overrides.height = Some(form.height); any = true; }
+        if form.steps != defaults.steps { overrides.steps = Some(form.steps); any = true; }
+        if (form.cfg - defaults.cfg).abs() > f32::EPSILON { overrides.cfg = Some(form.cfg); any = true; }
+        if !form.sampler.trim().is_empty() && form.sampler != defaults.sampler { overrides.sampler = Some(form.sampler.clone()); any = true; }
+        if !form.scheduler.trim().is_empty() && form.scheduler != defaults.scheduler { overrides.scheduler = Some(form.scheduler.clone()); any = true; }
+        if form.seed != defaults.seed { overrides.seed = Some(form.seed); any = true; }
+        if form.batch != defaults.batch { overrides.batch = Some(form.batch); any = true; }
+        if form.ipa_on != defaults.ipa_on { overrides.ipa_on = Some(form.ipa_on); any = true; }
+        if (form.ipa_weight - defaults.ipa_weight).abs() > f32::EPSILON { overrides.ipa_weight = Some(form.ipa_weight); any = true; }
+        if form.prefix != defaults.prefix { overrides.prefix = Some(form.prefix.clone()); any = true; }
+        any.then_some(overrides)
+    }
+
     fn draw_comfy(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.heading(RichText::new("本地丹房").strong().color(TEXT));
@@ -2514,10 +2725,26 @@ impl StudioApp {
                     ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::Custom, "配置指定工作流");
                     if self.comfy_workflow_choice == ComfyWorkflowChoice::Custom { ui.add(egui::TextEdit::singleline(&mut self.comfy_custom_workflow).hint_text("Core 已配置的工作流 ID")); }
                     ui.label(RichText::new("提示词").color(TEXT));
-                    ui.add(egui::TextEdit::multiline(&mut self.comfy_prompt).desired_rows(6).hint_text("输入 ComfyUI 工作流提示词"));
+                    ui.add(egui::TextEdit::multiline(&mut self.comfy_prompt).desired_rows(4).hint_text("输入 ComfyUI 工作流提示词"));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("生成参数").strong().color(TEXT));
+                        if ui.small_button("刷新模型清单").clicked() {
+                            self.queue(Section::ComfyUi, "comfy_options", ApiCall::ComfyOptions);
+                        }
+                    });
+                    self.draw_danfang_params(ui);
+                    ui.add_space(6.0);
                     let workflow = match self.comfy_workflow_choice { ComfyWorkflowChoice::CoreSelected => None, ComfyWorkflowChoice::BuiltinDanfang => Some("danfang".to_owned()), ComfyWorkflowChoice::Custom => Some(self.comfy_custom_workflow.trim().to_owned()) };
                     let ready = self.comfy_workflow_choice != ComfyWorkflowChoice::Custom || !self.comfy_custom_workflow.trim().is_empty();
-                    if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() { self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow })); }
+                    let overrides = self.danfang_overrides();
+                    if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() {
+                        self.comfy_adjustments.clear();
+                        self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow, params: overrides.clone() }));
+                    }
+                    if !self.comfy_params.ckpt_options.is_empty() || !self.comfy_params.sampler_options.is_empty() {
+                        ui.label(RichText::new(format!("已加载 {} 个模型 / {} 个采样器", self.comfy_params.ckpt_options.len(), self.comfy_params.sampler_options.len())).size(10.5).color(FAINT));
+                    }
                     if self.comfy_prompt.trim().is_empty() { ui.label(RichText::new("请输入提示词后再提交。").small().color(WARN)); }
                 });
                 });
@@ -2525,10 +2752,21 @@ impl StudioApp {
                 ui.label(RichText::new("工作流与提示词").strong().color(ACCENT));
                 ui.horizontal_wrapped(|ui| { ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::CoreSelected, "Core 当前选定（默认）"); ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::BuiltinDanfang, "内置丹房"); ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::Custom, "配置指定工作流"); });
                 if self.comfy_workflow_choice == ComfyWorkflowChoice::Custom { ui.add(egui::TextEdit::singleline(&mut self.comfy_custom_workflow).hint_text("Core 已配置的工作流 ID")); }
-                ui.add(egui::TextEdit::multiline(&mut self.comfy_prompt).desired_rows(5).hint_text("输入 ComfyUI 工作流提示词"));
+                ui.add(egui::TextEdit::multiline(&mut self.comfy_prompt).desired_rows(4).hint_text("输入 ComfyUI 工作流提示词"));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("生成参数").strong().color(TEXT));
+                    if ui.small_button("刷新模型清单").clicked() {
+                        self.queue(Section::ComfyUi, "comfy_options", ApiCall::ComfyOptions);
+                    }
+                });
+                self.draw_danfang_params(ui);
                 let workflow = match self.comfy_workflow_choice { ComfyWorkflowChoice::CoreSelected => None, ComfyWorkflowChoice::BuiltinDanfang => Some("danfang".to_owned()), ComfyWorkflowChoice::Custom => Some(self.comfy_custom_workflow.trim().to_owned()) };
                 let ready = self.comfy_workflow_choice != ComfyWorkflowChoice::Custom || !self.comfy_custom_workflow.trim().is_empty();
-                if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() { self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow })); }
+                let overrides = self.danfang_overrides();
+                if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() {
+                    self.comfy_adjustments.clear();
+                    self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow, params: overrides.clone() }));
+                }
                 if self.comfy_prompt.trim().is_empty() { ui.label(RichText::new("请输入提示词后再提交。").small().color(WARN)); }
                 ui.separator(); ui.label(RichText::new("任务结果 / 缩略图预览").strong().color(ACCENT));
                 theme::glass_sunken().show(ui, |ui| { ui.set_min_height(100.0); ui.vertical_centered(|ui| { ui.add_space(20.0); ui.label("生成结果预览"); ui.add_space(20.0); }); }); self.draw_result(ui, "comfy_generate");

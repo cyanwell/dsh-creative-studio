@@ -219,12 +219,48 @@ pub struct PromptExpandRequest {
     pub nsfw: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DanfangOverridesRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negative: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ckpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipa_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipa_weight: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComfyGenerateRequest {
     pub prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    /// 丹房参数：只发跟默认值不同的字段，没改过就整个不发。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<DanfangOverridesRequest>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -310,6 +346,8 @@ pub enum ApiCall {
         action: ComfyAction,
     },
     ComfyGenerate(ComfyGenerateRequest),
+    /// 拉 ComfyUI 的模型 / 采样器 / 调度器清单
+    ComfyOptions,
     ComfyHistory { prompt_id: String },
     ComfyImport { prompt_id: String },
     VideoProjects,
@@ -507,6 +545,8 @@ impl ApiClient {
                 true,
             ),
             ApiCall::ComfyStatus => self.json(Method::GET, "/api/v1/comfyui/status", None, true),
+            // 服务端路由与 ApiCall 变体都已在，只是这里漏了这一臂 —— 漏了整包编译不过（E0004）。
+            ApiCall::ComfyOptions => self.json(Method::GET, "/api/v1/comfyui/options", None, true),
             ApiCall::ComfyAction { action } => self.json(
                 Method::POST,
                 "/api/v1/comfyui/actions",
@@ -522,6 +562,12 @@ impl ApiClient {
             ApiCall::ComfyHistory { prompt_id } => self.json(
                 Method::GET,
                 &format!("/api/v1/comfyui/history/{}", path_segment(&prompt_id)),
+                None,
+                true,
+            ),
+            ApiCall::ComfyOptions => self.json(
+                Method::GET,
+                "/api/v1/comfyui/options",
                 None,
                 true,
             ),

@@ -1,6 +1,7 @@
 pub mod comfy_service;
 pub mod danfang;
 pub mod gallery_service;
+pub mod image_adapters;
 pub mod prompt_service;
 pub mod video_service;
 
@@ -17,6 +18,7 @@ use studio_api::{
     ApiError, ApiErrorCode, ArtifactRef, CapabilitiesResponse, CapabilityStatus, CompatEditFormat,
     HealthResponse, ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, JobState,
     ModelCapability, OutputFormat, ProfileSummary, ProfileUpsertRequest, PromptCatalogStatus,
+    Provider,
 };
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -63,12 +65,18 @@ enum ImageJobPayload {
     Edit(ImageEditRequest),
 }
 
+/// 一次图像请求要用到的全部 provider 侧状态。provider 决定打哪个适配器 ——
+/// 不在这里带上它，分派处就得再查一次库，两边判断还可能不一致。
 struct ImageProviderContext {
+    provider: Provider,
     model: String,
     base_url: reqwest::Url,
     capability: ModelCapability,
     api_key: String,
 }
+
+/// 生成/编辑成功的统一返回：字节 + MIME + 宽高。
+pub(crate) type GeneratedImage = (Vec<u8>, String, u32, u32);
 
 impl StudioCore {
     pub fn open_default() -> Result<Self, CoreError> {
@@ -574,8 +582,8 @@ impl StudioCore {
         let mut failure: Option<ApiError> = None;
         for index in 0..count {
             let attempt = match &payload {
-                ImageJobPayload::Generate(request) => self.generate_openai_image(request).await,
-                ImageJobPayload::Edit(request) => self.edit_openai_image(request).await,
+                ImageJobPayload::Generate(request) => self.generate_image_once(request).await,
+                ImageJobPayload::Edit(request) => self.edit_image_once(request).await,
             };
             match attempt {
                 Ok(image) => generated.push(image),
@@ -689,15 +697,40 @@ impl StudioCore {
         Ok(())
     }
 
-    async fn generate_openai_image(
+    /// 按 profile 里的 provider 分派到对应适配器。分派放在这里、而不是让每个
+    /// job 自己挑函数，是为了让「新增一家」只改一处 match，漏掉哪家会编译报错。
+    async fn generate_image_once(
         &self,
         request: &ImageGenerateRequest,
-    ) -> Result<(Vec<u8>, String, u32, u32), ApiError> {
+    ) -> Result<GeneratedImage, ApiError> {
         if request.prompt.trim().is_empty() {
             return Err(ApiError::invalid("prompt must not be empty"));
         }
         let context =
             self.image_provider_context(&request.profile_id, request.model.as_deref(), false)?;
+        if context.provider.uses_openai_images() {
+            return self.generate_openai_image_with(request, &context).await;
+        }
+        image_adapters::generate(context.provider, request, &context).await
+    }
+
+    async fn generate_openai_image(
+        &self,
+        request: &ImageGenerateRequest,
+    ) -> Result<GeneratedImage, ApiError> {
+        if request.prompt.trim().is_empty() {
+            return Err(ApiError::invalid("prompt must not be empty"));
+        }
+        let context =
+            self.image_provider_context(&request.profile_id, request.model.as_deref(), false)?;
+        self.generate_openai_image_with(request, &context).await
+    }
+
+    async fn generate_openai_image_with(
+        &self,
+        request: &ImageGenerateRequest,
+        context: &ImageProviderContext,
+    ) -> Result<GeneratedImage, ApiError> {
         validate_model_size(&context.capability, &context.model, &request.size)?;
         if let Some(format) = request.output_format {
             validate_output_format(&context.capability, format)?;
@@ -754,7 +787,7 @@ impl StudioCore {
         let client = image_http_client()?;
         let response = client
             .post(endpoint)
-            .bearer_auth(context.api_key)
+            .bearer_auth(&context.api_key)
             .json(&body)
             .send()
             .await
@@ -769,10 +802,35 @@ impl StudioCore {
         .await
     }
 
+    /// 编辑请求的分派入口，与 generate_image_once 对称。
+    async fn edit_image_once(
+        &self,
+        request: &ImageEditRequest,
+    ) -> Result<GeneratedImage, ApiError> {
+        Self::validate_edit_inputs(request)?;
+        let metadata = &request.metadata;
+        let context =
+            self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
+        if context.provider.uses_openai_images() {
+            return self.edit_openai_image_with(request, &context).await;
+        }
+        image_adapters::edit(context.provider, request, &context).await
+    }
+
     async fn edit_openai_image(
         &self,
         request: &ImageEditRequest,
-    ) -> Result<(Vec<u8>, String, u32, u32), ApiError> {
+    ) -> Result<GeneratedImage, ApiError> {
+        Self::validate_edit_inputs(request)?;
+        let metadata = &request.metadata;
+        let context =
+            self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
+        self.edit_openai_image_with(request, &context).await
+    }
+
+    /// 编辑请求的公共校验：这些规则与 provider 无关（不带 GIF、参考图个数与体积），
+    /// 抽出来是为了让五家适配器共用同一套，而不是每家各写一份、某家漏一条。
+    fn validate_edit_inputs(request: &ImageEditRequest) -> Result<(), ApiError> {
         let metadata = &request.metadata;
         if metadata.prompt.trim().is_empty() {
             return Err(ApiError::invalid("prompt must not be empty"));
@@ -796,8 +854,15 @@ impl StudioCore {
         for image in &request.images {
             validate_reference_image(image)?;
         }
-        let context =
-            self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
+        Ok(())
+    }
+
+    async fn edit_openai_image_with(
+        &self,
+        request: &ImageEditRequest,
+        context: &ImageProviderContext,
+    ) -> Result<GeneratedImage, ApiError> {
+        let metadata = &request.metadata;
         if let Some(size) = metadata.size.as_deref() {
             validate_model_size(&context.capability, &context.model, size)?;
         }
@@ -849,7 +914,7 @@ impl StudioCore {
                     body["quality"] = json!(quality);
                 }
                 merge_extra_body(&mut body, Some(&extras), None)?;
-                client.post(endpoint).bearer_auth(context.api_key).json(&body).send().await.map_err(|_| provider_unreachable())?
+                client.post(endpoint).bearer_auth(&context.api_key).json(&body).send().await.map_err(|_| provider_unreachable())?
             }
             CompatEditFormat::FormReferenceImages => {
                 let mut form = reqwest::multipart::Form::new()
@@ -868,7 +933,7 @@ impl StudioCore {
                 }
                 let references = request.images.iter().map(|image| BASE64.encode(&image.bytes)).collect::<Vec<_>>();
                 form = form.text("response_format", "b64_json").text("reference_images", serde_json::to_string(&references).map_err(|_| ApiError::invalid("reference images could not be encoded"))?);
-                client.post(endpoint).bearer_auth(context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
+                client.post(endpoint).bearer_auth(&context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
             }
             CompatEditFormat::Multipart => {
                 let mut form = reqwest::multipart::Form::new()
@@ -883,19 +948,22 @@ impl StudioCore {
                 if let Some(format) = metadata.output_format {
                     form = form.text("output_format", format.as_str().to_owned());
                 }
+                // 单图发 image、多图发 image[]：一部分中转站只认单数形式，
+                // 恒用 image[] 会让「只改一张图」这种最常见的情况失败。
+                let image_field = if request.images.len() > 1 { "image[]" } else { "image" };
                 for image in &request.images {
                     let part = reqwest::multipart::Part::bytes(image.bytes.clone())
                         .file_name(safe_filename(&image.filename))
                         .mime_str(&image.media_type)
                         .map_err(|_| ApiError::invalid("reference image content type is invalid"))?;
-                    form = form.part("image[]", part);
+                    form = form.part(image_field, part);
                 }
                 if let Some(extra) = extras.as_object() {
                     for (key, value) in extra {
                         form = form.text(key.clone(), form_value(value));
                     }
                 }
-                client.post(endpoint).bearer_auth(context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
+                client.post(endpoint).bearer_auth(&context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
             }
         };
         read_provider_image(
@@ -946,10 +1014,29 @@ impl StudioCore {
             },
             _ => internal_provider_error(),
         })?;
-        if !matches!(provider.as_str(), "openai" | "openai-compat") {
+        // 认不出的 provider 必须当场说清楚是哪一段没接上，而不是等请求发出去变成 404 ——
+        // 这条错的形状曾经是「配得上、发不出去」，用户看不出是配置问题还是网络问题。
+        let provider = Provider::from_slug(&provider).ok_or_else(|| ApiError {
+            code: ApiErrorCode::UnsupportedCapability,
+            message: format!(
+                "Unsupported profile provider. This build supports: {}",
+                Provider::ALL
+                    .iter()
+                    .map(|provider| provider.slug())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            retryable: false,
+        })?;
+        // 智谱没有可用的图像编辑端点：上游会回一个和编辑无关的报错，
+        // 在这里拦住，用户才知道「不是你的图有问题，是这家不支持」。
+        if editing && provider == Provider::Zhipu {
             return Err(ApiError {
                 code: ApiErrorCode::UnsupportedCapability,
-                message: "This build currently supports OpenAI-compatible image profiles".into(),
+                message: format!(
+                    "{} 没有图像编辑能力，请改用文生图或换其他通道",
+                    provider.display_name()
+                ),
                 retryable: false,
             });
         }
@@ -996,6 +1083,7 @@ impl StudioCore {
                 retryable: false,
             })?;
         Ok(ImageProviderContext {
+            provider,
             model,
             base_url,
             capability,
@@ -1344,7 +1432,29 @@ async fn read_provider_image(
     provider_origin: &reqwest::Url,
     expected_format: Option<OutputFormat>,
     expected_gif_frames: Option<u8>,
-) -> Result<(Vec<u8>, String, u32, u32), ApiError> {
+) -> Result<GeneratedImage, ApiError> {
+    read_provider_image_with(
+        response,
+        client,
+        provider_origin,
+        expected_format,
+        expected_gif_frames,
+        false,
+    )
+    .await
+}
+
+/// `allow_cross_origin`：DashScope / xAI / Seedream / 智谱把成品图放在自己的对象存储域名上，
+/// 与 API 域名不同源 —— 只认同源会把「图其实已经生成好了」判成失败。
+/// 放开的是「哪个域」，没放开「能不能指向内网、能不能带凭据」，这两条仍在下面守着。
+async fn read_provider_image_with(
+    response: reqwest::Response,
+    client: &reqwest::Client,
+    provider_origin: &reqwest::Url,
+    expected_format: Option<OutputFormat>,
+    expected_gif_frames: Option<u8>,
+    allow_cross_origin: bool,
+) -> Result<GeneratedImage, ApiError> {
     if !response.status().is_success() {
         let status = response.status();
         let code = if status.as_u16() == 429 {
@@ -1395,7 +1505,11 @@ async fn read_provider_image(
         }
         let url = reqwest::Url::parse(location)
             .map_err(|_| ApiError::invalid("Provider image URL is invalid"))?;
-        if url.origin() != provider_origin.origin()
+        // 跨源只对声明了 allow_cross_origin 的适配器开，且目标仍须是 HTTPS 或回环地址 ——
+        // 否则一条被篡改的响应就能把服务端当跳板去拉内网。
+        let same_origin = url.origin() == provider_origin.origin();
+        let cross_origin_allowed = allow_cross_origin && provider_url_may_receive_key(&url);
+        if (!same_origin && !cross_origin_allowed)
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
