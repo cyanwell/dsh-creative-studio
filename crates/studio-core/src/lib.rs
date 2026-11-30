@@ -1,10 +1,17 @@
+pub mod capability_tables;
+pub mod channel_model_discovery;
 pub mod comfy_service;
 pub mod danfang;
 pub mod gallery_service;
+pub mod gif_info;
 pub mod image_adapters;
 pub mod image_gen_config;
 pub mod prompt_service;
+pub mod ratio_labels;
+pub mod redact;
 mod sha256;
+pub mod ssrf_download;
+pub mod test_route;
 pub mod video_service;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -88,6 +95,27 @@ struct ImageProviderContext {
 /// 生成/编辑成功的统一返回：字节 + MIME + 宽高。
 pub(crate) type GeneratedImage = (Vec<u8>, String, u32, u32);
 
+/// 选择器候选：默认模型在前，能力表里的其他模型追加在后，去重保序。
+///
+/// 顺序是有意义的 —— dsh-image-gen 的注释里写明「配置 id 在前（保序），
+/// 发现的 id 追加」，因为配置代表操作者的意图，应当排在猜测前面。
+fn ordered_model_options(
+    default_model: &str,
+    models: &BTreeMap<String, ModelCapability>,
+) -> Vec<String> {
+    let mut ordered: Vec<String> = Vec::new();
+    let trimmed = default_model.trim();
+    if !trimmed.is_empty() {
+        ordered.push(trimmed.to_owned());
+    }
+    for model in models.keys() {
+        let candidate = model.trim();
+        if !candidate.is_empty() && !ordered.iter().any(|existing| existing == candidate) {
+            ordered.push(candidate.to_owned());
+        }
+    }
+    ordered
+}
 impl StudioCore {
     pub fn open_default() -> Result<Self, CoreError> {
         let data_dir = resolve_data_dir()?;
@@ -259,6 +287,7 @@ impl StudioCore {
         }
     }
 
+
     pub fn profiles(&self) -> Result<Vec<ProfileSummary>, CoreError> {
         let db = self
             .db
@@ -289,6 +318,9 @@ impl StudioCore {
         for row in rows {
             let (id, label, provider, base_url, model, text_model, models) = row?;
             let credential_configured = self.provider_credential_configured(&id);
+            // 选择器的候选 = 配置里的默认模型在前，能力表里登记的其他模型追加在后。
+            // 端点发现的结果在 channel_model_discovery 里，接线时再合并进来。
+            let model_options = ordered_model_options(&model, &models);
             profiles.push(ProfileSummary {
                 id,
                 label,
@@ -298,6 +330,8 @@ impl StudioCore {
                 text_model,
                 models,
                 credential_configured,
+                model_options,
+                model_discovery_pending: false,
             });
         }
         Ok(profiles)
@@ -320,6 +354,7 @@ impl StudioCore {
             params![id, profile.label, profile.provider, profile.base_url, profile.model, profile.text_model, models_json],
         )?;
         let credential_configured = self.provider_credential_configured(id);
+        let model_options = ordered_model_options(&profile.model, &profile.models);
         Ok(ProfileSummary {
             id: id.to_owned(),
             label: profile.label,
@@ -329,6 +364,8 @@ impl StudioCore {
             text_model: profile.text_model,
             models: profile.models,
             credential_configured,
+            model_options,
+            model_discovery_pending: false,
         })
     }
 

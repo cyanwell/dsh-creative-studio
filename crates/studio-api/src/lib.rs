@@ -494,6 +494,17 @@ pub struct ProfileSummary {
     pub text_model: Option<String>,
     pub models: std::collections::BTreeMap<String, ModelCapability>,
     pub credential_configured: bool,
+    /// 选择器里该显示哪些模型：配置里写的在前（保序），端点发现的追加在后。
+    ///
+    /// 为什么单独一个字段而不是直接用 models 的 key：
+    /// dsh-image-gen 的模型列表 = 配置 id ∪ 发现 id，而 models 只是能力表。
+    /// 两者语义不同 —— 有能力表不等于该出现在选择器里，反之亦然。
+    /// 前端要的是「能选什么」，不是「配了什么」。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_options: Vec<String>,
+    /// 后台正在探测端点支持哪些模型（前端可据此显示「还在探」）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_discovery_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -227,6 +227,19 @@ fn effective_table(
 
 /// 表里求尺寸，求不到就说清楚是「比例没有」还是「档位太高」。
 /// 静默换一个尺寸比报错更坏：用户会以为是自己写错了提示词。
+/// 把历史别名折成真实档位。
+///
+/// `standard` 是 DashScope 早期「单一中间尺寸」的叫法，等价于 1K。
+/// 只要表里同时存在 512/1K/2K，它就不再是「唯一档」而是一个排名外的名字 ——
+/// 不折掉就会掉进「取最低档」的兜底里，静默降级到 512。
+fn normalize_tier_alias(tier: &str) -> &str {
+    if tier == "standard" {
+        "1K"
+    } else {
+        tier
+    }
+}
+
 fn lookup_size(
     table: &BTreeMap<String, BTreeMap<String, String>>,
     ratio: &str,
@@ -238,6 +251,9 @@ fn lookup_size(
             table.keys().cloned().collect::<Vec<_>>().join(", ")
         )));
     };
+    // 历史别名先折成真实档位再查。不折的话 standard 会落到「取最低档」，
+    // 在 512/1K/2K 这种表上就静默变成 512 —— 用户什么都没改，尺寸却腰斩。
+    let tier = normalize_tier_alias(tier);
     if let Some(size) = size_for_in(table, ratio, tier) {
         return Ok(size);
     }
@@ -544,7 +560,12 @@ fn dashscope_size(
     let table = effective_table(capability, Provider::DashScope);
     let pixels = match parse_size_request(size)? {
         SizeRequest::Pixels(width, height) => format!("{width}x{height}"),
-        SizeRequest::Ratio(ratio) => lookup_size(&table, &ratio, tier.unwrap_or("standard"))?,
+                        // ★ 默认档位用 1K，不是 standard。
+                //   踩过：DashScope 的档位集合变成 512/1K/standard/2K 之后，
+                //   排名集合非空，而 tier_rank("standard") 是 None ——
+                //   于是「取不超过请求档的最大档」退化到最低档 0.5（512），
+                //   默认参数出图尺寸被腰斩。这里改叫 1K，并在 lookup_size 里归一。
+                SizeRequest::Ratio(ratio) => lookup_size(&table, &ratio, tier.unwrap_or("1K"))?,
         SizeRequest::Auto => "1024x1024".to_owned(),
     };
     Ok(pixels.replace('x', "*"))
@@ -2032,18 +2053,42 @@ mod tests {
         );
     }
 
+    /// standard 是 1K 的历史别名，查询前必须折掉。
+    ///
+    /// 踩过：DashScope 的档位集合变成 512/1K/standard/2K 之后，
+    /// 「取不超过请求档的最大档」对 tier_rank("standard")=None 会退化到最低档 512，
+    /// 于是用户什么都没改、默认参数出图尺寸被腰斩。
+    #[test]
+    fn standard_is_folded_to_1k_before_lookup() {
+        let table = capability_with(&[
+            ("1:1", "512", "512x512"),
+            ("1:1", "1K", "1024x1024"),
+            ("1:1", "2K", "2048x2048"),
+        ])
+        .size_table;
+        assert_eq!(
+            lookup_size(&table, "1:1", "standard").unwrap(),
+            "1024x1024",
+            "standard 应当等于 1K，不能掉到最低档 512"
+        );
+        // 显式请求 1K 也要走到同一格
+        assert_eq!(lookup_size(&table, "1:1", "1K").unwrap(), "1024x1024");
+    }
+
     #[test]
     fn lookup_size_falls_back_to_the_lowest_tier_for_unparseable_tier_names() {
-        // 数字档位的表里填了文字档位（老 profile 的 "standard"）：落到最低档，不报错
+        // 档位只到 2K/4K，而请求 1K：没有更低的档可降。
+        // 「只降不升」说的是不许悄悄升档多花钱，所以这里该报错，不是抬到 2K。
         let numeric = capability_with(&[
             ("1:1", "2K", "2048x2048"),
             ("1:1", "4K", "4096x4096"),
         ])
         .size_table;
-        assert_eq!(
-            lookup_size(&numeric, "1:1", "standard").unwrap(),
-            "2048x2048",
-            "档位名解析不出数值时应落到该比例最低档 2K，实际不是 2K"
+        let rejected = lookup_size(&numeric, "1:1", "1K").unwrap_err();
+        assert!(
+            rejected.message.contains("2K") && rejected.message.contains("4K"),
+            "报错要列出可用档位，实际 = {}",
+            rejected.message
         );
 
         // 平表（每个比例只有一个尺寸）：按字面命中，否则取该比例唯一那档

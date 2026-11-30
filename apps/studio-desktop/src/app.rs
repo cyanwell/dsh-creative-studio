@@ -2310,7 +2310,19 @@ impl StudioApp {
             }
             let tiers = table.get(&self.image_ratio).expect("ratio selected from table");
             if !tiers.contains_key(&self.image_tier) {
-                self.image_tier = tiers.keys().next().cloned().unwrap_or_default();
+                // ★ 默认档位要「落在当前比例的档位里」，不能全局写死。
+                //   照 dsh-image-gen studio.ts:190-199 的判据：
+                //   「全局 2K 默认在稀疏表上是错的 —— 某个比例的档位只到 1K 时，
+                //    要么直接拒绝，要么在用户还没碰任何东西之前就悄悄降采样。」
+                //   所以：优先 2K，其次 1K，再退该比例的最低档。
+                //
+                //   原来这里直接取 keys().next()。BTreeMap 按字符串序排，
+                //   碰巧 1K 排在 512 前面才没出事 —— 那是巧合，不是设计。
+                self.image_tier = ["2K", "1K"]
+                    .into_iter()
+                    .find(|tier| tiers.contains_key(*tier))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| tiers.keys().next().cloned().unwrap_or_default());
             }
         }
         if !caps.supports_custom_size {
