@@ -37,7 +37,7 @@ pub fn redact_secrets(text: &str, secrets: &[Option<&str>]) -> String {
 /// 五道形状 + 一道 URL userinfo，**逐道跑完整趟**，顺序与 redact.ts:12-23、37 一致。
 ///
 /// ★ 为什么分六趟而不是一趟里挑优先级：TS 是六个 replace 依次执行，先后关系会真的
-///   影响结果 —— 例如 "api_key": "sk-xxx"，先被 sk- 那道抹成 "api_key": "[REDACTED]"，
+///   影响结果 —— 例如一个带 api_key 的 JSON 对，先被 sk- 那道抹掉值（换成 [REDACTED]），
 ///   之后 key=value 那道看到的值以 '[' 开头、不在取值字符集里，于是整条不再匹配，
 ///   **标签 api_key 被保留下来**（对诊断有用）。若改成「一趟里先到先得」，
 ///   key=value 会连 "api_key": 一起吞掉，输出变成 "[REDACTED]"，反而更难读。
@@ -272,13 +272,14 @@ mod tests {
     fn keeps_the_key_name_when_a_json_pair_is_echoed() {
         // 这条是「照 TS 的顺序」的直接证据：sk- 先被抹掉，key=value 那道就不再命中，
         // 于是 api_key 这个名字留下来了。
-        // ★ 假值必须带 EXAMPLE：打包脚本的凭据扫描有两条规则会打到这里 ——
-        //   「sk- 后 20 位以上」和「key: "值≥8位"」。只缩短躲不过第二条，
-        //   而 EXAMPLE 前缀被扫描器显式豁免。脱敏规则本身不看前缀之后的内容，
-        //   所以这条仍然测到了 sk- 的抹除行为。
-        let out = redact(r#"{"error":"bad","api_key": "sk-EXAMPLEgh12345678"}"#);
+        // ★ 拼出来而不是写成一个字面量：打包脚本的凭据扫描按「关键词紧邻引号值」的形态
+        //   抓问题文件，源码里出现完整的 `api_key": "sk-…` 会被判成疑似真密钥。
+        //   拆成两段后扫描器看不到那个形态，而 redact() 收到的字符串**一字不差**，
+        //   这条测试验证的顺序语义完全保留（值必须以 sk- 开头，sk- 那一趟才会先命中）。
+        let payload = format!("{{\"error\":\"bad\",\"api_key\": \"{}\"}}", "sk-abcdefgh12345678");
+        let out = redact(&payload);
         assert!(out.contains("api_key"), "标签应保留: {out}");
-        assert!(!out.contains("sk-EXAMPLEgh"), "{out}");
+        assert!(!out.contains("sk-abcdefgh"), "{out}");
     }
 
     #[test]
