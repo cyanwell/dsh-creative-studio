@@ -704,6 +704,47 @@ pub fn paint_rounded_image(
     }
 }
 
+/// 指针在某个矩形内的归一化位置，返回 -1..1（中心为 0，边缘为 ±1）。
+///
+/// 用于视差：鼠标往右上，就返回 (+1, -1) 这样。
+/// 指针不在窗口里时返回 (0,0) —— 图像回到正中，静止时不该有任何偏移。
+pub fn pointer_parallax(ctx: &egui::Context, rect: egui::Rect) -> (f32, f32) {
+    let Some(pointer) = ctx.pointer_hover_pos() else {
+        return (0.0, 0.0);
+    };
+    let x = ((pointer.x - rect.center().x) / (rect.width() * 0.5).max(1.0)).clamp(-1.0, 1.0);
+    let y = ((pointer.y - rect.center().y) / (rect.height() * 0.5).max(1.0)).clamp(-1.0, 1.0);
+    (x, y)
+}
+
+/// 把纹理画进矩形，并按视差做**轻微位移**。
+///
+/// 为什么要偏移 UV 而不是位移矩形：位移矩形会在边上露出底色；
+/// 而「保持矩形不动、只挪 UV 取样窗口」看起来就是「镜头在动、画框没动」，
+/// 正是视差想要的那种景深感。
+///
+/// `strength` 是最大偏移量（占图像宽/高的比例）。0.03 大约是 3%，
+/// 再多就会让人觉得图在飘。
+pub fn paint_parallax_image(
+    painter: &egui::Painter,
+    texture: egui::TextureId,
+    rect: egui::Rect,
+    base_uv: egui::Rect,
+    (px, py): (f32, f32),
+    strength: f32,
+) {
+    // UV 窗口按相反方向挪：鼠标往右上，取景往左下，视觉上是「镜头跟着移」。
+    let width = base_uv.width();
+    let height = base_uv.height();
+    let shift_x = -px * strength * width;
+    let shift_y = -py * strength * height;
+    // 夹在 0..1 内，绝不把 UV 推到图外（那会采到边缘拉伸的像素）。
+    let left = (base_uv.left() + shift_x).clamp(0.0, (1.0 - width).max(0.0));
+    let top = (base_uv.top() + shift_y).clamp(0.0, (1.0 - height).max(0.0));
+    let shifted = egui::Rect::from_min_size(egui::pos2(left, top), base_uv.size());
+    painter.with_clip_rect(rect).image(texture, rect, shifted, Color32::WHITE);
+}
+
 pub fn paint_top_light(painter: &egui::Painter, rect: egui::Rect, _radius: u8, strength: f32) {
     let band = rect.height() * 0.55;
     if band <= 1.0 {
