@@ -142,6 +142,11 @@ impl StudioCore {
                created_at TEXT NOT NULL,
                updated_at TEXT NOT NULL
              );
+             -- 图库收藏：只存 asset_id，作品本身仍从 jobs 回执解析
+             CREATE TABLE IF NOT EXISTS gallery_favorites (
+               asset_id TEXT PRIMARY KEY NOT NULL,
+               created_at TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS projects (
                id TEXT PRIMARY KEY NOT NULL,
                title TEXT NOT NULL,
@@ -557,19 +562,60 @@ impl StudioCore {
         receipt.progress_percent = Some(5);
         self.save_job(&receipt)?;
 
-        let generated = match &payload {
-            ImageJobPayload::Generate(request) => self.generate_openai_image(request).await,
-            ImageJobPayload::Edit(request) => self.edit_openai_image(request).await,
+        // ★ 数量：Generate 请求带 count(1–4) 时就重复生成并逐张落盘。
+        // 与 dsh-image-gen 的语义一致 —— 那边是每个目标各发一次请求，
+        // 这里没有「多模型对比」的概念，所以退化成同参数重复 N 次。
+        // Edit 始终只出一张（改一张图不该变成多张）。
+        let count = match &payload {
+            ImageJobPayload::Generate(request) => request.count.unwrap_or(1).clamp(1, 4),
+            ImageJobPayload::Edit(_) => 1,
+        };
+        let mut generated: Vec<(Vec<u8>, String, u32, u32)> = Vec::with_capacity(count as usize);
+        let mut failure: Option<ApiError> = None;
+        for index in 0..count {
+            let attempt = match &payload {
+                ImageJobPayload::Generate(request) => self.generate_openai_image(request).await,
+                ImageJobPayload::Edit(request) => self.edit_openai_image(request).await,
+            };
+            match attempt {
+                Ok(image) => generated.push(image),
+                Err(error) => {
+                    // 已经有成功的就保留，没有就把错误交给下面统一处理
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if count > 1 {
+                // 进度按张数推进，界面能看到「2/3」这种中间态
+                receipt.progress_percent = Some(5 + (90 * (index + 1)) / count);
+                receipt.updated_at = Utc::now().to_rfc3339();
+                let _ = self.save_job(&receipt);
+            }
+        }
+        let generated = match failure {
+            Some(error) if generated.is_empty() => Err(error),
+            _ => Ok(generated),
         };
         match generated {
-            Ok((bytes, media_type, width, height)) => {
-                match self.write_image_asset(job_id, &bytes, &media_type, width, height) {
-                    Ok(asset) => {
+            Ok(images) => {
+                let mut stored = Vec::with_capacity(images.len());
+                let mut store_failed = false;
+                for (bytes, media_type, width, height) in &images {
+                    match self.write_image_asset(job_id, bytes, media_type, *width, *height) {
+                        Ok(asset) => stored.push(asset),
+                        Err(_) => {
+                            store_failed = true;
+                            break;
+                        }
+                    }
+                }
+                match (store_failed, stored.is_empty()) {
+                    (false, false) => {
                         receipt.state = JobState::Succeeded;
                         receipt.progress_percent = Some(100);
-                        receipt.artifacts.push(asset);
+                        receipt.artifacts.extend(stored);
                     }
-                    Err(_) => {
+                    _ => {
                         receipt.state = JobState::Failed;
                         receipt.progress_percent = None;
                         receipt.error = Some(ApiError {
@@ -1762,6 +1808,7 @@ mod tests {
             frame_duration_ms: frame_count.map(|_| 80),
             extra_body: Some(json!({"seed": 17})),
             request_id: Some(request_id),
+            count: None,
         }
     }
 

@@ -41,6 +41,7 @@ fn api_origin_for_port(port: Option<&str>) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
     Home,
+    Gallery,
     CloudImage,
     PromptWorkbench,
     ComfyUi,
@@ -49,8 +50,9 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Home,
+        Self::Gallery,
         Self::CloudImage,
         Self::PromptWorkbench,
         Self::ComfyUi,
@@ -61,6 +63,7 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Self::Home => "创作首页",
+            Self::Gallery => "作品图库",
             Self::CloudImage => "云端生图",
             Self::PromptWorkbench => "提示词工坊",
             Self::ComfyUi => "本地丹房",
@@ -72,6 +75,7 @@ impl Section {
     fn subtitle(self) -> &'static str {
         match self {
             Self::Home => "最近作品与创作入口",
+            Self::Gallery => "浏览、搜索、收藏全部作品",
             Self::CloudImage => "生成图片或用参考图编辑",
             Self::PromptWorkbench => "整理、解析并编译提示词",
             Self::ComfyUi => "检查本地引擎与模型状态",
@@ -122,8 +126,13 @@ struct JobProgress {
 
 struct GalleryEntry {
     item: GalleryItem,
+    /// 网格用的小图（320px 边长）。便宜，适合铺一屏。
     texture: Option<egui::TextureHandle>,
     thumbnail_loading: bool,
+    /// 预览用的原图纹理。缩略图放大到整屏会糊，所以大图单独取一次并缓存；
+    /// 同一张只取一次，切来切去不会反复冷加载。
+    preview: Option<egui::TextureHandle>,
+    preview_loading: bool,
 }
 
 struct GeneratedAsset {
@@ -252,6 +261,24 @@ pub struct StudioApp {
     gallery_selected: usize,
     gallery_loading: bool,
     gallery_thumbnail_requested: HashSet<String>,
+    /// 已请求过原图预览的作品 key（避免切来切去反复冷加载）
+    gallery_preview_requested: HashSet<String>,
+    /// 缩略图重试队列：(作品 key, 下次可重试时刻, 已试次数)
+    gallery_retry: Vec<(String, Instant, u8)>,
+    /// 云端生图：一次生成几张（1–4）
+    image_count: u8,
+    /// 图库页：搜索词
+    gallery_query: String,
+    /// 图库页：媒体类型筛选（空=全部）
+    gallery_media: String,
+    /// 图库页：只看收藏
+    gallery_favorite_only: bool,
+    /// 图库页：下一页游标；None 表示到底
+    gallery_next_cursor: Option<String>,
+    /// 图库页：上一页请求使用的游标（用于「加载更多」）
+    gallery_page_cursor: Option<String>,
+    /// 图库页：满足条件的总条数
+    gallery_total: usize,
     gallery_open_after_download: HashSet<String>,
     gallery_save_targets: HashMap<String, PathBuf>,
     save_status: String,
@@ -265,10 +292,29 @@ impl StudioApp {
         let worker_credentials: Arc<dyn CredentialProvider> = credentials.clone();
         let (work_tx, work_rx) = mpsc::channel::<WorkItem>();
         let (result_tx, result_rx) = mpsc::channel::<WorkResult>();
-        thread::Builder::new()
-            .name("studio-api-worker".into())
-            .spawn(move || {
-                while let Ok(work) = work_rx.recv() {
+        // ★ 1 个 worker。曾经开过 4 个想加速缩略图，结果是：
+        // Core 侧缩略图信号量只有 2，超出的立刻拿到 503 busy，
+        // 而客户端当时不重试 —— 网格里就只有一两张图能出来。
+        // 现在并发靠 Core 内部（2 槽）+ 客户端失败重试，接收端保持单点。
+        let work_rx = Arc::new(Mutex::new(work_rx));
+        for index in 0..1 {
+            let work_rx = work_rx.clone();
+            let result_tx = result_tx.clone();
+            let worker_credentials = worker_credentials.clone();
+            thread::Builder::new()
+                .name(format!("studio-api-worker-{index}"))
+                .spawn(move || loop {
+                    // 这里刻意只有一个接收点：std 的 mpsc Receiver 不能克隆，
+                    // 想多线程消费就得持锁 —— 而持锁等方法等于把并发又串回去。
+                    // 所以接收端由一把锁串起来，真正的并发在 Core 侧（缩略图 2 槽）。
+                    let work = {
+                        let receiver = match work_rx.lock() {
+                            Ok(receiver) => receiver,
+                            Err(_) => return,
+                        };
+                        receiver.recv()
+                    };
+                    let Ok(work) = work else { return };
                     let result = ApiClient::new(&work.origin, worker_credentials.clone())
                         .and_then(|client| client.execute(work.call));
                     let _ = result_tx.send(WorkResult {
@@ -276,10 +322,14 @@ impl StudioApp {
                         label: work.label,
                         result,
                     });
-                }
-            })
-            .expect("API worker thread must start");
+                })
+                .expect("API worker thread must start");
+        }
         let mut app = Self {
+            // 起始页固定为首页。
+            // 曾经用 CREATIVE_STUDIO_START 环境变量覆盖起始页（为了截图方便），
+            // 但那条路径会让窗口创建成 6×6 的空壳 —— 一个只为验收服务的开关
+            // 反过来破坏验收，不如去掉。
             selected: Section::Home,
             api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
@@ -359,6 +409,15 @@ impl StudioApp {
             gallery_selected: 0,
             gallery_loading: false,
             gallery_thumbnail_requested: HashSet::new(),
+            gallery_preview_requested: HashSet::new(),
+            gallery_retry: Vec::new(),
+            gallery_query: String::new(),
+            gallery_media: String::new(),
+            gallery_favorite_only: false,
+            image_count: 1,
+            gallery_next_cursor: None,
+            gallery_page_cursor: None,
+            gallery_total: 0,
             gallery_open_after_download: HashSet::new(),
             gallery_save_targets: HashMap::new(),
             save_status: String::new(),
@@ -376,6 +435,125 @@ impl StudioApp {
         });
     }
 
+    /// 请求图库第一页（筛选条件变化时调用）。
+    /// 收藏状态变化后重新取第一页（收藏筛选下做增量会与筛选条件打架）。
+    /// 切换页面：进入图库时拉第一页。
+    ///
+    /// ★ 一定要拉，不能"有数据就跳过"：首页用 /gallery/recent 填过同一份
+    /// gallery_items，那份只有 8 条、且走的是另一条构造路径。
+    /// 直接复用会让图库显示成"首页的副本"，筛选与分页也都不对。
+    fn go_to(&mut self, section: Section) {
+        let entering_gallery = section == Section::Gallery && self.selected != Section::Gallery;
+        self.selected = section;
+        if entering_gallery && !self.gallery_loading {
+            self.queue_gallery_page();
+        }
+    }
+
+    fn queue_gallery_refresh(&mut self) {
+        self.gallery_thumbnail_requested.clear();
+        self.gallery_preview_requested.clear();
+        self.queue(
+            Section::Gallery,
+            "gallery_page_head",
+            ApiCall::GalleryPage {
+                limit: 48,
+                cursor: None,
+                media: Some(self.gallery_media.clone()),
+                query: Some(self.gallery_query.clone()),
+                favorite: self.gallery_favorite_only.then(|| "yes".to_owned()),
+            },
+        );
+    }
+
+    fn queue_gallery_page(&mut self) {
+        self.gallery_next_cursor = None;
+        self.gallery_items.clear();
+        // ★ 必须同时清掉去重集合。原来只清了列表：上一轮留下的 key 还在里面，
+        // 于是新列表的缩略图请求全被当作"已经请求过"挡掉 —— 表现就是
+        // 网格里只有第一张有图、其余永远是空框。
+        self.gallery_thumbnail_requested.clear();
+        self.gallery_preview_requested.clear();
+        self.gallery_selected = 0;
+        self.gallery_loading = true;
+        self.queue(
+            Section::Gallery,
+            "gallery_page_head",
+            ApiCall::GalleryPage {
+                limit: 48,
+                cursor: None,
+                media: Some(self.gallery_media.clone()),
+                query: Some(self.gallery_query.clone()),
+                favorite: self.gallery_favorite_only.then(|| "yes".to_owned()),
+            },
+        );
+    }
+
+    /// 追加下一页（沿用上一次的 nextCursor）。
+    fn queue_gallery_more(&mut self) {
+        let Some(cursor) = self.gallery_next_cursor.clone() else { return; };
+        self.gallery_page_cursor = Some(cursor.clone());
+        self.gallery_loading = true;
+        self.queue(
+            Section::Gallery,
+            "gallery_page_more",
+            ApiCall::GalleryPage {
+                limit: 48,
+                cursor: Some(cursor),
+                media: Some(self.gallery_media.clone()),
+                query: Some(self.gallery_query.clone()),
+                favorite: self.gallery_favorite_only.then(|| "yes".to_owned()),
+            },
+        );
+    }
+
+    /// 把一页结果并入列表；append=false 表示这是第一页。
+    fn apply_gallery_page(&mut self, page: api::GalleryPage, append: bool) {
+        if !append {
+            self.gallery_items.clear();
+        }
+        let incoming = page.items.len();
+        for item in page.items {
+            self.gallery_items.push(GalleryEntry { item, texture: None, thumbnail_loading: false, preview: None, preview_loading: false });
+        }
+        self.gallery_total = page.total;
+        self.gallery_next_cursor = page.next_cursor;
+        self.gallery_loading = false;
+        self.gallery_page_cursor = None;
+        // 只补前 24 张缩略图：一次并发太多请求会把这台机器拖慢
+        let start = if append { self.gallery_items.len().saturating_sub(incoming) } else { 0 };
+        let end = self.gallery_items.len().min(start + 24);
+        for index in start..end {
+            self.queue_gallery_thumbnail(index);
+        }
+    }
+
+    /// 取选中作品的原图，用来做中央预览。
+    ///
+    /// 网格用的是缩略图（320px 左右，铺一屏便宜）；把它放大到整屏必然糊，
+    /// 所以大图单独取一次：下载原图时顺带带回 1024px 的预览像素，
+    /// 解码成本已经在那条路径里付过，这里只建纹理。
+    fn queue_gallery_preview(&mut self, index: usize) {
+        let Some(entry) = self.gallery_items.get(index) else { return };
+        if entry.preview.is_some() || entry.preview_loading {
+            return;
+        }
+        let key = format!("{}:{}", entry.item.job_id, entry.item.asset_id);
+        if !self.gallery_preview_requested.insert(key.clone()) {
+            return;
+        }
+        let job_id = entry.item.job_id.clone();
+        let asset_id = entry.item.asset_id.clone();
+        if let Some(entry) = self.gallery_items.get_mut(index) {
+            entry.preview_loading = true;
+        }
+        self.queue(
+            Section::Gallery,
+            &format!("gallery_preview:{key}"),
+            ApiCall::GalleryPreview { job_id, asset_id },
+        );
+    }
+
     fn queue_gallery_thumbnail(&mut self, index: usize) {
         let Some(item) = self.gallery_items.get(index).map(|entry| entry.item.clone()) else { return; };
         let key = format!("{}:{}", item.job_id, item.asset_id);
@@ -384,7 +562,7 @@ impl StudioApp {
         self.queue(
             Section::Home,
             &format!("gallery_thumbnail:{key}"),
-            ApiCall::GalleryThumbnail { job_id: item.job_id, asset_id: item.asset_id },
+            ApiCall::GalleryThumbnail { job_id: item.job_id, asset_id: item.asset_id, edge: Some(640) },
         );
     }
 
@@ -440,6 +618,7 @@ impl StudioApp {
         while let Ok(result) = self.result_rx.try_recv() {
             self.accept_result(ctx, result);
         }
+        self.queue_due_gallery_retries();
         self.queue_due_job_polls();
         self.queue_due_comfy_history();
     }
@@ -453,6 +632,37 @@ impl StudioApp {
         self.comfy_history_polls_left -= 1;
         self.comfy_history_in_flight = true;
         self.queue(Section::ComfyUi, "comfy_history", ApiCall::ComfyHistory { prompt_id: self.comfy_prompt_id.clone() });
+    }
+
+    /// 到点了就重发失败的缩略图请求。
+    fn queue_due_gallery_retries(&mut self) {
+        if self.gallery_retry.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .gallery_retry
+            .iter()
+            .filter(|(_, when, _)| *when <= now)
+            .map(|(key, _, _)| key.clone())
+            .collect();
+        for key in due {
+            self.gallery_retry.retain(|(existing, _, _)| existing != &key);
+            let Some(index) = self
+                .gallery_items
+                .iter()
+                .position(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key)
+            else {
+                continue;
+            };
+            if self.gallery_items[index].texture.is_some() {
+                continue;
+            }
+            // 重试要绕过去重集合，否则会被自己挡住
+            self.gallery_thumbnail_requested.remove(&key);
+            self.gallery_items[index].thumbnail_loading = false;
+            self.queue_gallery_thumbnail(index);
+        }
     }
 
     fn queue_due_job_polls(&mut self) {
@@ -484,7 +694,9 @@ impl StudioApp {
                     self.core_state = "Core 未连接".to_owned();
                     self.core_tone = ERR;
                 }
-                if label == "gallery_recent" { self.gallery_loading = false; }
+                if label == "gallery_recent" || label == "gallery_page_head" || label == "gallery_page_more" {
+                    self.gallery_loading = false;
+                }
                 if let Some(key) = label.strip_prefix("gallery_thumbnail:") {
                     self.gallery_thumbnail_requested.remove(key);
                     if let Some(entry) = self.gallery_items.iter_mut().find(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key) {
@@ -532,7 +744,7 @@ impl StudioApp {
                     if reply.http_status < 400 {
                         if let Some(items) = decode_gallery_items(&reply.body) {
                             self.gallery_items = items.into_iter().take(8)
-                                .map(|item| GalleryEntry { item, texture: None, thumbnail_loading: false }).collect();
+                                .map(|item| GalleryEntry { item, texture: None, thumbnail_loading: false, preview: None, preview_loading: false }).collect();
                             self.gallery_selected = 0;
                             self.gallery_thumbnail_requested.clear();
                             if !self.gallery_items.is_empty() { self.queue_gallery_thumbnail(0); }
@@ -542,17 +754,35 @@ impl StudioApp {
                         }
                     }
                 }
+                if label == "gallery_page_head" || label == "gallery_page_more" {
+                    // ★ 这段原来缺失：请求发得出去，但没有任何人把回来的数据写进列表，
+                    // 于是图库永远停在"正在读取作品…"。
+                    let append = label.ends_with("_more");
+                    self.gallery_loading = false;
+                    if reply.http_status < 400 {
+                        match decode_gallery_page(&reply.body) {
+                            Some(page) => self.apply_gallery_page(page, append),
+                            None => {
+                                tone = ERR;
+                                status = "Core 返回的作品分页格式无效。".to_owned();
+                            }
+                        }
+                    }
+                }
                 if let Some(key) = label.strip_prefix("gallery_thumbnail:") {
                     let is_selected = self.gallery_items.get(self.gallery_selected)
                         .is_some_and(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key);
-                    let texture = if is_selected {
-                        reply.thumbnail_preview.take().map(|preview| {
-                            let image = egui::ColorImage::from_rgba_unmultiplied([preview.width, preview.height], &preview.rgba);
-                            // 同时生成毛玻璃底板：模糊只在这一刻算一次，之后每帧只是纹理采样。
+                    // ★ 所有缩略图都要载入纹理，而不只是选中那张。
+                    // 原来只在 is_selected 时建纹理，图库里就只有第一张能显示，
+                    // 其余永远是"…"。毛玻璃底板仍然只给选中项算（那个开销大）。
+                    let texture = reply.thumbnail_preview.take().map(|preview| {
+                        let image = egui::ColorImage::from_rgba_unmultiplied([preview.width, preview.height], &preview.rgba);
+                        if is_selected {
+                            // 模糊只在这一刻算一次，之后每帧只是纹理采样
                             self.backdrop.rebuild(ctx, &image, key);
-                            ctx.load_texture(format!("gallery_{}", key.replace(':', "_")), image, egui::TextureOptions::LINEAR)
-                        })
-                    } else { None };
+                        }
+                        ctx.load_texture(format!("gallery_{}", key.replace(':', "_")), image, egui::TextureOptions::LINEAR)
+                    });
                     let texture_loaded = texture.is_some();
                     if let Some(entry) = self.gallery_items.iter_mut().find(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key) {
                         entry.thumbnail_loading = false;
@@ -560,8 +790,46 @@ impl StudioApp {
                     }
                     if !is_selected || !texture_loaded { self.gallery_thumbnail_requested.remove(key); }
                 }
+                if let Some(key) = label.strip_prefix("gallery_preview:") {
+                    // 高清预览：1280 边长，建纹理后缓存在条目上，
+                    // 之后切回同一张直接用，不再冷加载。
+                    let texture = reply.thumbnail_preview.take().map(|preview| {
+                        let image = egui::ColorImage::from_rgba_unmultiplied([preview.width, preview.height], &preview.rgba);
+                        ctx.load_texture(format!("preview_{}", key.replace(':', "_")), image, egui::TextureOptions::LINEAR)
+                    });
+                    let loaded = texture.is_some();
+                    if let Some(entry) = self.gallery_items.iter_mut().find(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key) {
+                        entry.preview_loading = false;
+                        entry.preview = texture;
+                    }
+                    if !loaded {
+                        self.gallery_preview_requested.remove(key);
+                    }
+                }
                 if tone == ERR {
-                    if let Some(key) = label.strip_prefix("gallery_thumbnail:") { self.gallery_thumbnail_requested.remove(key); }
+                    if let Some(key) = label.strip_prefix("gallery_thumbnail:") {
+                        // Core 的缩略图信号量只有 2，并发一高就回 503 busy。
+                        // 失败不能就这么算了 —— 排进重试队列，退避后再来，
+                        // 否则那几张永远停在"载入中"。
+                        self.gallery_thumbnail_requested.remove(key);
+                        let attempt = self
+                            .gallery_retry
+                            .iter()
+                            .find(|(existing, _, _)| existing == key)
+                            .map(|(_, _, count)| count.saturating_add(1))
+                            .unwrap_or(1);
+                        if attempt <= 6 {
+                            let delay_ms = 180u64 * u64::from(attempt);
+                            self.gallery_retry.retain(|(existing, _, _)| existing != key);
+                            self.gallery_retry.push((key.to_owned(), Instant::now() + Duration::from_millis(delay_ms), attempt));
+                        }
+                    }
+                    if let Some(key) = label.strip_prefix("gallery_preview:") {
+                        self.gallery_preview_requested.remove(key);
+                        if let Some(entry) = self.gallery_items.iter_mut().find(|entry| format!("{}:{}", entry.item.job_id, entry.item.asset_id) == key) {
+                            entry.preview_loading = false;
+                        }
+                    }
                     if let Some(asset_key) = label.strip_prefix("asset_download:") {
                         self.requested_assets.remove(asset_key);
                     }
@@ -887,25 +1155,29 @@ impl StudioApp {
                     let hovered = response.hovered();
                     let painter = ui.painter();
                     let radius = egui::CornerRadius::same(theme::RADIUS_SMALL);
-                    if selected || hovered {
+                    // 悬停与选中都走弹簧：底色淡入、指示条从左侧滑出，而不是硬切
+                    let hov = theme::hover_progress(ui.ctx(), ("nav_hover", index), hovered);
+                    let sel = theme::hover_progress(ui.ctx(), ("nav_sel", index), selected);
+                    if hov > 0.01 || sel > 0.01 {
+                        let alpha = (12.0 * hov + 58.0 * sel) as u8;
                         painter.rect_filled(
                             rect,
                             radius,
-                            if selected {
-                                Color32::from_rgba_unmultiplied(70, 110, 180, 70)
-                            } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 12)
-                            },
+                            Color32::from_rgba_unmultiplied(70, 110, 180, alpha),
                         );
                     }
-                    if selected {
+                    if sel > 0.01 {
+                        // 指示条高度与位置随弹簧推进，选中切换时有"长出来"的感觉
+                        let bar_h = (rect.height() - 20.0) * theme::swift(sel);
                         let bar = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() - 8.0, rect.top() + 10.0),
-                            Vec2::new(3.0, rect.height() - 20.0),
+                            egui::pos2(rect.left() - 8.0, rect.center().y - bar_h * 0.5),
+                            Vec2::new(3.0, bar_h),
                         );
                         painter.rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+                        // 指示条外侧一圈微光
+                        painter.rect_filled(bar.expand(2.0), egui::CornerRadius::same(3), Color32::from_rgba_unmultiplied(63, 130, 240, (26.0 * sel) as u8));
                     }
-                    let tint = if selected { theme::ENTRY_TINTS[index.min(4)] } else { theme::FAINT };
+                    let tint = if selected { theme::ENTRY_TINTS[index.min(5)] } else { theme::FAINT };
                     theme::glyph(painter, egui::pos2(rect.left() + 18.0, rect.center().y), index as u8, tint);
                     painter.text(
                         egui::pos2(rect.left() + 36.0, rect.center().y),
@@ -915,7 +1187,7 @@ impl StudioApp {
                         if selected { theme::INK } else { theme::DIM },
                     );
                     if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                    if response.clicked() { self.selected = *section; }
+                    if response.clicked() { self.go_to(*section); }
                     ui.add_space(2.0);
                 }
                 ui.add_space(18.0);
@@ -974,6 +1246,14 @@ impl StudioApp {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(26, 20)),
             )
             .show(ctx, |ui| {
+                // ★ 背景层必须真的画出来。之前这里只有一句注释说"已经铺好"，
+                // 而 paint_backdrop 从来没有被调用过 —— 于是整屏是纯色 BG，
+                // 玻璃没有任何光可透，写再多玻璃参数都只是换个灰。
+                let screen = ui.max_rect();
+                let time = ui.ctx().input(|i| i.time);
+                // hero 封面图留空：现在还没有"整窗大背景图"的数据源，
+                // 先把渐变与光斑铺上 —— 这是玻璃能不能成立的前提。
+                theme::paint_backdrop(ui.painter(), screen, time, true, None);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -990,6 +1270,7 @@ impl StudioApp {
                         ui.add_space(theme::space::L);
                         match self.selected {
                             Section::Home => self.draw_home(ui),
+            Section::Gallery => self.draw_gallery(ui),
                             Section::CloudImage => self.draw_cloud_image(ui),
                             Section::PromptWorkbench => self.draw_prompt_workbench(ui),
                             Section::ComfyUi => self.draw_comfy(ui),
@@ -1035,7 +1316,26 @@ impl StudioApp {
         let (hero_rect, _) = ui.allocate_exact_size(hero_size, egui::Sense::hover());
         let selected = self.gallery_items.get(self.gallery_selected);
         let painter = ui.painter_at(hero_rect);
-        painter.rect_filled(hero_rect, egui::CornerRadius::same(theme::RADIUS_PANEL), Color32::from_rgb(18, 24, 38));
+        // ★ 这里原来是纯色 from_rgb(18,24,38) —— 一整块死板的深蓝，把背景光全挡住，
+        // 首页看上去就是"一个空盒子"。改成玻璃：透光、带内高光与投影。
+        let hero_radius = egui::CornerRadius::same(theme::RADIUS_PANEL);
+        for (spread, alpha) in [(14.0f32, 26u8), (7.0, 34), (3.0, 46)] {
+            painter.rect_filled(
+                hero_rect.expand(spread),
+                egui::CornerRadius::same((theme::RADIUS_PANEL as f32 + spread) as u8),
+                Color32::from_rgba_unmultiplied(4, 8, 20, alpha),
+            );
+        }
+        painter.rect_filled(hero_rect, hero_radius, if selected.and_then(|e| e.texture.as_ref()).is_some() { Color32::from_rgb(12, 16, 24) } else { theme::GLASS });
+        if selected.and_then(|e| e.texture.as_ref()).is_none() {
+            // 空态也给一点光，玻璃才有质感
+            theme::paint_glass_sheen(&painter, hero_rect, theme::RADIUS_PANEL);
+        }
+        painter.rect_stroke(hero_rect, hero_radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)), egui::StrokeKind::Inside);
+        painter.line_segment(
+            [egui::pos2(hero_rect.left() + 24.0, hero_rect.top() + 1.0), egui::pos2(hero_rect.right() - 24.0, hero_rect.top() + 1.0)],
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 44)),
+        );
         if let Some(texture) = selected.and_then(|entry| entry.texture.as_ref()) {
             let image = texture.size_vec2();
             let target_aspect = hero_rect.width() / hero_rect.height();
@@ -1238,7 +1538,7 @@ impl StudioApp {
             ui.horizontal(|ui| {
                 for (index, (section, title, subtitle)) in ENTRIES.iter().enumerate() {
                     if theme::entry_card(ui, index, title, subtitle).clicked() {
-                        self.selected = *section;
+                        self.go_to(*section);
                     }
                     ui.add_space(theme::space::M);
                 }
@@ -1279,6 +1579,220 @@ impl StudioApp {
         }
     }
 
+    /// 作品图库：搜索 / 类型筛选 / 只看收藏 / 缩略图网格 / 加载更多。
+    ///
+    /// 网格尺寸与左侧缩略栏同源（78px 起、gap 6、正方形），
+    /// 因为它们是同一个信息（作品缩略图），跨页面换一套尺寸会显得不是一套东西。
+    fn draw_gallery(&mut self, ui: &mut egui::Ui) {
+        theme::glass_card().show(ui, |ui| {
+            // 第一行：搜索框 + 只看收藏
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("搜索").size(11.5).color(FAINT));
+                // 先给复选框留出固定宽度，再让输入框吃掉剩下的 —— 否则复选框会被挤出边界
+                let width = (ui.available_width() - 92.0).max(160.0);
+                // ★ 只用 TextEdit::background_color 不够：它会被外层 Frame 的填充覆盖，
+                // 结果仍是白底。这里用一层深色 Frame 兜住，输入框自身保持透明。
+                let response = theme::glass_sunken()
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            Vec2::new(width - 18.0, 26.0),
+                            egui::TextEdit::singleline(&mut self.gallery_query)
+                                .hint_text("提示词或模型名")
+                                .background_color(Color32::TRANSPARENT)
+                                .text_color(TEXT)
+                                .frame(false),
+                        )
+                    })
+                    .inner;
+                if response.changed() {
+                    self.gallery_page_cursor = None;
+                    self.queue_gallery_page();
+                }
+                let mut favorite = self.gallery_favorite_only;
+                if ui.checkbox(&mut favorite, "只看收藏").changed() {
+                    self.gallery_favorite_only = favorite;
+                    self.gallery_page_cursor = None;
+                    self.queue_gallery_page();
+                }
+            });
+            ui.add_space(8.0);
+            // 第二行：类型筛选（胶囊，等价于成熟工作台的 provider/ratio 筛选）
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (value, label) in [("", "全部"), ("image", "图片"), ("video", "视频"), ("image/gif", "GIF")] {
+                    let active = self.gallery_media.as_str() == value;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(62.0, 26.0), egui::Sense::click());
+                    let radius = egui::CornerRadius::same(7);
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, radius, if active { Color32::from_rgba_unmultiplied(46, 92, 190, 70) } else { theme::GLASS_LO });
+                    painter.rect_stroke(rect, radius, Stroke::new(1.0, if active { ACCENT } else { theme::EDGE }), egui::StrokeKind::Inside);
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.5), if active { TEXT } else { MUTED });
+                    if response.clicked() && !active {
+                        self.gallery_media = value.to_owned();
+                        self.gallery_page_cursor = None;
+                        self.queue_gallery_page();
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("刷新").clicked() {
+                        self.gallery_page_cursor = None;
+                        self.queue_gallery_page();
+                    }
+                    let shown = self.gallery_total.max(self.gallery_items.len());
+                    ui.label(RichText::new(format!("共 {shown} 件")).size(11.0).color(FAINT));
+                });
+            });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            if self.gallery_items.is_empty() {
+                ui.add_space(60.0);
+                ui.vertical_centered(|ui| {
+                    let label = if self.gallery_loading { "正在读取作品…" } else { "还没有作品。生成一张，它就会出现在这里。" };
+                    ui.label(RichText::new(label).size(12.5).color(FAINT));
+                });
+                ui.add_space(60.0);
+                return;
+            }
+            // 作品卡片网格：图 + 模型名 + 提示词摘要 + 尺寸·时间 + 收藏。
+            // 尺寸取自 dsh-image-gen 图库：卡片约 260 宽、行列 gap 14，能在 1400 宽下排 4–5 列。
+            let card_w = 246.0f32;
+            let gap = 14.0f32;
+            let text_h = 64.0f32;
+            let mut chosen = None;
+            let mut favorite_target = None;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                // ★ 宽度必须在 ScrollArea 内部取：外面取到的是滚动条之前的宽度，
+                // 按那个算列数会多排一列，最后一张被挤出右边界。
+                // 留出滚动条与描边的余量：按满宽算会让最后一列被右边界切掉。
+                let available = (ui.available_width() - 16.0).max(200.0);
+                let mut columns = (((available + gap) / (card_w + gap)).floor() as usize).max(1);
+                // 兜底：万一算出来仍然越界，就减一列，绝不让行宽超过 available。
+                while columns > 1 && columns as f32 * card_w + (columns as f32 - 1.0) * gap > available {
+                    columns -= 1;
+                }
+                let side = ((available - gap * (columns as f32 - 1.0)) / columns as f32).max(120.0);
+                // 生成图多为 1:1 或 3:2；图区用接近方形（0.88）能让 1:1 的图少裁一点，
+                // 之前 0.72 会把方图上下切掉近三成，看着像"只显示了局部"。
+                let image_h = (side * 0.88).round();
+                let card_h = image_h + text_h;
+                let mut index = 0usize;
+                while index < self.gallery_items.len() {
+                    // 每一行先向布局申请一条完整的横向带，再在这条带里按像素摆卡片。
+                    // 最稳：行宽就是 available，卡片坐标自己算，不依赖 horizontal 的
+                    // item_spacing 累积 —— 那样最后一行不足列数时会整体左移叠在一起。
+                    let row_count = (self.gallery_items.len() - index).min(columns);
+                    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(available, card_h), egui::Sense::hover());
+                    {
+                        for offset in 0..row_count {
+                            let i = index + offset;
+                            let selected = self.gallery_selected == i;
+                            let card_left = row_rect.left() + offset as f32 * (side + gap);
+                            let card_rect = egui::Rect::from_min_size(egui::pos2(card_left, row_rect.top()), Vec2::new(side, card_h));
+                            let response = ui.interact(card_rect, ui.id().with(("gal_card", i)), egui::Sense::click());
+                            let (rect, response) = (card_rect, response);
+                            let hover = theme::hover_progress(ui.ctx(), ("gal_hover", i), response.hovered());
+                            let sel = theme::hover_progress(ui.ctx(), ("gal_sel", i), selected);
+                            // 抬起：整张卡上浮 2px，阴影跟着加深
+                            let rect = rect.translate(egui::vec2(0.0, -2.0 * hover));
+                            let radius = egui::CornerRadius::same(12);
+                            let painter = ui.painter();
+                            for (spread, base) in [(6.0f32, 24u8), (3.0, 30), (1.0, 36)] {
+                                let alpha = (base as f32 * (0.6 + 0.4 * hover)) as u8;
+                                painter.rect_filled(rect.expand(spread), egui::CornerRadius::same((12.0 + spread) as u8), Color32::from_rgba_unmultiplied(4, 8, 20, alpha));
+                            }
+                            // 卡片底：比面板再深一档并更实，否则在这块深色背景上
+                            // 边框整片看不见，卡片像浮在空里（截图里就是这样）。
+                            let base_alpha = (206.0 + 22.0 * hover) as u8;
+                            painter.rect_filled(rect, radius, Color32::from_rgba_unmultiplied(26, 29, 37, base_alpha));
+                            painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18 + (26.0 * hover) as u8)), egui::StrokeKind::Inside);
+                            // 图片区：上半部分，圆角只在上两角
+                            let image_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), image_h));
+                            let image_radius = egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 };
+                            let _ = image_radius;
+                            if let Some(texture) = self.gallery_items[i].texture.clone() {
+                                let size = texture.size_vec2();
+                                let target = image_rect.width() / image_rect.height().max(1.0);
+                                let actual = size.x / size.y.max(1.0);
+                                // 铺满 + 居中裁切（等价 object-fit: cover）
+                                let uv = if actual > target {
+                                    let crop = target / actual;
+                                    egui::Rect::from_min_max(egui::pos2((1.0 - crop) * 0.5, 0.0), egui::pos2((1.0 + crop) * 0.5, 1.0))
+                                } else {
+                                    let crop = actual / target;
+                                    egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - crop) * 0.5), egui::pos2(1.0, (1.0 + crop) * 0.5))
+                                };
+                                painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                            } else {
+                                painter.rect_filled(image_rect, egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, theme::GLASS_LO);
+                                painter.text(image_rect.center(), egui::Align2::CENTER_CENTER, "载入中", egui::FontId::proportional(12.0), FAINT);
+                            }
+                            // 文字区：模型名 / 提示词一行 / 尺寸·时间
+                            let item = &self.gallery_items[i].item;
+                            let text_left = rect.left() + 12.0;
+                            let mut ty = image_rect.bottom() + 9.0;
+                            let model = item.model.clone().unwrap_or_else(|| media_type_label(&item.media_type).to_owned());
+                            painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, &model, egui::FontId::proportional(11.5), Color32::from_rgb(150, 200, 255));
+                            ty += 17.0;
+                            let prompt = item.prompt.clone().unwrap_or_else(|| "（没有记录提示词）".to_owned());
+                            painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, truncate_chars(&prompt, 26), egui::FontId::proportional(12.0), TEXT);
+                            ty += 18.0;
+                            let size_label = match (item.width, item.height) {
+                                (Some(w), Some(h)) => format!("{w}×{h} · {}", gallery_created_at(&item.created_at)),
+                                _ => gallery_created_at(&item.created_at),
+                            };
+                            painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, size_label, egui::FontId::proportional(10.5), FAINT);
+                            // 收藏角标：右上角一颗星，悬停才浮出未收藏的那颗
+                            let favorite = self.gallery_items[i].item.favorite;
+                            if favorite || hover > 0.05 {
+                                let center = egui::pos2(rect.right() - 13.0, rect.top() + 13.0);
+                                painter.circle_filled(center, 9.0, Color32::from_rgba_unmultiplied(12, 16, 26, (200.0 * if favorite { 1.0 } else { hover }) as u8));
+                                theme::star(painter, center, 6.0, if favorite { Color32::from_rgb(255, 206, 92) } else { Color32::from_rgba_unmultiplied(255, 255, 255, (200.0 * hover) as u8) });
+                                let star_rect = egui::Rect::from_center_size(center, Vec2::splat(22.0));
+                                if hover > 0.2 && ui.ctx().pointer_hover_pos().is_some_and(|p| star_rect.contains(p)) && ui.input(|i| i.pointer.primary_clicked()) {
+                                    favorite_target = Some(self.gallery_items[i].item.asset_id.to_string());
+                                }
+                            }
+                            if sel > 0.01 {
+                                painter.rect_stroke(rect, radius, Stroke::new(2.0, Color32::from_rgba_unmultiplied(63, 130, 240, (255.0 * sel) as u8)), egui::StrokeKind::Inside);
+                            } else if hover > 0.01 {
+                                painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(63, 130, 240, (130.0 * hover) as u8)), egui::StrokeKind::Inside);
+                            }
+                            if response.clicked() {
+                                chosen = Some(i);
+                            }
+                            let item = &self.gallery_items[i].item;
+                            let size = match (item.width, item.height) {
+                                (Some(w), Some(h)) => format!("{w}×{h}"),
+                                _ => "尺寸未知".to_owned(),
+                            };
+                            response.on_hover_text(format!("{} · {} · {}", media_type_label(&item.media_type), size, gallery_created_at(&item.created_at)));
+                        }
+                    }
+                    ui.add_space(gap);
+                    index += columns;
+                }
+                // 加载更多：还有下一页时给一个明确的入口，不做无限滚动（滚到底再加载容易误判"没反应"）
+                if self.gallery_next_cursor.is_some() {
+                    ui.add_space(6.0);
+                    if ui.add_sized(Vec2::new(ui.available_width(), 32.0), egui::Button::new("加载更多")).clicked() {
+                        self.queue_gallery_more();
+                    }
+                }
+            });
+            if let Some(target) = favorite_target {
+                self.queue(Section::Gallery, "gallery_favorite", ApiCall::GalleryFavorite { asset_id: target });
+            }
+            if let Some(index) = chosen {
+                if index != self.gallery_selected {
+                    self.gallery_selected = index;
+                    self.queue_gallery_thumbnail(index);
+                }
+            }
+        });
+    }
+
     fn draw_cloud_image(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         if width < 900.0 {
@@ -1291,19 +1805,87 @@ impl StudioApp {
         }
         let height = ui.available_height();
         let content_width = ui.available_width();
+        // 三栏宽度取自 dsh-image-gen 工作台的栅格：190–238 | 1fr | 286–340，
+        // 栏与栏之间不留 gap，靠 1px 分隔线分开（见 lib/client.js:123867）。
+        let rail_width = 224.0f32;
+        let side_width = 320.0f32;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(164.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
-                    ui.label(RichText::new("最近作品").strong().color(ACCENT));
-                    ui.add_space(6.0);
+            ui.allocate_ui_with_layout(Vec2::new(rail_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                theme::glass_card().show(ui, |ui| {
+                    // 栏头：固定 48px 高，13px/650 —— 三栏顶边对齐
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("最近作品").size(13.0).strong().color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{}", self.gallery_items.len())).size(11.0).color(FAINT));
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(4.0);
                     if self.gallery_loading { ui.label(RichText::new("正在同步…").small().color(MUTED)); }
                     let mut chosen = None;
+                    // 缩略图网格：auto-fill minmax(78px,1fr)、gap 6、正方形、只有图 —— 与工作台一致
+                    let cell = 78.0f32;
+                    let gap = 6.0f32;
+                    let available = ui.available_width().max(cell);
+                    let columns = ((available + gap) / (cell + gap)).floor().max(1.0) as usize;
+                    let side = ((available - gap * (columns as f32 - 1.0)) / columns as f32).max(40.0);
                     egui::ScrollArea::vertical().max_height(ui.available_height()).show(ui, |ui| {
-                        for (index, entry) in self.gallery_items.iter().enumerate() {
-                            let label = format!("{}\n{}", media_type_label(&entry.item.media_type), gallery_created_at(&entry.item.created_at));
-                            if ui.selectable_label(self.gallery_selected == index, label).clicked() { chosen = Some(index); }
+                        let mut index = 0usize;
+                        while index < self.gallery_items.len() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for offset in 0..columns {
+                                    let i = index + offset;
+                                    if i >= self.gallery_items.len() { break; }
+                                    let selected = self.gallery_selected == i;
+                                    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click());
+                                    // 悬停抬起 + 选中环淡入：都是弹簧，缩略卡才有"活"的感觉
+                                    let hov = theme::hover_progress(ui.ctx(), ("thumb_hover", i), response.hovered());
+                                    let sel = theme::hover_progress(ui.ctx(), ("thumb_sel", i), selected);
+                                    let rect = egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, -1.5 * hov), rect.size() * (1.0 + 0.02 * hov));
+                                    let painter = ui.painter();
+                                    let radius = egui::CornerRadius::same(8);
+                                    if hov > 0.01 {
+                                        painter.rect_filled(rect.expand(3.0), egui::CornerRadius::same(11), Color32::from_rgba_unmultiplied(0, 0, 0, (34.0 * hov) as u8));
+                                    }
+                                    painter.rect_filled(rect, radius, theme::GLASS_LO);
+                                    if let Some(texture) = self.gallery_items[i].texture.clone() {
+                                        // 正方形裁切：按短边取中心方区，object-fit:cover 的等价做法
+                                        let size = texture.size_vec2();
+                                        let short = size.x.min(size.y).max(1.0);
+                                        let uv = egui::Rect::from_min_max(
+                                            egui::pos2((size.x - short) * 0.5 / size.x, (size.y - short) * 0.5 / size.y),
+                                            egui::pos2((size.x + short) * 0.5 / size.x, (size.y + short) * 0.5 / size.y),
+                                        );
+                                        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                                    } else if self.gallery_items[i].thumbnail_loading {
+                                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(14.0), FAINT);
+                                    }
+                                    // 悬停：1px 蓝边；选中：实心蓝边 + 2px 外环（规范：不缩放、不遮罩）
+                                    if sel > 0.01 {
+                                        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, Color32::from_rgba_unmultiplied(63, 130, 240, (255.0 * sel) as u8)), egui::StrokeKind::Inside);
+                                        ui.painter().rect_stroke(rect.expand(2.0 + 2.0 * sel), egui::CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(63, 130, 240, (70.0 * sel) as u8)), egui::StrokeKind::Outside);
+                                    } else if hov > 0.01 {
+                                        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(63, 130, 240, (120.0 * hov) as u8)), egui::StrokeKind::Inside);
+                                    }
+                                    if response.clicked() { chosen = Some(i); }
+                                    let item = &self.gallery_items[i].item;
+                                    let tooltip = match (item.width, item.height) {
+                                        (Some(w), Some(h)) => format!("{} · {}×{} · {}", media_type_label(&item.media_type), w, h, gallery_created_at(&item.created_at)),
+                                        _ => format!("{} · {}", media_type_label(&item.media_type), gallery_created_at(&item.created_at)),
+                                    };
+                                    response.on_hover_text(tooltip);
+                                }
+                            });
+                            ui.add_space(gap);
+                            index += columns;
                         }
-                        if self.gallery_items.is_empty() && !self.gallery_loading { ui.label(RichText::new("暂无作品").small().color(MUTED)); }
+                        if self.gallery_items.is_empty() && !self.gallery_loading {
+                            ui.add_space(40.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("还没有作品").size(12.0).color(FAINT));
+                            });
+                        }
                     });
                     if let Some(index) = chosen {
                         if index != self.gallery_selected {
@@ -1318,55 +1900,93 @@ impl StudioApp {
                 });
             });
             ui.add_space(8.0);
-            let preview_width = (content_width - 536.0).max(280.0);
-            let preview = self.gallery_items.get(self.gallery_selected).and_then(|entry| entry.texture.clone());
+            let preview_width = (content_width - rail_width - side_width - 16.0).max(280.0);
+            // 预览优先用高清纹理（1280），没有就先拿缩略图顶上并触发一次高清请求。
+            let selected_entry = self.gallery_items.get(self.gallery_selected);
+            let preview = selected_entry
+                .and_then(|entry| entry.preview.clone().or_else(|| entry.texture.clone()));
+            let preview_is_hd = selected_entry.is_some_and(|entry| entry.preview.is_some());
+            if selected_entry.is_some() && !preview_is_hd {
+                self.queue_gallery_preview(self.gallery_selected);
+            }
             ui.allocate_ui_with_layout(Vec2::new(preview_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
-                    ui.label(RichText::new("成品预览与任务状态").strong().color(ACCENT));
+                theme::glass_card().show(ui, |ui| {
+                    // 中央栏头：与左右栏同构（左标题 + 右状态）
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("成品预览").size(13.0).strong().color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.gallery_loading {
+                                ui.label(RichText::new("同步中").size(11.0).color(theme::PENDING));
+                            } else if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+                                ui.label(RichText::new(format!("{} · {}", media_type_label(&entry.item.media_type), gallery_created_at(&entry.item.created_at))).size(11.0).color(FAINT));
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(6.0);
+                    // 画布区：比两侧深一档（规范里中央列用 bg-layer-2），图片带圆角与外投影
+                    let canvas_h = (height - 96.0).max(180.0);
+                    let canvas_w = ui.available_width();
+                    let (canvas_rect, _) = ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::hover());
+                    ui.painter().rect_filled(canvas_rect, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 12, 18, 150));
                     if let Some(texture) = preview {
-                        ui.add_space(8.0);
-                        ui.add(egui::Image::new((texture.id(), texture.size_vec2())).max_size(Vec2::new(preview_width - 28.0, height * 0.62)));
-                        if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
-                            ui.label(RichText::new(format!("{} · {}", media_type_label(&entry.item.media_type), gallery_created_at(&entry.item.created_at))).small().color(MUTED));
+                        let size = texture.size_vec2();
+                        let scale = ((canvas_rect.width() - 48.0) / size.x).min((canvas_rect.height() - 48.0) / size.y).max(0.01);
+                        let drawn = size * scale;
+                        let image_rect = egui::Rect::from_center_size(canvas_rect.center(), drawn);
+                        // 投影：模拟 0 14px 45px rgba(25,35,63,.18)
+                        for (spread, alpha) in [(6.0f32, 66u8), (3.0, 40), (1.0, 26)] {
+                            ui.painter().rect_filled(image_rect.expand(spread), egui::CornerRadius::same(10 + spread as u8), Color32::from_rgba_unmultiplied(4, 7, 14, alpha));
                         }
-                    } else if self.gallery_loading {
-                        ui.label(RichText::new("正在读取最近作品…").color(MUTED));
+                        ui.painter().image(texture.id(), image_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        ui.painter().rect_stroke(image_rect, egui::CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
                     } else {
-                        ui.label(RichText::new("暂无可预览成品").color(MUTED));
+                        let msg = if self.gallery_loading { "正在读取最近作品…" } else { "暂无可预览成品" };
+                        ui.painter().text(canvas_rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(12.0), FAINT);
                     }
+                    ui.add_space(8.0);
                     self.draw_generated_assets(ui);
                 });
             });
             ui.add_space(8.0);
-            ui.allocate_ui_with_layout(Vec2::new(340.0, height), egui::Layout::top_down(egui::Align::Min), |ui| { self.draw_cloud_image_controls(ui); });
+            ui.allocate_ui_with_layout(Vec2::new(side_width, height), egui::Layout::top_down(egui::Align::Min), |ui| { self.draw_cloud_image_controls(ui); });
         });
     }
 
     fn draw_cloud_image_controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("云端影像创作").strong().color(TEXT));
-        ui.label(RichText::new("先配置渠道与画面参数，再提交任务；完成后在作品区预览和另存原图。").color(MUTED));
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
-        ui.label(RichText::new("创作设置").strong().color(ACCENT));
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.image_mode == ImageMode::Generate, "生成")
-                .clicked()
-            {
-                self.image_mode = ImageMode::Generate;
-            }
-            if ui
-                .selectable_label(self.image_mode == ImageMode::Edit, "编辑")
-                .clicked()
-            {
-                self.image_mode = ImageMode::Edit;
-            }
-            ui.separator();
-            ui.label(RichText::new("渠道").color(MUTED));
-            self.profile_selector(ui, "image_profile");
-            ui.label(RichText::new("模型").color(MUTED));
-            self.draw_image_model_selector(ui);
+        theme::glass_card().show(ui, |ui| {
+        // 右栏栏头：与左栏同高（28px 内容 + 分隔线），字 13/650
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(RichText::new("生成参数").size(13.0).strong().color(TEXT));
         });
+        ui.separator();
+        ui.add_space(4.0);
+        // 模式切换：两等分按钮（规范里 39px 高、radius 8；这里用等宽满铺）
+        let full = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let btn = ((full - 6.0) * 0.5).max(60.0);
+            for (mode, label) in [(ImageMode::Generate, "生成"), (ImageMode::Edit, "编辑")] {
+                let active = self.image_mode == mode;
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(btn, 34.0), egui::Sense::click());
+                let radius = egui::CornerRadius::same(8);
+                let painter = ui.painter();
+                painter.rect_filled(rect, radius, if active { Color32::from_rgba_unmultiplied(46, 92, 190, 70) } else { theme::GLASS_LO });
+                painter.rect_stroke(rect, radius, Stroke::new(1.0, if active { ACCENT } else { theme::EDGE }), egui::StrokeKind::Inside);
+                if response.hovered() && !active {
+                    painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(63, 130, 240, 110)), egui::StrokeKind::Inside);
+                }
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.5), if active { TEXT } else { MUTED });
+                if response.clicked() { self.image_mode = mode; }
+            }
+        });
+        ui.add_space(10.0);
+        // 渠道与模型：标签在上、控件满宽（规范 11px 标签 / 36px 控件）
+        ui.label(RichText::new("渠道").size(11.0).color(FAINT));
+        self.profile_selector(ui, "image_profile");
+        ui.add_space(8.0);
+        ui.label(RichText::new("模型").size(11.0).color(FAINT));
+        self.draw_image_model_selector(ui);
         let profile = self.active_profile();
         let model = if self.image_model.is_empty() {
             profile.model.clone()
@@ -1379,6 +1999,26 @@ impl StudioApp {
         }
         ui.add_space(12.0);
         self.draw_size_capabilities(ui, self.image_mode == ImageMode::Generate);
+        // 数量：1–4 胶囊，与 dsh-image-gen 的 count 语义一致（1 时不进请求体）
+        if self.image_mode == ImageMode::Generate {
+            ui.add_space(10.0);
+            ui.label(RichText::new("数量").size(11.0).color(FAINT));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for value in 1u8..=4 {
+                    let active = self.image_count == value;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(46.0, 28.0), egui::Sense::click());
+                    let radius = egui::CornerRadius::same(7);
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, radius, if active { Color32::from_rgba_unmultiplied(46, 92, 190, 80) } else { theme::GLASS_LO });
+                    painter.rect_stroke(rect, radius, Stroke::new(1.0, if active { ACCENT } else { theme::EDGE }), egui::StrokeKind::Inside);
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, value.to_string(), egui::FontId::proportional(12.0), if active { TEXT } else { MUTED });
+                    if response.clicked() {
+                        self.image_count = value;
+                    }
+                }
+            });
+        }
         ui.add_space(12.0);
         ui.label(RichText::new("提示词").strong());
         ui.add(
@@ -1415,6 +2055,8 @@ impl StudioApp {
                         frame_count: self.gif_mode.then_some(self.gif_frames),
                         frame_duration_ms: self.gif_mode.then_some(self.gif_duration),
                         extra_body: caps.extra_body,
+                        // 与 image-gen 一致：count=1 时不下发该字段
+                        count: (self.image_count > 1).then_some(self.image_count),
                     };
                     self.queue(
                         Section::CloudImage,
@@ -1578,50 +2220,72 @@ impl StudioApp {
         }
         let selected_quality = self.selected_quality(&profile, &model, &caps);
         let selected_format = self.selected_output_format(&profile, &model, &caps);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("尺寸").color(MUTED));
-            if !ratios.is_empty() {
-                egui::ComboBox::from_id_salt("image_ratio")
-                    .selected_text(&self.image_ratio)
-                    .show_ui(ui, |ui| {
-                        for ratio in &ratios {
-                            if ui.selectable_label(self.image_ratio == *ratio, ratio).clicked() {
-                                self.image_ratio = ratio.clone();
-                                self.image_tier.clear();
+        // 尺寸与清晰度按工作台的表单结构排：标签在上（11px 弱色）、控件在下（满宽），
+        // 而不是把两个下拉和一个读数挤在同一行里 —— 那正是"简陋"的具体样子。
+        if !ratios.is_empty() {
+            let half = (ui.available_width() - 9.0) * 0.5;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                // 左列：比例
+                ui.allocate_ui_with_layout(Vec2::new(half, 52.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(RichText::new("比例").size(11.0).color(FAINT));
+                    ui.add_space(3.0);
+                    let mut chosen_ratio = None;
+                    egui::ComboBox::from_id_salt("image_ratio")
+                        .width(half - 8.0)
+                        .selected_text(&self.image_ratio)
+                        .show_ui(ui, |ui| {
+                            for ratio in &ratios {
+                                if ui.selectable_label(self.image_ratio == *ratio, ratio).clicked() {
+                                    chosen_ratio = Some(ratio.clone());
+                                }
                             }
-                        }
-                    });
-                let tiers = table.get(&self.image_ratio).cloned().unwrap_or_default();
-                if !tiers.contains_key(&self.image_tier) {
-                    self.image_tier = tiers.keys().next().cloned().unwrap_or_default();
-                }
-                egui::ComboBox::from_id_salt("image_tier")
-                    .selected_text(if self.image_tier.is_empty() { "无规格".into() } else { self.image_tier.clone() })
-                    .show_ui(ui, |ui| {
-                        for tier in tiers.keys() {
-                            if ui.selectable_label(self.image_tier == *tier, tier).clicked() {
-                                self.image_tier = tier.clone();
+                        });
+                    if let Some(ratio) = chosen_ratio {
+                        self.image_ratio = ratio;
+                        self.image_tier.clear();
+                    }
+                });
+                // 右列：清晰度档位
+                ui.allocate_ui_with_layout(Vec2::new(half, 52.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(RichText::new("清晰度").size(11.0).color(FAINT));
+                    ui.add_space(3.0);
+                    let tiers = table.get(&self.image_ratio).cloned().unwrap_or_default();
+                    if !tiers.contains_key(&self.image_tier) {
+                        self.image_tier = tiers.keys().next().cloned().unwrap_or_default();
+                    }
+                    let mut chosen_tier = None;
+                    egui::ComboBox::from_id_salt("image_tier")
+                        .width(half - 8.0)
+                        .selected_text(if self.image_tier.is_empty() { "无规格".to_owned() } else { self.image_tier.clone() })
+                        .show_ui(ui, |ui| {
+                            for tier in tiers.keys() {
+                                if ui.selectable_label(self.image_tier == *tier, tier).clicked() {
+                                    chosen_tier = Some(tier.clone());
+                                }
                             }
-                        }
-                    });
-                if let Some(size) = table.get(&self.image_ratio).and_then(|tiers| tiers.get(&self.image_tier)) {
-                    self.image_size = size.clone();
-                }
-                ui.label(RichText::new(&self.image_size).monospace().color(ACCENT));
-            } else if !caps.sizes.is_empty() {
-                egui::ComboBox::from_id_salt("image_size")
-                    .selected_text(if self.use_custom_size { "自定义".into() } else if self.image_size.is_empty() { caps.sizes[0].clone() } else { self.image_size.clone() })
-                    .show_ui(ui, |ui| {
-                        for size in &caps.sizes {
-                            if ui.selectable_label(!self.use_custom_size && self.image_size == *size, size).clicked() {
-                                self.use_custom_size = false;
-                                self.image_size = size.clone();
-                            }
-                        }
-                    });
-            } else {
-                ui.label(RichText::new("渠道未声明可用尺寸").color(WARN));
+                        });
+                    if let Some(tier) = chosen_tier {
+                        self.image_tier = tier;
+                    }
+                });
+            });
+            if let Some(size) = table.get(&self.image_ratio).and_then(|tiers| tiers.get(&self.image_tier)) {
+                self.image_size = size.clone();
             }
+            ui.label(RichText::new(format!("实际尺寸 {}", self.image_size)).size(10.5).monospace().color(ACCENT));
+        } else if !caps.sizes.is_empty() {
+            ui.label(RichText::new("尺寸").size(11.0).color(FAINT));
+            egui::ComboBox::from_id_salt("image_size")
+                .selected_text(if self.use_custom_size { "自定义".to_owned() } else if self.image_size.is_empty() { caps.sizes[0].clone() } else { self.image_size.clone() })
+                .show_ui(ui, |ui| {
+                    for size in &caps.sizes {
+                        if ui.selectable_label(!self.use_custom_size && self.image_size == *size, size).clicked() {
+                            self.use_custom_size = false;
+                            self.image_size = size.clone();
+                        }
+                    }
+                });
             if caps.supports_custom_size {
                 ui.checkbox(&mut self.use_custom_size, "自定义");
             }
@@ -1630,49 +2294,56 @@ impl StudioApp {
                 ui.add(egui::DragValue::new(&mut self.custom_height).range(1..=16384).prefix("H "));
                 ui.label(RichText::new(format!("{}x{}", self.custom_width, self.custom_height)).monospace().color(ACCENT));
             }
-            ui.label(RichText::new("质量").color(MUTED));
-            if caps.qualities.is_empty() {
-                ui.add_sized(
-                    [120.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.image_quality)
-                        .hint_text(selected_quality.as_deref().map(|v| format!("渠道默认 · {v}")).unwrap_or_else(|| "渠道默认".into())),
-                );
-            } else {
-                egui::ComboBox::from_id_salt("image_quality")
-                    .selected_text(selected_quality.as_deref().unwrap_or("渠道默认"))
-                    .show_ui(ui, |ui| {
-                        for quality in &caps.qualities {
-                            if ui.selectable_label(self.image_quality == *quality, quality).clicked() {
-                                self.image_quality = quality.clone();
-                            }
-                        }
-                    });
-            }
-            ui.label(RichText::new("格式").color(MUTED));
-            if caps.output_formats.is_empty() {
-                ui.add_sized(
-                    [110.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.image_format)
-                        .hint_text(selected_format.as_deref().map(|v| format!("渠道默认 · {v}")).unwrap_or_else(|| "渠道默认".into())),
-                );
-            } else {
-                egui::ComboBox::from_id_salt("image_format")
-                    .selected_text(selected_format.as_deref().unwrap_or("渠道默认"))
-                    .show_ui(ui, |ui| {
-                        for format in &caps.output_formats {
-                            if ui.selectable_label(self.image_format == *format, format).clicked() {
-                                self.image_format = format.clone();
-                            }
-                        }
-                    });
-            }
+            // 质量与格式：同样按"标签在上、控件在下"排列
+            let half = (ui.available_width() - 9.0) * 0.5;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                ui.allocate_ui_with_layout(Vec2::new(half, 52.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(RichText::new("质量").size(11.0).color(FAINT));
+                    ui.add_space(3.0);
+                    if caps.qualities.is_empty() {
+                        let hint = selected_quality.clone().map(|v| format!("渠道默认 · {v}")).unwrap_or_else(|| "渠道默认".to_owned());
+                        ui.add_sized([half - 8.0, 26.0], egui::TextEdit::singleline(&mut self.image_quality).hint_text(hint));
+                    } else {
+                        egui::ComboBox::from_id_salt("image_quality")
+                            .width(half - 8.0)
+                            .selected_text(selected_quality.clone().unwrap_or_else(|| "渠道默认".to_owned()))
+                            .show_ui(ui, |ui| {
+                                for quality in &caps.qualities {
+                                    if ui.selectable_label(self.image_quality == *quality, quality).clicked() {
+                                        self.image_quality = quality.clone();
+                                    }
+                                }
+                            });
+                    }
+                });
+                ui.allocate_ui_with_layout(Vec2::new(half, 52.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(RichText::new("格式").size(11.0).color(FAINT));
+                    ui.add_space(3.0);
+                    if caps.output_formats.is_empty() {
+                        let hint = selected_format.clone().map(|v| format!("渠道默认 · {v}")).unwrap_or_else(|| "渠道默认".to_owned());
+                        ui.add_sized([half - 8.0, 26.0], egui::TextEdit::singleline(&mut self.image_format).hint_text(hint));
+                    } else {
+                        egui::ComboBox::from_id_salt("image_format")
+                            .width(half - 8.0)
+                            .selected_text(selected_format.clone().unwrap_or_else(|| "渠道默认".to_owned()))
+                            .show_ui(ui, |ui| {
+                                for format in &caps.output_formats {
+                                    if ui.selectable_label(self.image_format == *format, format).clicked() {
+                                        self.image_format = format.clone();
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
             if include_gif && !caps.gif_support {
-                ui.label(RichText::new("当前模型不支持 GIF").color(WARN));
+                ui.label(RichText::new("当前模型不支持 GIF").size(11.0).color(WARN));
             }
             if self.image_mode == ImageMode::Edit && !caps.edit_support {
-                ui.label(RichText::new("当前模型未声明支持编辑").color(WARN));
+                ui.label(RichText::new("当前模型未声明支持编辑").size(11.0).color(WARN));
             }
-        });
+        }
         if self.use_custom_size {
             ui.label(RichText::new("自定义尺寸会按原值发送，并由 Core 根据模型能力校验。").small().color(MUTED));
         }
@@ -1682,7 +2353,7 @@ impl StudioApp {
         ui.heading(RichText::new("提示词工坊").strong().color(TEXT));
         ui.label(RichText::new("词库管理、草稿处理与多格式输出分区呈现。").color(MUTED));
         ui.add_space(6.0);
-        egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
+        theme::glass_card().show(ui, |ui| {
         ui.label(RichText::new("词库管理").strong().color(ACCENT));
         ui.horizontal_wrapped(|ui| {
             if ui.button("选择提示词目录").clicked() {
@@ -1804,7 +2475,7 @@ impl StudioApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.heading(RichText::new("本地丹房").strong().color(TEXT));
             ui.label(RichText::new("本地生成工作台 · 任务预览与历史").color(MUTED));
-            egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| {
+            theme::glass_card().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("引擎").strong().color(ACCENT));
                     if ui.button("刷新状态").clicked() { self.queue(Section::ComfyUi, "comfy_status", ApiCall::ComfyStatus); }
@@ -1818,9 +2489,10 @@ impl StudioApp {
             if wide {
                 let panel_style = ui.style().clone();
                 ui.columns(3, |c| {
-                egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[0], |ui| {
-                    ui.label(RichText::new("任务与历史").strong().color(ACCENT));
-                    ui.label(RichText::new("提交本地生成任务后，在中间查看结果；输入任务 ID 查询历史或导入作品库。").color(MUTED));
+                theme::glass_card().show(&mut c[0], |ui| {
+                    rail_header(ui, "任务与历史", None);
+                    ui.label(RichText::new("提交任务后在中栏查看结果；用任务 ID 查历史或导入作品库。").size(11.5).color(FAINT));
+                    ui.add_space(6.0);
                     ui.add(egui::TextEdit::singleline(&mut self.comfy_prompt_id).hint_text("ComfyUI prompt ID"));
                     if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("查询任务历史")).clicked() { self.comfy_history_polls_left = 1; self.comfy_history_next_poll = Some(Instant::now()); }
                     if ui.add_enabled(valid_comfy_prompt_id(&self.comfy_prompt_id) && !self.comfy_import_in_flight, egui::Button::new("导入到作品库")).clicked() { self.comfy_import_in_flight = true; self.comfy_import_job_id = None; self.queue(Section::ComfyUi, "comfy_import", ApiCall::ComfyImport { prompt_id: self.comfy_prompt_id.clone() }); }
@@ -1829,13 +2501,14 @@ impl StudioApp {
                     if self.comfy_history_in_flight { ui.label(RichText::new("正在查询").color(WARN)); }
                     self.draw_result(ui, "comfy_history"); self.draw_result(ui, "comfy_import");
                 });
-                egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| {
-                    ui.label(RichText::new("任务结果 / 缩略图预览").strong().color(ACCENT));
-                    egui::Frame::group(ui.style()).fill(PANEL_ALT).show(ui, |ui| { ui.set_min_height(190.0); ui.vertical_centered(|ui| { ui.add_space(48.0); ui.label(RichText::new("生成结果预览").size(20.0).strong().color(TEXT)); ui.label(RichText::new("ComfyUI 返回的任务内容显示在下方").color(MUTED)); ui.add_space(48.0); }); });
+                theme::glass_card().show(&mut c[1], |ui| {
+                    rail_header(ui, "任务结果", Some("ComfyUI 返回内容"));
+                    theme::glass_sunken().show(ui, |ui| { ui.set_min_height(190.0); ui.vertical_centered(|ui| { ui.add_space(48.0); ui.label(RichText::new("生成结果预览").size(20.0).strong().color(TEXT)); ui.label(RichText::new("ComfyUI 返回的任务内容显示在下方").color(MUTED)); ui.add_space(48.0); }); });
                     self.draw_result(ui, "comfy_generate");
                 });
-                egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[2], |ui| {
-                    ui.label(RichText::new("工作流与提示词").strong().color(ACCENT));
+                theme::glass_card().show(&mut c[2], |ui| {
+                    rail_header(ui, "工作流与提示词", None);
+                    ui.add_space(4.0);
                     ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::CoreSelected, "Core 当前选定（默认）");
                     ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::BuiltinDanfang, "内置丹房");
                     ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::Custom, "配置指定工作流");
@@ -1858,7 +2531,7 @@ impl StudioApp {
                 if ui.add_enabled(!self.comfy_prompt.trim().is_empty() && ready, egui::Button::new("提交本地生成任务")).clicked() { self.queue(Section::ComfyUi, "comfy_generate", ApiCall::ComfyGenerate(api::ComfyGenerateRequest { prompt: self.comfy_prompt.clone(), workflow })); }
                 if self.comfy_prompt.trim().is_empty() { ui.label(RichText::new("请输入提示词后再提交。").small().color(WARN)); }
                 ui.separator(); ui.label(RichText::new("任务结果 / 缩略图预览").strong().color(ACCENT));
-                egui::Frame::group(ui.style()).fill(PANEL_ALT).show(ui, |ui| { ui.set_min_height(100.0); ui.vertical_centered(|ui| { ui.add_space(20.0); ui.label("生成结果预览"); ui.add_space(20.0); }); }); self.draw_result(ui, "comfy_generate");
+                theme::glass_sunken().show(ui, |ui| { ui.set_min_height(100.0); ui.vertical_centered(|ui| { ui.add_space(20.0); ui.label("生成结果预览"); ui.add_space(20.0); }); }); self.draw_result(ui, "comfy_generate");
                 ui.horizontal_wrapped(|ui| { ui.add_sized([200.0, 26.0], egui::TextEdit::singleline(&mut self.comfy_prompt_id).hint_text("ComfyUI prompt ID")); if ui.add_enabled(!self.comfy_prompt_id.is_empty() && !self.comfy_history_in_flight, egui::Button::new("查询任务历史")).clicked() { self.comfy_history_polls_left = 1; self.comfy_history_next_poll = Some(Instant::now()); } if ui.add_enabled(valid_comfy_prompt_id(&self.comfy_prompt_id) && !self.comfy_import_in_flight, egui::Button::new("导入到作品库")).clicked() { self.comfy_import_in_flight = true; self.comfy_import_job_id = None; self.queue(Section::ComfyUi, "comfy_import", ApiCall::ComfyImport { prompt_id: self.comfy_prompt_id.clone() }); } if ui.button("返回首页看作品").clicked() { self.selected = Section::Home; if !self.gallery_loading { self.gallery_loading = true; self.queue(Section::Home, "gallery_recent", ApiCall::GalleryRecent { limit: 8 }); } } }); self.draw_result(ui, "comfy_history"); self.draw_result(ui, "comfy_import");
                 if self.comfy_import_in_flight { ui.label(RichText::new(if self.comfy_import_job_id.is_some() { "导入任务处理中…" } else { "正在提交导入…" }).color(WARN)); } if self.comfy_history_in_flight { ui.label(RichText::new("正在查询").color(WARN)); }
             }); }
@@ -1891,7 +2564,7 @@ impl StudioApp {
                 ui.horizontal_wrapped(|ui| { egui::ComboBox::from_id_salt("video_export_format").selected_text(this.export_format.clone()).show_ui(ui, |ui| { for f in ["mp4", "webm"] { if ui.selectable_label(this.export_format == f, f).clicked() { this.export_format = f.to_owned(); } } }); if ui.button("导出").clicked() { this.queue(Section::Video, "video_export", ApiCall::VideoExport { project_id: this.selected_project_id.clone(), format: this.export_format.clone() }); } });
                 this.draw_result(ui, "video_edit"); this.draw_result(ui, "video_export"); this.draw_generated_assets(ui); ui.label(RichText::new("导入使用 Core 管理的媒体引用。导出任务会在后台查询，完成后可另存到本地。").small().color(MUTED));
             };
-            if wide { let panel_style = ui.style().clone(); ui.columns(2, |c| { egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[0], |ui| left_panel(ui, self)); egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| right_panel(ui, self)); }); } else { egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| left_panel(ui, self)); ui.add_space(8.0); egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| right_panel(ui, self)); }
+            if wide { let panel_style = ui.style().clone(); ui.columns(2, |c| { theme::glass_card().show(&mut c[0], |ui| left_panel(ui, self)); egui::Frame::group(&panel_style).fill(PANEL).show(&mut c[1], |ui| right_panel(ui, self)); }); } else { egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| left_panel(ui, self)); ui.add_space(8.0); egui::Frame::group(ui.style()).fill(PANEL).show(ui, |ui| right_panel(ui, self)); }
         });
     }
 
@@ -2361,8 +3034,7 @@ impl StudioApp {
         ui.label(RichText::new("已完成作品").strong().color(MUTED));
         let mut save_feedback = None;
         for asset in &self.generated_assets {
-            egui::Frame::group(ui.style())
-                .fill(PANEL)
+            theme::glass_sunken()
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&asset.file_name).strong());
@@ -2432,24 +3104,28 @@ impl StudioApp {
         if let Some(result) = self.results.get(key) {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(localized_result_label(key))
-                        .small()
-                        .strong()
-                        .color(MUTED),
-                );
-                ui.label(RichText::new(&result.status).color(result.tone));
+                // 状态点 + 标题 + 状态词：比原来两个裸标签更像一个状态行
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, result.tone);
+                ui.label(RichText::new(localized_result_label(key)).size(11.5).strong().color(MUTED));
+                ui.label(RichText::new(&result.status).size(11.5).color(result.tone));
             });
             if let Some(body) = &result.body {
                 egui::CollapsingHeader::new("Core 原始响应")
                     .id_salt(format!("response_{key}"))
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut redacted_json(body))
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(5)
-                                .interactive(false),
-                        );
+                        // ★ 原来这里用默认 TextEdit：深色界面里它给的是白底，
+                        // 一整块白会把页面质感全毁掉。改成凹槽玻璃 + 等宽浅字。
+                        theme::glass_sunken().show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut redacted_json(body))
+                                    .font(egui::TextStyle::Monospace)
+                                    .text_color(FAINT)
+                                    .desired_rows(5)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        });
                     });
             }
         }
@@ -2577,6 +3253,26 @@ fn load_system_cjk_fonts(ctx: &egui::Context) -> String {
     format!("已加载系统中文字体：{labels}")
 }
 
+/// 三栏工作台共用的栏头：左标题、右可选状态，下方一条分隔线。
+///
+/// 取自 dsh-image-gen 工作台：左右栏各有一个固定高度的标题栏，三栏顶边对齐，
+/// 但彼此不相通（没有全局顶部条）。统一走这里，页面才不会各写各的。
+fn rail_header(ui: &mut egui::Ui, title: &str, trailing: Option<&str>) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 26.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(RichText::new(title).size(13.0).strong().color(TEXT));
+            if let Some(trailing) = trailing {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(trailing).size(11.0).color(FAINT));
+                });
+            }
+        },
+    );
+    ui.separator();
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
@@ -2589,15 +3285,28 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.faint_bg_color = PANEL;
     style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.widgets.inactive.bg_fill = PANEL_ALT;
+    // ★ 输入框底色必须是不透明的深色。原来这里是半透明 PANEL_ALT，
+    // egui 的 TextEdit 会把它叠在窗口底上，某些路径下直接呈现为白底大块 ——
+    // 深色界面里一块白会把整体质感毁掉。这里是"输入框底色"的唯一来源。
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 27, 34);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(24, 27, 34);
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(55, 55, 47);
+    // ★ 原来这几处是偏棕黄的灰（55,55,47 / 77,63,48 / 119,86,53），
+    // 和冷色玻璃放一起会显脏。改成与玻璃同色系的冷蓝灰。
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 56, 66);
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(77, 63, 48);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(64, 70, 84);
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.selection.bg_fill = Color32::from_rgb(119, 86, 53);
-    style.visuals.selection.stroke = Stroke::new(1.0, TEXT);
-    style.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(56, 64, 57));
+    style.visuals.selection.bg_fill = Color32::from_rgb(46, 92, 190);
+    style.visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    style.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(58, 64, 78));
+    // 控件统一圆角 8、按钮内边距 —— 默认 2px 直角是"简陋"的另一个来源
+    style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.extreme_bg_color = Color32::from_rgb(16, 18, 24);
     ctx.set_style(style);
 }
 
@@ -2663,6 +3372,33 @@ fn response_status(reply: &ApiReply) -> (Color32, String) {
         Some(other) => (MUTED, format!("HTTP {} · Core 状态：{other}", reply.http_status)),
         None => (WARN, format!("HTTP {} · 已收到响应，完成状态未知", reply.http_status)),
     }
+}
+
+/// 解析图库分页响应。信封里 data 必须有 items 数组，否则判为无效。
+/// 按字符数截断（中文按字算，不按字节），超出补省略号。
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (index, ch) in text.chars().enumerate() {
+        if index >= limit {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn decode_gallery_page(body: &Value) -> Option<api::GalleryPage> {
+    let data = body.get("data")?;
+    let items = data.get("items")?.as_array()?;
+    let parsed: Option<Vec<api::GalleryItem>> = items
+        .iter()
+        .map(|item| serde_json::from_value::<api::GalleryItem>(item.clone()).ok())
+        .collect();
+    let parsed = parsed?;
+    let next_cursor = data.get("nextCursor").and_then(|value| value.as_str()).map(str::to_owned);
+    let total = data.get("total").and_then(|value| value.as_u64()).unwrap_or(parsed.len() as u64) as usize;
+    Some(api::GalleryPage { items: parsed, next_cursor, total })
 }
 
 fn decode_gallery_items(body: &Value) -> Option<Vec<GalleryItem>> {

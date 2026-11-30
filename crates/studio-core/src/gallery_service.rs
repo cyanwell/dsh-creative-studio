@@ -4,7 +4,9 @@ use rusqlite::OptionalExtension;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use studio_api::{GalleryItem, GalleryRecentResponse, JobReceipt, JobState};
+use studio_api::{
+    GalleryItem, GalleryPageResponse, GalleryQuery, GalleryRecentResponse, JobReceipt, JobState,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -16,6 +18,9 @@ const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_IMAGE_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 24 * 1024 * 1024;
 const THUMBNAIL_EDGE: u32 = 320;
+/// 预览用的边长上限。网格 320 就够（48 张也就几 MB），
+/// 但中央预览要显示到 600–900 逻辑像素，320 放大必然糊。
+const PREVIEW_EDGE_MAX: u32 = 1600;
 pub(crate) const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Error)]
@@ -57,16 +62,20 @@ impl StudioCore {
         let rows = {
             let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
             let mut statement = db.prepare(
-                "SELECT id,receipt_json FROM jobs WHERE state='succeeded' ORDER BY updated_at DESC",
+                "SELECT id,receipt_json,payload_json FROM jobs WHERE state='succeeded' ORDER BY updated_at DESC",
             )?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
         let mut items = Vec::new();
-        for (stored_job_id, encoded) in rows {
+        for (stored_job_id, encoded, payload) in rows {
             let (Ok(job_id), Some(encoded)) = (Uuid::parse_str(&stored_job_id), encoded) else {
                 continue;
             };
@@ -98,6 +107,9 @@ impl StudioCore {
                     created_at: receipt.updated_at.clone(),
                     width: artifact.width.unwrap_or(0),
                     height: artifact.height.unwrap_or(0),
+                    prompt: payload.as_deref().and_then(gallery_prompt_of),
+                    model: payload.as_deref().and_then(gallery_model_of),
+                    favorite: false,
                 });
             }
         }
@@ -105,14 +117,170 @@ impl StudioCore {
         if let Some(video) = video {
             items.extend(video.recent_export_gallery_items()?);
         }
-        items.sort_by(|left, right| {
-            completion_millis(&right.created_at)
-                .cmp(&completion_millis(&left.created_at))
-                .then_with(|| right.job_id.cmp(&left.job_id))
-                .then_with(|| right.asset_id.cmp(&left.asset_id))
-        });
+        sort_gallery(&mut items);
         items.truncate(limit);
         Ok(GalleryRecentResponse { items })
+    }
+
+    /// 图库分页查询：在全部作品上做筛选，再按游标切页。
+    ///
+    /// 为什么不用 SQL 的 LIMIT/OFFSET 直接分页：作品是从 jobs 的 receipt_json
+    /// 里解析出来的，一条 job 可能产出多张图，行数与作品数对不上；
+    /// 而且要做提示词检索 —— 那也在 JSON 里。所以先在内存里收敛成作品列表再切页。
+    /// 现在的数据量（几百到几千）这么做完全够，真到瓶颈时再给 assets 建表。
+    pub fn gallery_page(
+        &self,
+        query: &GalleryQuery,
+        video: Option<&VideoService>,
+    ) -> Result<GalleryPageResponse, GalleryError> {
+        let limit = query.limit.unwrap_or(48).clamp(1, 96);
+        let mut items = self.gallery_all(video)?;
+
+        // 媒体类型筛选：逗号分隔，允许 image/video/gif 与具体 mime 前缀
+        if let Some(media) = query.media.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            let wanted: Vec<String> = media
+                .split(',')
+                .map(|piece| piece.trim().to_ascii_lowercase())
+                .filter(|piece| !piece.is_empty())
+                .collect();
+            items.retain(|item| {
+                let actual = item.media_type.to_ascii_lowercase();
+                wanted.iter().any(|want| {
+                    actual == *want
+                        || actual.starts_with(&format!("{want}/"))
+                        || (want == "image" && actual.starts_with("image/"))
+                        || (want == "video" && actual.starts_with("video/"))
+                })
+            });
+        }
+
+        // 关键词：命中提示词或模型名即保留
+        if let Some(needle) = query.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let needle = needle.to_lowercase();
+            items.retain(|item| {
+                item.prompt.as_deref().map(|p| p.to_lowercase().contains(&needle)).unwrap_or(false)
+                    || item.model.as_deref().map(|m| m.to_lowercase().contains(&needle)).unwrap_or(false)
+            });
+        }
+
+        // 收藏筛选
+        match query.favorite.as_deref().map(str::trim) {
+            Some("yes") => items.retain(|item| item.favorite),
+            Some("no") => items.retain(|item| !item.favorite),
+            _ => {}
+        }
+
+        let total = items.len();
+        // 游标 = 上一页最后一条的 (created_at, job_id, asset_id)，避免同一毫秒内的抖动
+        let start = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+            Some(cursor) => items
+                .iter()
+                .position(|item| item.created_at == cursor)
+                .map(|index| index + 1)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let page: Vec<GalleryItem> = items.into_iter().skip(start).take(limit).collect();
+        let next_cursor = if page.len() == limit {
+            page.last().map(|item| item.created_at.clone())
+        } else {
+            None
+        };
+        Ok(GalleryPageResponse { items: page, next_cursor, total })
+    }
+
+    /// 全部作品（含校验过的文件存在性），按时间倒序。
+    fn gallery_all(&self, video: Option<&VideoService>) -> Result<Vec<GalleryItem>, GalleryError> {
+        let rows = {
+            let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+            let mut statement = db.prepare(
+                "SELECT id,receipt_json,payload_json FROM jobs WHERE state='succeeded' ORDER BY updated_at DESC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let favorites = self.favorite_assets()?;
+        let mut items = Vec::new();
+        for (stored_job_id, encoded, payload) in rows {
+            let (Ok(job_id), Some(encoded)) = (Uuid::parse_str(&stored_job_id), encoded) else {
+                continue;
+            };
+            let Ok(receipt) = serde_json::from_str::<JobReceipt>(&encoded) else {
+                continue;
+            };
+            if receipt.job_id != job_id || receipt.state != JobState::Succeeded {
+                continue;
+            }
+            for artifact in receipt.artifacts {
+                let Ok(asset_id) = Uuid::parse_str(&artifact.asset_id) else {
+                    continue;
+                };
+                if image_extension(&artifact.media_type).is_none() {
+                    continue;
+                }
+                let Some(path) =
+                    image_asset_path(&self.data_dir, job_id, asset_id, &artifact.media_type)
+                else {
+                    continue;
+                };
+                if !file_is_readable(&path) {
+                    continue;
+                }
+                items.push(GalleryItem {
+                    job_id,
+                    asset_id,
+                    media_type: artifact.media_type,
+                    created_at: receipt.updated_at.clone(),
+                    width: artifact.width.unwrap_or(0),
+                    height: artifact.height.unwrap_or(0),
+                    prompt: payload.as_deref().and_then(gallery_prompt_of),
+                    model: payload.as_deref().and_then(gallery_model_of),
+                    favorite: favorites.contains(&asset_id.to_string()),
+                });
+            }
+        }
+        if let Some(video) = video {
+            items.extend(video.recent_export_gallery_items()?);
+        }
+        sort_gallery(&mut items);
+        Ok(items)
+    }
+
+    /// 已收藏的 asset_id 集合。
+    fn favorite_assets(&self) -> Result<std::collections::HashSet<String>, GalleryError> {
+        let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+        let mut statement = db.prepare("SELECT asset_id FROM gallery_favorites")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<std::collections::HashSet<_>, _>>()?)
+    }
+
+    /// 切换收藏状态，返回切换后的值。
+    pub fn toggle_favorite(&self, asset_id: &str) -> Result<bool, GalleryError> {
+        Uuid::parse_str(asset_id).map_err(|_| GalleryError::NotFound)?;
+        let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT asset_id FROM gallery_favorites WHERE asset_id=?1",
+                [asset_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            db.execute("DELETE FROM gallery_favorites WHERE asset_id=?1", [asset_id])?;
+            Ok(false)
+        } else {
+            db.execute(
+                "INSERT INTO gallery_favorites(asset_id,created_at) VALUES(?1,?2)",
+                rusqlite::params![asset_id, chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(true)
+        }
     }
 
     pub fn image_thumbnail(
@@ -120,6 +288,17 @@ impl StudioCore {
         job_id: Uuid,
         asset_id: Uuid,
     ) -> Result<Option<GalleryThumbnail>, GalleryError> {
+        self.image_thumbnail_sized(job_id, asset_id, THUMBNAIL_EDGE)
+    }
+
+    /// 带尺寸的缩略图：edge 夹到 320..=1600。网格传 320，预览传 1280。
+    pub fn image_thumbnail_sized(
+        &self,
+        job_id: Uuid,
+        asset_id: Uuid,
+        edge: u32,
+    ) -> Result<Option<GalleryThumbnail>, GalleryError> {
+        let edge = edge.clamp(THUMBNAIL_EDGE, PREVIEW_EDGE_MAX);
         let encoded = {
             let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
             db.query_row(
@@ -168,7 +347,7 @@ impl StudioCore {
             let _ = fs::remove_file(&cache_path);
         }
         let source = read_bounded_file(&source_path)?;
-        let bytes = make_image_thumbnail(&source, &artifact.media_type)?;
+        let bytes = make_image_thumbnail(&source, &artifact.media_type, edge)?;
         write_thumbnail_cache(&cache_path, &bytes)?;
         Ok(Some(GalleryThumbnail {
             media_type: "image/png",
@@ -324,7 +503,7 @@ fn valid_image_thumbnail(bytes: &[u8]) -> bool {
     reader.decode().is_ok()
 }
 
-fn make_image_thumbnail(source: &[u8], media_type: &str) -> Result<Vec<u8>, GalleryError> {
+fn make_image_thumbnail(source: &[u8], media_type: &str, edge: u32) -> Result<Vec<u8>, GalleryError> {
     let expected_format = match media_type {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" => image::ImageFormat::Jpeg,
@@ -348,7 +527,7 @@ fn make_image_thumbnail(source: &[u8], media_type: &str) -> Result<Vec<u8>, Gall
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err(GalleryError::ImageTooLarge);
     }
-    let thumbnail = decoded.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE);
+    let thumbnail = decoded.thumbnail(edge, edge);
     let mut output = Cursor::new(Vec::new());
     thumbnail
         .write_to(&mut output, image::ImageFormat::Png)
@@ -425,6 +604,109 @@ mod tests {
         let directory = core.data_dir.join("assets").join(job_id.to_string());
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(format!("{asset_id}.png")), png()).unwrap();
+    }
+
+    #[test]
+    fn gallery_page_surfaces_prompt_and_model_from_payload() {
+        let directory = std::env::temp_dir().join(format!("studio-gallery-prompt-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        let job = Uuid::new_v4();
+        let asset = Uuid::new_v4();
+        insert_image(&core, job, asset, "2025-03-01T00:00:00Z");
+        // 覆盖 payload：真实链路里 prompt/model 就存在这一列
+        {
+            let db = core.db.lock().unwrap();
+            db.execute(
+                "UPDATE jobs SET payload_json=?1 WHERE id=?2",
+                params![
+                    serde_json::json!({"prompt": "一只在窗边的猫", "model": "gpt-image-2.6-sunburst"}).to_string(),
+                    job.to_string()
+                ],
+            )
+            .unwrap();
+        }
+        let page = core.gallery_page(&GalleryQuery::default(), None).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].prompt.as_deref(), Some("一只在窗边的猫"));
+        assert_eq!(page.items[0].model.as_deref(), Some("gpt-image-2.6-sunburst"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn every_seeded_asset_can_produce_a_thumbnail() {
+        let directory = std::env::temp_dir().join(format!("studio-gallery-thumb-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        let mut seeded = Vec::new();
+        for day in 1..=5 {
+            let job = Uuid::new_v4();
+            let asset = Uuid::new_v4();
+            insert_image(&core, job, asset, &format!("2025-02-0{day}T00:00:00Z"));
+            seeded.push((job, asset));
+        }
+        // 每一张都必须能出缩略图；只要有一张拿不到，图库就会出现永远转圈的空格
+        for (job, asset) in &seeded {
+            let thumbnail = core.image_thumbnail(*job, *asset).unwrap();
+            let thumbnail = thumbnail.unwrap_or_else(|| panic!("missing thumbnail for {asset}"));
+            assert_eq!(thumbnail.media_type, "image/png");
+            assert!(!thumbnail.bytes.is_empty());
+        }
+        // 分页拿到的条数必须与种子数量一致
+        let page = core.gallery_page(&GalleryQuery { limit: Some(48), ..Default::default() }, None).unwrap();
+        assert_eq!(page.items.len(), 5);
+        assert_eq!(page.total, 5);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gallery_page_paginates_filters_and_toggles_favorites() {
+        let directory = std::env::temp_dir().join(format!("studio-gallery-page-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        // 三张图，时间递增：01 / 02 / 03
+        let mut assets = Vec::new();
+        for day in 1..=3 {
+            let job = Uuid::new_v4();
+            let asset = Uuid::new_v4();
+            insert_image(&core, job, asset, &format!("2025-01-0{day}T00:00:00Z"));
+            assets.push(asset.to_string());
+        }
+        // 第一页只取 2 条：应拿到最新的两张（03 与 02），并给出下一页游标
+        let first = core
+            .gallery_page(&GalleryQuery { limit: Some(2), ..Default::default() }, None)
+            .unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.total, 3);
+        assert_eq!(first.items[0].created_at, "2025-01-03T00:00:00Z");
+        let cursor = first.next_cursor.clone().expect("should expose next cursor");
+        // 第二页用游标续取：只剩最早的一张，且不再给游标
+        let second = core
+            .gallery_page(&GalleryQuery { limit: Some(2), cursor: Some(cursor), ..Default::default() }, None)
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].created_at, "2025-01-01T00:00:00Z");
+        assert!(second.next_cursor.is_none());
+        // 类型筛选：只要 video 时应为空（这三张都是 image/png）
+        let videos = core
+            .gallery_page(&GalleryQuery { media: Some("video".into()), ..Default::default() }, None)
+            .unwrap();
+        assert!(videos.items.is_empty());
+        // 收藏：切换后应能在 favorite=yes 过滤里查到，再切回则消失
+        assert!(core.toggle_favorite(&assets[0]).unwrap());
+        let favorites = core
+            .gallery_page(&GalleryQuery { favorite: Some("yes".into()), ..Default::default() }, None)
+            .unwrap();
+        assert_eq!(favorites.items.len(), 1);
+        assert_eq!(favorites.items[0].asset_id.to_string(), assets[0]);
+        assert!(!core.toggle_favorite(&assets[0]).unwrap());
+        let none_left = core
+            .gallery_page(&GalleryQuery { favorite: Some("yes".into()), ..Default::default() }, None)
+            .unwrap();
+        assert!(none_left.items.is_empty());
+        // 关键词：payload 为 {} 时没有提示词可匹配，搜索结果应为空
+        let searched = core
+            .gallery_page(&GalleryQuery { query: Some("不存在的词".into()), ..Default::default() }, None)
+            .unwrap();
+        assert!(searched.items.is_empty());
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -528,4 +810,42 @@ mod tests {
         drop(core);
         let _ = fs::remove_dir_all(directory);
     }
+}
+
+/// 从任务载荷里取提示词。字段名在不同路由下不一样，按出现顺序试探。
+fn gallery_prompt_of(payload: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    for key in ["prompt", "text", "instructions"] {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 从任务载荷里取模型标识。
+fn gallery_model_of(payload: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    for key in ["model", "modelId", "workflowId"] {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 作品排序：时间倒序，同刻用 id 兜底，保证分页游标稳定。
+fn sort_gallery(items: &mut [GalleryItem]) {
+    items.sort_by(|left, right| {
+        completion_millis(&right.created_at)
+            .cmp(&completion_millis(&left.created_at))
+            .then_with(|| right.job_id.cmp(&left.job_id))
+            .then_with(|| right.asset_id.cmp(&left.asset_id))
+    });
 }

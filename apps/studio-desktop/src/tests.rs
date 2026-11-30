@@ -54,6 +54,7 @@ fn generation_payload_forwards_exact_size_and_json_extension() {
         frame_count: None,
         frame_duration_ms: None,
         extra_body: Some(json!({"seed": 7})),
+        count: None,
     };
     let payload = serde_json::to_value(request).unwrap();
     assert_eq!(payload["size"], "1536x1024");

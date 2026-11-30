@@ -16,8 +16,8 @@ use studio_api::{
 use studio_core::{
     StudioCore,
     comfy_service::{
-        ComfyAction, ComfyConfig, ComfyError, ComfyGenerateRequest, ComfyService,
-        ComfyUiStatus as CoreComfyUiStatus,
+        ComfyAction, ComfyConfig, ComfyError, ComfyGenerateRequest, ComfyOptions, ComfyService,
+        ComfyUiStatus as CoreComfyUiStatus, START_POLL_ATTEMPTS, START_POLL_INTERVAL,
     },
 };
 use uuid::Uuid;
@@ -186,6 +186,17 @@ impl ComfyHttpError {
                 "Prompt must not be empty",
                 false,
             ),
+            // 校验失败的消息本身就要原样给用户看，所以在这里直接返回，
+            // 不参与下面那张 (status, code, &str, retryable) 的静态映射表。
+            ComfyError::InvalidParam(message) => {
+                return Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    request_id,
+                    ApiErrorCode::InvalidRequest,
+                    message,
+                    false,
+                )
+            }
         };
         Self::new(status, request_id, code, message, retryable)
     }
@@ -209,6 +220,12 @@ impl IntoResponse for ComfyHttpError {
 struct ComfyQueuedReceipt {
     prompt_id: String,
     queued: bool,
+    /// 实际使用的 seed（seed 传 -1 时由工作流现抽）；自定义工作流没有这个值。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
+    /// 合规化时做过的调整，空则不出这个字段（老客户端不用改）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    adjustments: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +258,7 @@ pub fn router_with_state(state: ComfyRouteState) -> Router {
         .route("/api/v1/comfyui/status", get(status))
         .route("/api/v1/comfyui/actions", post(action))
         .route("/api/v1/comfyui/generate", post(generate))
+        .route("/api/v1/comfyui/options", get(options))
         .route("/api/v1/comfyui/history/{prompt_id}", get(history))
         .route("/api/v1/comfyui/import/{prompt_id}", post(import_output))
         .route_layer(middleware::from_fn_with_state(
@@ -390,13 +408,23 @@ async fn action(
             ));
         }
     };
-    let service = configured_service(&state, id)?;
-    service
+    let service = configured_service(&state, id)?.clone();
+    let status = service
         .perform_action(action)
         .await
         .map(normalize_status)
-        .map(|value| success(id, value))
-        .map_err(|error| ComfyHttpError::from_service(error, id))
+        .map_err(|error| ComfyHttpError::from_service(error, id))?;
+    // start 只负责把进程拉起来就返回。就绪轮询（90 次 × 1 秒）丢进后台任务，
+    // 否则一次 HTTP 请求要挂将近一分半，界面上看起来像卡死；就绪与否由 status 的 phase 反映。
+    if action == ComfyAction::Start && status.phase.as_deref() == Some("starting") {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .wait_until_ready(START_POLL_ATTEMPTS, START_POLL_INTERVAL)
+                .await;
+        });
+    }
+    Ok(success(id, status))
 }
 
 async fn generate(
@@ -427,9 +455,22 @@ async fn generate(
             data: ComfyQueuedReceipt {
                 prompt_id: receipt.prompt_id,
                 queued: true,
+                seed: receipt.seed,
+                adjustments: receipt.adjustments,
             },
         }),
     ))
+}
+
+/// 列出 ComfyUI 里现成的模型 / 采样器 / 调度器，给界面填下拉框。
+/// 上游取不到时返回空数组（界面降级成手填），而不是整个请求报错。
+async fn options(
+    State(state): State<ComfyRouteState>,
+    headers: HeaderMap,
+) -> Result<Json<SuccessEnvelope<ComfyOptions>>, ComfyHttpError> {
+    let id = request_id(&headers);
+    let service = configured_service(&state, id)?;
+    Ok(success(id, service.options().await))
 }
 
 async fn import_output(
@@ -816,6 +857,7 @@ mod tests {
             Json(ComfyGenerateRequest {
                 prompt: "test prompt".into(),
                 workflow: None,
+                params: None,
             }),
         )
         .await
@@ -842,6 +884,7 @@ mod tests {
             Json(ComfyGenerateRequest {
                 prompt: "test prompt".into(),
                 workflow: None,
+                params: None,
             }),
         )
         .await
@@ -892,5 +935,162 @@ mod tests {
             json!({"status":{"status_str":"https://untrusted.invalid/path","completed":false}});
         let projection = project_history_state("id", &raw);
         assert_eq!(projection.state, "unknown");
+    }
+
+    /// 占一个端口再放掉：给"应该在发请求前就被拦下"的用例一个永远连不上的地址。
+    fn unused_base_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn generate_forwards_danfang_overrides_and_returns_actual_seed() {
+        let (base_url, task) = mock_server(r#"{"prompt_id":"mock-prompt-2"}"#);
+        let dir = temp_dir();
+        let path = write_config(&dir, base_url);
+        let state = test_state(&path);
+        // 走真实反序列化路径，顺带确认 camelCase 字段名对得上。
+        let request: ComfyGenerateRequest = serde_json::from_value(json!({
+            "prompt": "a red fox",
+            "workflow": "danfang",
+            "params": {
+                "steps": 20, "cfg": 4.5, "width": 832, "height": 1216, "seed": 1234,
+                "ckpt": "custom.safetensors", "sampler": "euler", "scheduler": "normal",
+                "batch": 2, "prefix": "test-prefix"
+            }
+        }))
+        .unwrap();
+        let result = generate(State(state), HeaderMap::new(), Json(request))
+            .await
+            .unwrap();
+        let (status_code, Json(envelope)) = result;
+        assert_eq!(status_code, StatusCode::ACCEPTED);
+        assert_eq!(envelope.data.seed, Some(1234));
+        assert!(envelope.data.adjustments.is_empty());
+
+        let raw_request = task.join().unwrap();
+        let body: Value = serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let graph = &body["prompt"];
+        assert_eq!(graph["9"]["inputs"]["steps"], 20);
+        assert_eq!(graph["9"]["inputs"]["cfg"], 4.5);
+        assert_eq!(graph["9"]["inputs"]["sampler_name"], "euler");
+        assert_eq!(graph["9"]["inputs"]["scheduler"], "normal");
+        assert_eq!(graph["9"]["inputs"]["seed"], 1234);
+        assert_eq!(graph["1"]["inputs"]["ckpt_name"], "custom.safetensors");
+        assert_eq!(graph["8"]["inputs"]["width"], 832);
+        assert_eq!(graph["8"]["inputs"]["height"], 1216);
+        assert_eq!(graph["8"]["inputs"]["batch_size"], 2);
+        assert_eq!(graph["12"]["inputs"]["filename_prefix"], "test-prefix");
+        assert_eq!(graph["6"]["inputs"]["text"], "a red fox");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn generate_rejects_invalid_danfang_params_with_readable_message() {
+        let dir = temp_dir();
+        let path = write_config(&dir, unused_base_url());
+        let state = test_state(&path);
+        let request: ComfyGenerateRequest = serde_json::from_value(json!({
+            "prompt": "a red fox",
+            "workflow": "danfang",
+            "params": {"steps": 0}
+        }))
+        .unwrap();
+        let error = generate(State(state), HeaderMap::new(), Json(request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        // 校验必须说清哪个字段、允许范围是多少，而不是一句 "invalid request"。
+        assert!(error.error.message.contains("步数"));
+        assert!(error.error.message.contains("1 到 150"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn generate_reports_snapped_dimension_in_adjustments() {
+        let (base_url, task) = mock_server(r#"{"prompt_id":"mock-prompt-3"}"#);
+        let dir = temp_dir();
+        let path = write_config(&dir, base_url);
+        let state = test_state(&path);
+        let request: ComfyGenerateRequest = serde_json::from_value(json!({
+            "prompt": "a red fox",
+            "workflow": "danfang",
+            "params": {"width": 900}
+        }))
+        .unwrap();
+        let (_, Json(envelope)) = generate(State(state), HeaderMap::new(), Json(request))
+            .await
+            .unwrap();
+        assert_eq!(envelope.data.adjustments.len(), 1);
+        assert!(envelope.data.adjustments[0].contains("900"));
+        assert!(envelope.data.adjustments[0].contains("896"));
+        let _ = task.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn mock_object_info_server() -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = thread::spawn(move || {
+            let mut paths = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_owned();
+                paths.push(path.clone());
+                let body = if path.ends_with("CheckpointLoaderSimple") {
+                    r#"{"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["a.safetensors","b.safetensors"]]}}}}"#
+                } else {
+                    r#"{"KSampler":{"input":{"required":{"sampler_name":[["euler","dpmpp_2m"]],"scheduler":[["normal","karras"]]}}}}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            paths
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn options_route_returns_local_choice_lists() {
+        let (base_url, task) = mock_object_info_server();
+        let dir = temp_dir();
+        let path = write_config(&dir, base_url);
+        let state = test_state(&path);
+        let result = options(State(state), HeaderMap::new()).await.unwrap();
+        assert_eq!(result.0.data.ckpt, ["a.safetensors", "b.safetensors"]);
+        assert_eq!(result.0.data.sampler, ["euler", "dpmpp_2m"]);
+        assert_eq!(result.0.data.scheduler, ["normal", "karras"]);
+        let paths = task.join().unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].starts_with("/object_info/CheckpointLoaderSimple"));
+        assert!(paths[1].starts_with("/object_info/KSampler"));
+        assert!(paths[2].starts_with("/object_info/KSampler"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn options_route_degrades_to_empty_lists_when_upstream_is_down() {
+        let dir = temp_dir();
+        let path = write_config(&dir, unused_base_url());
+        let state = test_state(&path);
+        let result = options(State(state), HeaderMap::new()).await.unwrap();
+        assert!(result.0.data.ckpt.is_empty());
+        assert!(result.0.data.sampler.is_empty());
+        assert!(result.0.data.scheduler.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

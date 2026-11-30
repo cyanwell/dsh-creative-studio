@@ -5,7 +5,7 @@ mod video_routes;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -195,6 +195,69 @@ async fn authorize_admin(
     next: Next,
 ) -> Response {
     authorize_with(request, next, &state.core, true).await
+}
+
+/// 本机 Agent 通道：不要求配对令牌，但也**不是**无条件的。
+///
+/// 理由（爀曦 2026-11-30 定）：Core 只监听 127.0.0.1，DSH 插件和 studio 是同一台机器上的
+/// 两个进程在通信，让 Agent 去拿桌面端的配对令牌既麻烦又没意义 —— 令牌本来防的就不是本机程序。
+///
+/// 但它防的是**浏览器**：任何网页都能往 127.0.0.1:47331 发 POST，而且浏览器真的会发出去。
+/// 所以这里加两道：
+///   1. 带 `Origin` 头的请求一律拒绝 —— 浏览器跨站必带 Origin，本机的 reqwest/curl/fetch 不带；
+///   2. 对端必须是回环地址 —— 双保险，防止将来有人把监听改成 0.0.0.0。
+///
+/// 这两条合起来的效果：本机程序畅通，浏览器进不来。
+async fn authorize_agent(request: Request<Body>, next: Next) -> Response {
+    let id = request_id(request.headers());
+    if request.headers().contains_key(header::ORIGIN) {
+        return HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            id,
+            ApiErrorCode::Unauthorized,
+            "本机 Agent 通道不接受来自浏览器的请求（带 Origin 头）",
+            false,
+        )
+        .into_response();
+    }
+    // Host 校验：防 DNS rebinding —— 攻击者把自己的域名解析到 127.0.0.1，
+    // 浏览器就会以同源姿势发请求，Origin 也许是攻击者自己那个域、甚至不带。
+    // 只认回环名字，其它一律拒。
+    let host_ok = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(|host| {
+            let name = host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host);
+            matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+        })
+        .unwrap_or(true); // 没有 Host 头（HTTP/1.0 或内嵌调用）按本机处理
+    if !host_ok {
+        return HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            id,
+            ApiErrorCode::Unauthorized,
+            "本机 Agent 通道只接受 127.0.0.1 / localhost",
+            false,
+        )
+        .into_response();
+    }
+    let loopback = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip().is_loopback())
+        .unwrap_or(true); // 没有连接信息时（测试/内嵌）按本机处理
+    if !loopback {
+        return HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            id,
+            ApiErrorCode::Unauthorized,
+            "本机 Agent 通道只接受回环地址",
+            false,
+        )
+        .into_response();
+    }
+    next.run(request).await
 }
 
 async fn authorize_with(
@@ -642,11 +705,89 @@ async fn gallery_recent(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// GET /api/v1/gallery/page —— 图库分页（游标 + 类型/关键词/收藏筛选）。
+async fn gallery_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<SuccessEnvelope<studio_api::GalleryPageResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let request = studio_api::GalleryQuery {
+        limit: query
+            .get("limit")
+            .map(|value| value.parse::<usize>())
+            .transpose()
+            .map_err(|_| HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "limit must be a non-negative integer",
+                false,
+            ))?,
+        cursor: query.get("cursor").cloned(),
+        media: query.get("media").cloned(),
+        query: query.get("query").cloned(),
+        favorite: query.get("favorite").cloned(),
+    };
+    let core = state.core.clone();
+    let video = state.video.as_ref().map(|route| route.video.clone());
+    let result = tokio::task::spawn_blocking(move || core.gallery_page(&request, video.as_deref()))
+        .await
+        .map_err(|_| HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Gallery query failed",
+            false,
+        ))?;
+    result
+        .map(|value| success(id, value))
+        .map_err(|error| map_gallery_error(error, id))
+}
+
+/// POST /api/v1/gallery/assets/{assetId}/favorite —— 切换收藏，返回切换后的状态。
+async fn gallery_toggle_favorite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(asset_id): Path<String>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    if uuid::Uuid::parse_str(&asset_id).is_err() {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "assetId must be a UUID",
+            false,
+        ));
+    }
+    let core = state.core.clone();
+    let target = asset_id.clone();
+    let result = tokio::task::spawn_blocking(move || core.toggle_favorite(&target))
+        .await
+        .map_err(|_| HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Favorite toggle failed",
+            false,
+        ))?;
+    result
+        .map(|favorite| success(id, serde_json::json!({ "assetId": asset_id, "favorite": favorite })))
+        .map_err(|error| map_gallery_error(error, id))
+}
+
 async fn asset_thumbnail(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((job_text, asset_text)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, HttpApiError> {
+    // 网格要 320 就够；中央预览要显示到 600–900 逻辑像素，得给更大的边长。
+    let edge = query
+        .get("edge")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(320);
     let id = request_id(&headers);
     let (Ok(job_id), Ok(asset_id)) = (Uuid::parse_str(&job_text), Uuid::parse_str(&asset_text)) else {
         return Err(HttpApiError::new(
@@ -670,7 +811,7 @@ async fn asset_thumbnail(
     let video = state.video.as_ref().map(|route| route.video.clone());
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if let Some(thumbnail) = core.image_thumbnail(job_id, asset_id)? {
+        if let Some(thumbnail) = core.image_thumbnail_sized(job_id, asset_id, edge)? {
             return Ok::<_, GalleryError>(Some(thumbnail));
         }
         match video {
@@ -727,6 +868,8 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/images/generate", post(generate_image))
         .route("/api/v1/images/edit", post(edit_image))
         .route("/api/v1/gallery/recent", get(gallery_recent))
+        .route("/api/v1/gallery/page", get(gallery_page))
+        .route("/api/v1/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/jobs/{id}", get(job_status))
         .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
@@ -741,12 +884,29 @@ fn app_router(state: AppState) -> Router {
             state.clone(),
             authorize_admin,
         ));
+    // 本机 Agent 通道：路径与 protected 完全同构，只是免配对令牌。
+    // 这样 DSH 插件只要把 base 换成 /api/v1/agent 就能用，不必持有桌面端的凭据。
+    let agent = Router::new()
+        .route("/api/v1/agent/capabilities", get(capabilities))
+        .route("/api/v1/agent/profiles", get(profiles))
+        .route("/api/v1/agent/images/generate", post(generate_image))
+        .route("/api/v1/agent/images/edit", post(edit_image))
+        .route("/api/v1/agent/gallery/recent", get(gallery_recent))
+        .route("/api/v1/agent/gallery/page", get(gallery_page))
+        .route("/api/v1/agent/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
+        .route("/api/v1/agent/jobs/{id}", get(job_status))
+        .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
+        .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
+        // ★ 刻意不含 /profiles/{id}/credential：那个接口能写服务商密钥，
+        //   Agent 不需要，也不该有。这条边界比令牌本身更重要。
+        .route_layer(middleware::from_fn(authorize_agent));
     let video = state.video.clone();
     let router = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
         .merge(protected)
         .merge(admin)
+        .merge(agent)
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
         .with_state::<()>(state.clone())
         .merge(prompt_routes::router(state.core.clone()))

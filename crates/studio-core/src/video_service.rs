@@ -668,6 +668,9 @@ impl VideoService {
                     created_at: receipt.updated_at.clone(),
                     width: artifact.width.unwrap_or(0),
                     height: artifact.height.unwrap_or(0),
+                    prompt: None,
+                    model: None,
+                    favorite: false,
                 });
             }
         }

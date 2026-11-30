@@ -61,12 +61,52 @@ pub struct GalleryItem {
     pub created_at: String,
     pub width: u32,
     pub height: u32,
+    /// 生成这张作品时用的提示词（旧数据可能为空）
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// 模型标识；旧数据可能为空
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 是否已收藏
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GalleryRecentResponse {
     pub items: Vec<GalleryItem>,
+}
+
+/// 图库查询：游标分页 + 类型筛选 + 关键词 + 只看收藏。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryQuery {
+    /// 每页条数，服务端会夹到 1..=96
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// 上一页最后一条的 created_at；为空表示第一页
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// 只取这些媒体类型（如 image/gif/video）；空表示全部
+    #[serde(default)]
+    pub media: Option<String>,
+    /// 关键词，匹配提示词与模型
+    #[serde(default)]
+    pub query: Option<String>,
+    /// yes / no / 空（= 全部）
+    #[serde(default)]
+    pub favorite: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryPageResponse {
+    pub items: Vec<GalleryItem>,
+    /// 下一页游标；为空表示没有更多
+    pub next_cursor: Option<String>,
+    /// 满足条件的总条数（用于界面显示与判断是否到底）
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +175,9 @@ pub struct ImageGenerateRequest {
     pub extra_body: Option<Value>,
     #[serde(default, alias = "request_id")]
     pub request_id: Option<Uuid>,
+    /// 一次生成几张（1–4）。None 视为 1；Core 会夹到安全范围。
+    #[serde(default)]
+    pub count: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -483,6 +526,36 @@ pub struct ComfyUiStatus {
     pub observed_at: Option<String>,
 }
 
+/// 丹方（内置文生图工作流）的逐字段覆盖参数。
+///
+/// 每个字段都是 Option：调用方平时只想改其中一两个（换个模型、改宽高、锁 seed），
+/// 全量必填会逼客户端复制一遍服务端的默认值 —— 默认值一改，两边就再也对不上。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DanfangOverrides {
+    /// txt2img 或 img2img；决定 graph 走哪条分支。
+    pub mode: Option<String>,
+    /// 顶层 prompt 非空时以顶层为准，这里仅作后备。
+    pub prompt: Option<String>,
+    pub negative: Option<String>,
+    pub ckpt: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub steps: Option<u32>,
+    pub cfg: Option<f64>,
+    pub sampler: Option<String>,
+    pub scheduler: Option<String>,
+    pub denoise: Option<f64>,
+    /// -1 表示让工作流随机取一个；实际用到的值会随凭证回传。
+    pub seed: Option<i64>,
+    pub batch: Option<u32>,
+    pub init_image: Option<String>,
+    pub ipa_on: Option<bool>,
+    pub ipa_ref: Option<String>,
+    pub ipa_weight: Option<f64>,
+    pub prefix: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum RequestValidationError {
     #[error(transparent)]
@@ -493,6 +566,24 @@ pub enum RequestValidationError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn generate_request_accepts_optional_count_and_rejects_unknown_fields() {
+        let without: ImageGenerateRequest = serde_json::from_value(json!({
+            "profileId": "p", "prompt": "x", "size": "1024x1024"
+        }))
+        .expect("count must be optional");
+        assert_eq!(without.count, None);
+        let with: ImageGenerateRequest = serde_json::from_value(json!({
+            "profileId": "p", "prompt": "x", "size": "1024x1024", "count": 3
+        }))
+        .expect("count must parse");
+        assert_eq!(with.count, Some(3));
+        let unknown = serde_json::from_value::<ImageGenerateRequest>(json!({
+            "profileId": "p", "prompt": "x", "size": "1024x1024", "unexpectedField": 1
+        }));
+        assert!(unknown.is_err());
+    }
 
     fn request(
         output_format: Option<OutputFormat>,
@@ -510,6 +601,7 @@ mod tests {
             frame_duration_ms,
             extra_body: None,
             request_id: None,
+            count: None,
         }
     }
 
@@ -613,5 +705,38 @@ mod tests {
             serde_json::from_value::<ImageInput>(encoded).unwrap(),
             input
         );
+    }
+
+    #[test]
+    fn danfang_overrides_are_partial_and_reject_unknown_fields() {
+        let empty: DanfangOverrides = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, DanfangOverrides::default());
+
+        let partial: DanfangOverrides = serde_json::from_value(json!({
+            "width": 832, "height": 1216, "cfg": 5.5, "ipaOn": true, "seed": -1
+        }))
+        .unwrap();
+        assert_eq!(partial.width, Some(832));
+        assert_eq!(partial.height, Some(1216));
+        assert_eq!(partial.cfg, Some(5.5));
+        assert_eq!(partial.ipa_on, Some(true));
+        assert_eq!(partial.seed, Some(-1));
+        assert_eq!(partial.steps, None);
+
+        // 字段名拼错必须报错：静默丢掉字段正是"参数传不进去却没人知道"那种断点。
+        assert!(serde_json::from_value::<DanfangOverrides>(json!({"stepz": 20})).is_err());
+    }
+
+    #[test]
+    fn danfang_overrides_serialize_back_to_camel_case() {
+        let overrides = DanfangOverrides {
+            ipa_on: Some(true),
+            ipa_weight: Some(0.4),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&overrides).unwrap();
+        assert_eq!(encoded["ipaOn"], true);
+        assert_eq!(encoded["ipaWeight"], 0.4);
+        assert!(encoded.get("ipa_on").is_none());
     }
 }

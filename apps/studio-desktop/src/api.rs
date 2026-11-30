@@ -49,6 +49,27 @@ pub struct GalleryItem {
     pub created_at: Value,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// 生成时用的提示词（旧数据为空）
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// 模型标识（旧数据为空）
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 是否已收藏
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+/// 图库分页响应（对应 Core 的 /api/v1/gallery/page）。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryPage {
+    #[serde(default)]
+    pub items: Vec<GalleryItem>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub total: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +172,9 @@ pub struct ImageGenerationRequest {
     pub frame_duration_ms: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<Value>,
+    /// 一次生成几张（1–4）。对齐 dsh-image-gen：count>1 才下发该字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u8>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -242,7 +266,21 @@ pub enum ApiCall {
     Capabilities,
     Profiles,
     GalleryRecent { limit: usize },
-    GalleryThumbnail { job_id: String, asset_id: String },
+    /// 图库分页查询（游标 + 筛选）
+    GalleryPage {
+        limit: usize,
+        cursor: Option<String>,
+        media: Option<String>,
+        query: Option<String>,
+        favorite: Option<String>,
+    },
+    /// 切换某张作品的收藏
+    GalleryFavorite { asset_id: String },
+    /// 网格缩略图；`edge` 决定 Core 输出的边长（默认 320）。
+    /// 卡片实测显示宽度约 366 逻辑像素，320 会被放大发糊 —— 所以网格用 640。
+    GalleryThumbnail { job_id: String, asset_id: String, edge: Option<u32> },
+    /// 预览用的高清图（edge=1280）。网格仍用 GalleryThumbnail（320）。
+    GalleryPreview { job_id: String, asset_id: String },
     SaveLocalAsset { source: PathBuf, destination: PathBuf },
     SaveProfile {
         id: String,
@@ -382,7 +420,31 @@ impl ApiClient {
                 None,
                 true,
             ),
-            ApiCall::GalleryThumbnail { job_id, asset_id } => self.gallery_thumbnail(&job_id, &asset_id),
+            ApiCall::GalleryPage { limit, cursor, media, query, favorite } => {
+                let mut url = format!("/api/v1/gallery/page?limit={}", limit.clamp(1, 96));
+                for (key, value) in [
+                    ("cursor", cursor.as_deref()),
+                    ("media", media.as_deref()),
+                    ("query", query.as_deref()),
+                    ("favorite", favorite.as_deref()),
+                ] {
+                    if let Some(value) = value.filter(|v| !v.is_empty()) {
+                        url.push('&');
+                        url.push_str(key);
+                        url.push('=');
+                        url.push_str(&url_encode(value));
+                    }
+                }
+                self.json(Method::GET, &url, None, true)
+            }
+            ApiCall::GalleryFavorite { asset_id } => self.json(
+                Method::POST,
+                &format!("/api/v1/gallery/assets/{}/favorite", path_segment(&asset_id)),
+                None,
+                true,
+            ),
+            ApiCall::GalleryThumbnail { job_id, asset_id, edge } => self.gallery_thumbnail(&job_id, &asset_id, edge),
+            ApiCall::GalleryPreview { job_id, asset_id } => self.gallery_thumbnail(&job_id, &asset_id, Some(1280)),
             ApiCall::SaveLocalAsset { source, destination } => {
                 std::fs::copy(&source, &destination)
                     .map(|_| ApiReply {
@@ -692,7 +754,7 @@ impl ApiClient {
         })
     }
 
-    fn gallery_thumbnail(&self, job_id: &str, asset_id: &str) -> Result<ApiReply, ApiError> {
+    fn gallery_thumbnail(&self, job_id: &str, asset_id: &str, edge: Option<u32>) -> Result<ApiReply, ApiError> {
         const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
         const MAX_THUMBNAIL_PIXELS: u64 = 8 * 1024 * 1024;
         let job_id = uuid::Uuid::parse_str(job_id)
@@ -701,10 +763,14 @@ impl ApiClient {
             .map_err(|_| ApiError::local("invalid_response", "Core 返回的作品 ID 无效。"))?;
         let token = self.credentials.pairing_token().filter(|value| !value.trim().is_empty())
             .ok_or_else(|| ApiError::local("credential_unconfigured", "尚未在内存中配置 Core 配对码。"))?;
-        let request = self.client.get(format!(
+        let mut url = format!(
             "{}/api/v1/jobs/{}/assets/{}/thumbnail",
             self.origin, path_segment(&job_id.to_string()), path_segment(&asset_id.to_string())
-        ))
+        );
+        if let Some(edge) = edge {
+            url.push_str(&format!("?edge={edge}"));
+        }
+        let request = self.client.get(url)
             .bearer_auth(token.as_str());
         let (response, request_id) = self.send(request)?;
         if !response.status().is_success() {
@@ -876,6 +942,20 @@ fn image_mime(name: &str) -> &'static str {
         "bmp" => "image/bmp",
         _ => "image/jpeg",
     }
+}
+
+/// 查询参数编码：只保留 RFC 3986 的 unreserved 集合，其余按 UTF-8 逐字节转义。
+///
+/// 不能直接拼原文：搜索关键词允许中文与空格，未编码会被服务端按错误的分隔规则切开。
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn path_segment(value: &str) -> String {
