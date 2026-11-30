@@ -529,7 +529,9 @@ impl StudioCore {
     }
 
     /// 取某张作品的**原图**字节（不是缩略图）。
-    fn original_asset_bytes(
+    /// ★ `pub(crate)`：`save_asset_to_workspace` 要用它取原图字节。
+    ///   不改成 pub 对外暴露 —— 那是给 HTTP 层开的口子，不该为了内部复用而开。
+    pub(crate) fn original_asset_bytes(
         &self,
         job_id: Uuid,
         asset_id: Uuid,

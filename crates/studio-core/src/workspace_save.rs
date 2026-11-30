@@ -97,8 +97,18 @@ pub enum WorkspaceError {
 }
 
 fn io_error(context: impl Into<String>, source: std::io::Error) -> WorkspaceError {
+    let context = context.into();
+    // ★ os error 5（拒绝访问）在工作区这条路上有一个很具体、很常见的成因：
+    //   进程跑在受限令牌下（例如被 DSH 沙箱拉起），而目标目录**关闭了 ACL 继承**，
+    //   于是沙箱那个 SID 拿不到授权。
+    //   原始错误只说「拒绝访问」，用户会以为是软件坏了 —— 所以这里补一句人能照着做的。
+    let hint = if source.kind() == std::io::ErrorKind::PermissionDenied {
+        "；该目录禁止当前进程写入。常见原因：目录关闭了 ACL 继承、不含沙箱用户的授权，或被杀毒/受控文件夹访问拦截。可在设置里把工作区改到任意可写目录。"
+    } else {
+        ""
+    };
     WorkspaceError::Io {
-        context: context.into(),
+        context: format!("{context}{hint}"),
         source,
     }
 }

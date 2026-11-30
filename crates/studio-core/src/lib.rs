@@ -1283,6 +1283,46 @@ impl StudioCore {
         }
     }
 
+    /// 把一件已经生成好的作品再存一份到工作区（手动「另存为」）。
+    ///
+    /// 与生成时的自动保存的区别：那个是「按配置存」，这个是「用户点名要存」，
+    /// 所以它不看 `saveToWorkspace` 开关 —— 用户点了就是要存，开关不该拦他。
+    /// 但工作区路径仍然必须配好，否则无从谈起。
+    ///
+    /// 返回写成的绝对路径；asset 不存在时返回 `Ok(None)`，让调用方区分
+    /// 「没这张图」和「写盘失败」（后者是错误，不是 None）。
+    pub fn save_asset_to_workspace(
+        &self,
+        job_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<Option<String>, CoreError> {
+        let config = self.image_gen_config();
+        let Some(root) = config.effective_workspace_root() else {
+            return Err(CoreError::InvalidProfile(
+                "未配置工作区（workspaceRoot / CREATIVE_STUDIO_WORKSPACE）".into(),
+            ));
+        };
+        // 复用 gallery 那份取原始字节的实现 —— 它已经处理了扩展名与路径拼法，
+        // 在这里重写一遍必然会和它漂移。
+        // GalleryError 与 CoreError 是两套错误类型，这里显式转一次：
+        // 加 `From` 会让两个模块的错误语义被抹平，而这里只是「取不到原图」一件事。
+        let Some((bytes, media_type)) = self
+            .original_asset_bytes(job_id, asset_id)
+            .map_err(|error| CoreError::InvalidProfile(format!("读取作品原图失败：{error}")))?
+        else {
+            return Ok(None);
+        };
+        let path = crate::workspace_save::save_image_to_workspace(
+            &root,
+            &config.workspace_folder,
+            &asset_id.to_string(),
+            &media_type,
+            &bytes,
+        )
+        .map_err(|error| CoreError::InvalidProfile(format!("写入工作区失败：{error}")))?;
+        Ok(Some(strip_verbatim_prefix(&path.to_string_lossy())))
+    }
+
     fn save_job(&self, receipt: &JobReceipt) -> Result<(), CoreError> {
         let db = self
             .db

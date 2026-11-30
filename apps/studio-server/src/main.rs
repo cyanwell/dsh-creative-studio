@@ -876,6 +876,44 @@ async fn test_channel(
     )
 }
 
+/// POST /api/v1/jobs/{id}/assets/{asset_id}/save-workspace —— 把一件已有作品另存到工作区。
+///
+/// 和生成时的自动保存不是一回事：那个受 `saveToWorkspace` 开关约束，
+/// 这个是用户点名要存 —— 点了就是要存，开关不该拦他。
+async fn save_asset_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((job_id, asset_id)): Path<(String, String)>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let (Ok(job_id), Ok(asset_id)) = (
+        Uuid::parse_str(&job_id),
+        Uuid::parse_str(&asset_id),
+    ) else {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "job 或 asset 的 id 不是合法 UUID",
+            false,
+        ));
+    };
+    let saved = state
+        .core
+        .save_asset_to_workspace(job_id, asset_id)
+        .map_err(|error| map_core_error(error, id))?;
+    match saved {
+        Some(path) => Ok(success(id, serde_json::json!({ "savedTo": path }))),
+        None => Err(HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            id,
+            ApiErrorCode::JobNotFound,
+            "这件作品不存在，或还没有成功生成",
+            false,
+        )),
+    }
+}
+
 /// DELETE /api/v1/jobs/{job_id}/assets/{asset_id} —— 删除一张作品。
 async fn delete_asset(
     State(state): State<AppState>,
@@ -1382,6 +1420,11 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
+        // 手动「另存到工作区」：agent 也该能用，否则它想帮用户存图就得绕一圈。
+        .route(
+            "/api/v1/agent/jobs/{id}/assets/{asset_id}/save-workspace",
+            post(save_asset_workspace),
+        )
         // ★ 刻意不含 /profiles/{id}/credential：那个接口能写服务商密钥，
         //   Agent 不需要，也不该有。这条边界比令牌本身更重要。
         .route_layer(middleware::from_fn(authorize_agent));
