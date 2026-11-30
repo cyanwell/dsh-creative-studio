@@ -34,7 +34,8 @@ pub const INSPIRATION_SOURCE_ID: &str = "awesome-gpt-image-2";
 pub const INSPIRATION_SOURCE_LABEL: &str = "GPT Image 2 案例库";
 pub const INSPIRATION_SOURCE_VERSION: &str = "c7d293963b21c60bf338003915438cc5c39dd3ca";
 pub const INSPIRATION_SOURCE_UPDATED_AT: &str = "2026-08-28T10:24:55Z";
-pub const INSPIRATION_SOURCE_REPOSITORY: &str = "https://github.com/freestylefly/awesome-gpt-image-2";
+pub const INSPIRATION_SOURCE_REPOSITORY: &str =
+    "https://github.com/freestylefly/awesome-gpt-image-2";
 /// 案例图片的公开镜像，取图时排在 GitHub 之前（inspiration-route.ts:223）。
 /// 本模块只钉这个常量，取图那条瀑布在 route 层，不在这个文件里。
 pub const INSPIRATION_SOURCE_IMAGE_MIRROR: &str = "https://gpt-image2.canghe.ai";
@@ -183,7 +184,11 @@ fn text(value: Option<&Value>, max_length: usize) -> String {
 
 fn optional_text(value: Option<&Value>, max_length: usize) -> Option<String> {
     let result = text(value, max_length);
-    if result.is_empty() { None } else { Some(result) }
+    if result.is_empty() {
+        None
+    } else {
+        Some(result)
+    }
 }
 
 /// 标签数组：逐项裁剪、去空、去重、限个数（照 inspiration.ts:247-260）。
@@ -319,7 +324,11 @@ fn parse_inspiration_source(
         };
         let image_alt = {
             let given = text(get("imageAlt"), 320);
-            if given.is_empty() { title.clone() } else { given }
+            if given.is_empty() {
+                title.clone()
+            } else {
+                given
+            }
         };
         let category = {
             let given = text(get("category"), 120);
@@ -563,10 +572,10 @@ pub fn bundled_catalog() -> &'static InspirationCatalog {
 }
 
 fn build_bundled_catalog() -> Result<InspirationCatalog, InspirationError> {
-    let gpt: Value =
-        serde_json::from_str(PLACEHOLDER_GPT_IMAGE_SNAPSHOT).map_err(|_| InspirationError::MalformedSnapshot)?;
-    let handdraw: Value =
-        serde_json::from_str(PLACEHOLDER_HANDDRAW_SNAPSHOT).map_err(|_| InspirationError::MalformedSnapshot)?;
+    let gpt: Value = serde_json::from_str(PLACEHOLDER_GPT_IMAGE_SNAPSHOT)
+        .map_err(|_| InspirationError::MalformedSnapshot)?;
+    let handdraw: Value = serde_json::from_str(PLACEHOLDER_HANDDRAW_SNAPSHOT)
+        .map_err(|_| InspirationError::MalformedSnapshot)?;
     let gpt_source = parse_inspiration_source(
         &gpt,
         SourceMeta {
@@ -1617,8 +1626,19 @@ pub fn compose_baoyu_prompt(selection: &BaoyuSelection) -> Result<String, BaoyuC
         .iter()
         .find(|item| item.id == selection.text);
     let chosen_mood = baoyu_moods().iter().find(|item| item.id == selection.mood);
-    let (Some(chosen_type), Some(chosen_palette), Some(chosen_rendering), Some(chosen_text), Some(chosen_mood)) =
-        (chosen_type, chosen_palette, chosen_rendering, chosen_text, chosen_mood)
+    let (
+        Some(chosen_type),
+        Some(chosen_palette),
+        Some(chosen_rendering),
+        Some(chosen_text),
+        Some(chosen_mood),
+    ) = (
+        chosen_type,
+        chosen_palette,
+        chosen_rendering,
+        chosen_text,
+        chosen_mood,
+    )
     else {
         return Err(BaoyuComposeError::InvalidSelection);
     };
@@ -1814,120 +1834,127 @@ mod tests {
     // 这三段黄金提示词是用真 TS 跑出来的（node --experimental-strip-types 直接跑 baoyu-compose.ts），
     // 不是手抄的 —— 拼装格式一旦漂了，这里逐字报出来。
     const GOLDEN_METAPHOR_WARM: &[&str] = &[
-    "Cover image.",
-    "",
-    "# Visual Design",
-    "- Type: metaphor — Concrete object/scene representing abstract idea, symbolic elements, emotional resonance",
-    "- Palette: warm (Friendly, approachable, human-centered)",
-    "- Rendering: flat-vector — Clean, modern, geometric illustration",
-    "- Text level: title-only (85% visual area)",
-    "- Mood: balanced — Use medium contrast, normal saturation, balanced visual weight",
-    "",
-    "# Text Elements",
-    "Title: \"Morning Light\"",
-    "",
-    "# Composition",
-    "- Type composition: Concrete object/scene representing abstract idea, symbolic elements, emotional resonance",
-    "- Layout: generous whitespace (40-60% breathing room); one dominant focal point with 1-2 supporting elements plus decorative accents; main visual centered or slightly left, reserving the right side for the title when included.",
-    "- Decorative: Sun rays, warm lighting effects; Rounded shapes, organic curves; Hearts, smiling faces, friendly icons; Warm gradient overlays",
-    "",
-    "# Color Scheme",
-    "- Primary: Warm Orange #ed8936, Golden Yellow #f6ad55, Terracotta #c05621",
-    "- Background: Cream #fffaf0, Soft Peach #fed7aa",
-    "- Accent: Deep Brown #744210, Soft Red #e53e3e",
-    "- Mood adjustment: Use medium contrast, normal saturation, balanced visual weight",
-    "- Color constraint: Color values (#hex) and color names are rendering guidance only — do NOT display color names, hex codes, or palette labels as visible text in the image.",
-    "",
-    "# Rendering Notes (flat-vector)",
-    "- Lines: Clean outlines with uniform stroke weight; Closed shapes (coloring-book style); Rounded line endings, avoid sharp corners; Consistent stroke width throughout",
-    "- Texture: None: smooth, flat color fills only; No gradients, shadows, or noise; Solid color blocks",
-    "- Depth: Flat: no shadows, no perspective; 2D layering with overlap for depth illusion; Optional 2.5D isometric layering (front/back occlusion, no atmospheric perspective); No 3D effects or bevels",
-    "- Elements: Geometric icons and simple shapes; Bold outlined objects with clean fills; Geometric simplification: complex objects → basic shapes (trees → lollipop/triangle, buildings → rectangles); \"Toy model\" aesthetic: cute, rounded proportions; Decorative: dots, lines, sunbursts, pill-shaped clouds, small stars; Isolated elements on clean backgrounds",
-    "",
-    "# Core Principles",
-    "- Ample whitespace, highlight the core message, avoid cluttered layouts.",
-    "- Simplified silhouettes for any characters — no realistic human faces or bodies.",
-    "- Icon-based vocabulary: represent concepts with simple, recognizable icons.",
+        "Cover image.",
+        "",
+        "# Visual Design",
+        "- Type: metaphor — Concrete object/scene representing abstract idea, symbolic elements, emotional resonance",
+        "- Palette: warm (Friendly, approachable, human-centered)",
+        "- Rendering: flat-vector — Clean, modern, geometric illustration",
+        "- Text level: title-only (85% visual area)",
+        "- Mood: balanced — Use medium contrast, normal saturation, balanced visual weight",
+        "",
+        "# Text Elements",
+        "Title: \"Morning Light\"",
+        "",
+        "# Composition",
+        "- Type composition: Concrete object/scene representing abstract idea, symbolic elements, emotional resonance",
+        "- Layout: generous whitespace (40-60% breathing room); one dominant focal point with 1-2 supporting elements plus decorative accents; main visual centered or slightly left, reserving the right side for the title when included.",
+        "- Decorative: Sun rays, warm lighting effects; Rounded shapes, organic curves; Hearts, smiling faces, friendly icons; Warm gradient overlays",
+        "",
+        "# Color Scheme",
+        "- Primary: Warm Orange #ed8936, Golden Yellow #f6ad55, Terracotta #c05621",
+        "- Background: Cream #fffaf0, Soft Peach #fed7aa",
+        "- Accent: Deep Brown #744210, Soft Red #e53e3e",
+        "- Mood adjustment: Use medium contrast, normal saturation, balanced visual weight",
+        "- Color constraint: Color values (#hex) and color names are rendering guidance only — do NOT display color names, hex codes, or palette labels as visible text in the image.",
+        "",
+        "# Rendering Notes (flat-vector)",
+        "- Lines: Clean outlines with uniform stroke weight; Closed shapes (coloring-book style); Rounded line endings, avoid sharp corners; Consistent stroke width throughout",
+        "- Texture: None: smooth, flat color fills only; No gradients, shadows, or noise; Solid color blocks",
+        "- Depth: Flat: no shadows, no perspective; 2D layering with overlap for depth illusion; Optional 2.5D isometric layering (front/back occlusion, no atmospheric perspective); No 3D effects or bevels",
+        "- Elements: Geometric icons and simple shapes; Bold outlined objects with clean fills; Geometric simplification: complex objects → basic shapes (trees → lollipop/triangle, buildings → rectangles); \"Toy model\" aesthetic: cute, rounded proportions; Decorative: dots, lines, sunbursts, pill-shaped clouds, small stars; Isolated elements on clean backgrounds",
+        "",
+        "# Core Principles",
+        "- Ample whitespace, highlight the core message, avoid cluttered layouts.",
+        "- Simplified silhouettes for any characters — no realistic human faces or bodies.",
+        "- Icon-based vocabulary: represent concepts with simple, recognizable icons.",
     ];
 
     const GOLDEN_HERO_DUOTONE: &[&str] = &[
-    "Cover image.",
-    "",
-    "# Visual Design",
-    "- Type: hero — Large focal visual (60-70% area), title overlay on visual, dramatic composition",
-    "- Palette: duotone (Dramatic, cinematic, two-color high contrast)",
-    "- Rendering: pixel — Retro 8-bit, nostalgic, chunky",
-    "- Text level: text-rich (60% visual area)",
-    "- Mood: bold — Use high contrast, vivid saturated colors, heavy visual weight, dynamic energy",
-    "",
-    "# Text Elements",
-    "Title: \"Retro Arcade\"",
-    "Subtitle: derive one short supporting line from the title",
-    "Tags: derive 2-3 keyword badges from the title",
-    "",
-    "# Composition",
-    "- Type composition: Large focal visual (60-70% area), title overlay on visual, dramatic composition",
-    "- Layout: generous whitespace (40-60% breathing room); one dominant focal point with 1-2 supporting elements plus decorative accents; main visual centered or slightly left, reserving the right side for the title when included.",
-    "- Decorative: Stark two-color separation across entire composition; Halftone transitions between the two colors; Silhouettes in one color against the other; Minimal use of third color (only for small highlights); High contrast figure-ground relationships",
-    "",
-    "# Color Scheme",
-    "- Primary: Burnt Orange #e8751a, Deep Teal #0a6e6e",
-    "- Background: Off-Black #121212, Dark Charcoal #1e1e1e",
-    "- Accent: Warm Cream #f5e6d0, Amber Highlight #f4a623",
-    "- Duotone pair: pick ONE dominant two-color pair from Orange + Teal (#e8751a + #0a6e6e); Red + Cream (#c0392b + #f5e6d0); Blue + Gold (#1a3a5c + #d4a843); Purple + Green (#6b3fa0 + #2ecc71); Magenta + Cyan (#c2185b + #00bcd4); Crimson + Navy (#dc143c + #0d1b2a)",
-    "- Mood adjustment: Use high contrast, vivid saturated colors, heavy visual weight, dynamic energy",
-    "- Color constraint: Color values (#hex) and color names are rendering guidance only — do NOT display color names, hex codes, or palette labels as visible text in the image.",
-    "",
-    "# Rendering Notes (pixel)",
-    "- Lines: Pixel grid alignment, no anti-aliasing; Staircase edges on diagonals; Single-pixel or double-pixel outlines; Blocky, angular forms",
-    "- Texture: Dithering patterns for gradients; No smooth transitions; Cross-hatching with pixel precision; Limited 16-32 color palette per scene",
-    "- Depth: None: flat pixel planes only; Parallax layering (foreground/background); No perspective or 3D effects",
-    "- Elements: 8-bit sprites and chunky shapes; Simple iconography: stars, hearts, arrows; Text bubbles with pixel borders; Progress bars with chunky segments; Retro gaming UI elements",
-    "",
-    "# Core Principles",
-    "- Ample whitespace, highlight the core message, avoid cluttered layouts.",
-    "- Simplified silhouettes for any characters — no realistic human faces or bodies.",
-    "- Icon-based vocabulary: represent concepts with simple, recognizable icons.",
+        "Cover image.",
+        "",
+        "# Visual Design",
+        "- Type: hero — Large focal visual (60-70% area), title overlay on visual, dramatic composition",
+        "- Palette: duotone (Dramatic, cinematic, two-color high contrast)",
+        "- Rendering: pixel — Retro 8-bit, nostalgic, chunky",
+        "- Text level: text-rich (60% visual area)",
+        "- Mood: bold — Use high contrast, vivid saturated colors, heavy visual weight, dynamic energy",
+        "",
+        "# Text Elements",
+        "Title: \"Retro Arcade\"",
+        "Subtitle: derive one short supporting line from the title",
+        "Tags: derive 2-3 keyword badges from the title",
+        "",
+        "# Composition",
+        "- Type composition: Large focal visual (60-70% area), title overlay on visual, dramatic composition",
+        "- Layout: generous whitespace (40-60% breathing room); one dominant focal point with 1-2 supporting elements plus decorative accents; main visual centered or slightly left, reserving the right side for the title when included.",
+        "- Decorative: Stark two-color separation across entire composition; Halftone transitions between the two colors; Silhouettes in one color against the other; Minimal use of third color (only for small highlights); High contrast figure-ground relationships",
+        "",
+        "# Color Scheme",
+        "- Primary: Burnt Orange #e8751a, Deep Teal #0a6e6e",
+        "- Background: Off-Black #121212, Dark Charcoal #1e1e1e",
+        "- Accent: Warm Cream #f5e6d0, Amber Highlight #f4a623",
+        "- Duotone pair: pick ONE dominant two-color pair from Orange + Teal (#e8751a + #0a6e6e); Red + Cream (#c0392b + #f5e6d0); Blue + Gold (#1a3a5c + #d4a843); Purple + Green (#6b3fa0 + #2ecc71); Magenta + Cyan (#c2185b + #00bcd4); Crimson + Navy (#dc143c + #0d1b2a)",
+        "- Mood adjustment: Use high contrast, vivid saturated colors, heavy visual weight, dynamic energy",
+        "- Color constraint: Color values (#hex) and color names are rendering guidance only — do NOT display color names, hex codes, or palette labels as visible text in the image.",
+        "",
+        "# Rendering Notes (pixel)",
+        "- Lines: Pixel grid alignment, no anti-aliasing; Staircase edges on diagonals; Single-pixel or double-pixel outlines; Blocky, angular forms",
+        "- Texture: Dithering patterns for gradients; No smooth transitions; Cross-hatching with pixel precision; Limited 16-32 color palette per scene",
+        "- Depth: None: flat pixel planes only; Parallax layering (foreground/background); No perspective or 3D effects",
+        "- Elements: 8-bit sprites and chunky shapes; Simple iconography: stars, hearts, arrows; Text bubbles with pixel borders; Progress bars with chunky segments; Retro gaming UI elements",
+        "",
+        "# Core Principles",
+        "- Ample whitespace, highlight the core message, avoid cluttered layouts.",
+        "- Simplified silhouettes for any characters — no realistic human faces or bodies.",
+        "- Icon-based vocabulary: represent concepts with simple, recognizable icons.",
     ];
 
     const GOLDEN_MINIMAL_NONE: &[&str] = &[
-    "Cover image.",
-    "",
-    "# Visual Design",
-    "- Type: minimal — Single focal element, generous whitespace (60%+), essential shapes only",
-    "- Palette: mono (Clean, focused, essential)",
-    "- Rendering: chalk — Educational, authentic, classroom",
-    "- Text level: none (85% visual area)",
-    "- Mood: subtle — Use low contrast, muted colors, light visual weight, calm aesthetic",
-    "",
-    "# Text Elements",
-    "No text elements; the full area stays visual.",
-    "",
-    "# Composition",
-    "- Type composition: Single focal element, generous whitespace (60%+), essential shapes only",
-    "- Layout: generous whitespace (40-60% breathing room); one dominant focal point with 1-2 supporting elements plus decorative accents; main visual centered or slightly left, reserving the right side for the title when included.",
-    "- Decorative: Maximum negative space; Thin lines and minimal strokes; Single focal point emphasis; Stark contrast between elements",
-    "",
-    "# Color Scheme",
-    "- Primary: Pure Black #000000, Near Black #1f1f1f, Dark Gray #374151",
-    "- Background: White #ffffff, Off-White #fafafa",
-    "- Accent: Medium Gray #9ca3af",
-    "- Mood adjustment: Use low contrast, muted colors, light visual weight, calm aesthetic",
-    "- Color constraint: Color values (#hex) and color names are rendering guidance only — do NOT display color names, hex codes, or palette labels as visible text in the image.",
-    "",
-    "# Rendering Notes (chalk)",
-    "- Lines: Imperfect chalk strokes with variable pressure; Visible chalk texture and grain; Slightly wobbly, hand-drawn quality; Thick strokes for emphasis, thin for details",
-    "- Texture: Chalk dust effects around text and elements; Board surface (dark, slightly worn); Eraser smudges and residue; Grainy chalk quality on all elements",
-    "- Depth: None: flat chalk drawings on board surface; Layering through erasure and redrawing; No shadows or perspective",
-    "- Elements: Chalk doodles: stars, arrows, underlines; Mathematical formulas and diagrams; Stick figures and simple icons; Connection lines with chalk feel; Checkmarks, circles, boxes for lists; Wooden frame border optional",
-    "",
-    "# Core Principles",
-    "- Ample whitespace, highlight the core message, avoid cluttered layouts.",
-    "- Simplified silhouettes for any characters — no realistic human faces or bodies.",
-    "- Icon-based vocabulary: represent concepts with simple, recognizable icons.",
+        "Cover image.",
+        "",
+        "# Visual Design",
+        "- Type: minimal — Single focal element, generous whitespace (60%+), essential shapes only",
+        "- Palette: mono (Clean, focused, essential)",
+        "- Rendering: chalk — Educational, authentic, classroom",
+        "- Text level: none (85% visual area)",
+        "- Mood: subtle — Use low contrast, muted colors, light visual weight, calm aesthetic",
+        "",
+        "# Text Elements",
+        "No text elements; the full area stays visual.",
+        "",
+        "# Composition",
+        "- Type composition: Single focal element, generous whitespace (60%+), essential shapes only",
+        "- Layout: generous whitespace (40-60% breathing room); one dominant focal point with 1-2 supporting elements plus decorative accents; main visual centered or slightly left, reserving the right side for the title when included.",
+        "- Decorative: Maximum negative space; Thin lines and minimal strokes; Single focal point emphasis; Stark contrast between elements",
+        "",
+        "# Color Scheme",
+        "- Primary: Pure Black #000000, Near Black #1f1f1f, Dark Gray #374151",
+        "- Background: White #ffffff, Off-White #fafafa",
+        "- Accent: Medium Gray #9ca3af",
+        "- Mood adjustment: Use low contrast, muted colors, light visual weight, calm aesthetic",
+        "- Color constraint: Color values (#hex) and color names are rendering guidance only — do NOT display color names, hex codes, or palette labels as visible text in the image.",
+        "",
+        "# Rendering Notes (chalk)",
+        "- Lines: Imperfect chalk strokes with variable pressure; Visible chalk texture and grain; Slightly wobbly, hand-drawn quality; Thick strokes for emphasis, thin for details",
+        "- Texture: Chalk dust effects around text and elements; Board surface (dark, slightly worn); Eraser smudges and residue; Grainy chalk quality on all elements",
+        "- Depth: None: flat chalk drawings on board surface; Layering through erasure and redrawing; No shadows or perspective",
+        "- Elements: Chalk doodles: stars, arrows, underlines; Mathematical formulas and diagrams; Stick figures and simple icons; Connection lines with chalk feel; Checkmarks, circles, boxes for lists; Wooden frame border optional",
+        "",
+        "# Core Principles",
+        "- Ample whitespace, highlight the core message, avoid cluttered layouts.",
+        "- Simplified silhouettes for any characters — no realistic human faces or bodies.",
+        "- Icon-based vocabulary: represent concepts with simple, recognizable icons.",
     ];
 
-    fn selection(kind: &str, palette: &str, rendering: &str, text: &str, mood: &str, title: &str) -> BaoyuSelection {
+    fn selection(
+        kind: &str,
+        palette: &str,
+        rendering: &str,
+        text: &str,
+        mood: &str,
+        title: &str,
+    ) -> BaoyuSelection {
         BaoyuSelection {
             kind: kind.to_string(),
             palette: palette.to_string(),
@@ -1978,7 +2005,8 @@ mod tests {
     #[test]
     fn compose_allows_an_empty_title_when_the_text_level_is_none() {
         let composed =
-            compose_baoyu_prompt(&selection("minimal", "mono", "chalk", "none", "subtle", "")).unwrap();
+            compose_baoyu_prompt(&selection("minimal", "mono", "chalk", "none", "subtle", ""))
+                .unwrap();
         assert_eq!(composed, GOLDEN_MINIMAL_NONE.join("\n"));
     }
 
@@ -2016,14 +2044,33 @@ mod tests {
 
     #[test]
     fn random_selection_keeps_the_title_and_stays_inside_the_catalog() {
-        let start = selection("metaphor", "warm", "flat-vector", "title-only", "balanced", "Keep Me");
+        let start = selection(
+            "metaphor",
+            "warm",
+            "flat-vector",
+            "title-only",
+            "balanced",
+            "Keep Me",
+        );
         for seed in 0..64u64 {
             let picked = random_baoyu_selection_with_seed(&start, seed);
             assert_eq!(picked.title, "Keep Me");
             assert!(baoyu_types().iter().any(|item| item.id == picked.kind));
-            assert!(baoyu_palettes().iter().any(|item| item.id == picked.palette));
-            assert!(baoyu_renderings().iter().any(|item| item.id == picked.rendering));
-            assert!(baoyu_text_levels().iter().any(|item| item.id == picked.text));
+            assert!(
+                baoyu_palettes()
+                    .iter()
+                    .any(|item| item.id == picked.palette)
+            );
+            assert!(
+                baoyu_renderings()
+                    .iter()
+                    .any(|item| item.id == picked.rendering)
+            );
+            assert!(
+                baoyu_text_levels()
+                    .iter()
+                    .any(|item| item.id == picked.text)
+            );
             assert!(baoyu_moods().iter().any(|item| item.id == picked.mood));
         }
     }
@@ -2056,7 +2103,12 @@ mod tests {
             catalog.sources[1].image_revision.as_deref(),
             Some(HANDDRAW_IMAGE_REVISION)
         );
-        assert!(catalog.sources.iter().all(|source| !source.cases.is_empty()));
+        assert!(
+            catalog
+                .sources
+                .iter()
+                .all(|source| !source.cases.is_empty())
+        );
     }
 
     #[test]
@@ -2146,7 +2198,9 @@ mod tests {
                 "githubUrl": "https://github.com/example/case"
             }]
         });
-        let catalog = parse_inspiration_snapshot(&snapshot, Some("abcdef"), Some("2026-01-01T00:00:00Z")).unwrap();
+        let catalog =
+            parse_inspiration_snapshot(&snapshot, Some("abcdef"), Some("2026-01-01T00:00:00Z"))
+                .unwrap();
         let source = &catalog.sources[0];
         // 坏来源 URL 必须回落到钉住的仓库，而不是把 javascript: 带出去
         assert_eq!(source.repository, INSPIRATION_SOURCE_REPOSITORY);
@@ -2189,7 +2243,10 @@ mod tests {
         let every = InspirationSearchRequest::default();
         let all = search_inspiration_cases(catalog, &every);
         assert_eq!(all.total, 5);
-        assert_eq!(all.hits.len(), DEFAULT_INSPIRATION_SEARCH_HITS.min(all.total));
+        assert_eq!(
+            all.hits.len(),
+            DEFAULT_INSPIRATION_SEARCH_HITS.min(all.total)
+        );
 
         let zero = InspirationSearchRequest {
             limit: Some(0),
@@ -2215,7 +2272,12 @@ mod tests {
         };
         let result = search_inspiration_cases(catalog, &handdraw_only);
         assert_eq!(result.total, 2);
-        assert!(result.hits.iter().all(|hit| hit.source_id == HANDDRAW_SOURCE_ID));
+        assert!(
+            result
+                .hits
+                .iter()
+                .all(|hit| hit.source_id == HANDDRAW_SOURCE_ID)
+        );
 
         let info_graphic = InspirationSearchRequest {
             category: Some("信息图".to_string()),
@@ -2229,11 +2291,26 @@ mod tests {
     #[test]
     fn find_returns_none_for_an_unknown_source_or_case() {
         let catalog = bundled_catalog();
-        assert!(find_inspiration_case(catalog, INSPIRATION_SOURCE_ID, "gpt-placeholder-product-bottle").is_some());
+        assert!(
+            find_inspiration_case(
+                catalog,
+                INSPIRATION_SOURCE_ID,
+                "gpt-placeholder-product-bottle"
+            )
+            .is_some()
+        );
         assert!(find_inspiration_case(catalog, INSPIRATION_SOURCE_ID, "nope").is_none());
         assert!(find_inspiration_case(catalog, "nope", "gpt-placeholder-product-bottle").is_none());
         // 路径解析出来是站内路径，route 层拼 URL 时才用得上
-        let case = find_inspiration_case(catalog, INSPIRATION_SOURCE_ID, "gpt-placeholder-product-bottle").unwrap();
-        assert_eq!(case.image_path, "/images/gpt-placeholder-product-bottle.png");
+        let case = find_inspiration_case(
+            catalog,
+            INSPIRATION_SOURCE_ID,
+            "gpt-placeholder-product-bottle",
+        )
+        .unwrap();
+        assert_eq!(
+            case.image_path,
+            "/images/gpt-placeholder-product-bottle.png"
+        );
     }
 }

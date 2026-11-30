@@ -103,6 +103,21 @@ pub(crate) type GeneratedImage = (Vec<u8>, String, u32, u32);
 ///
 /// 顺序是有意义的 —— dsh-image-gen 的注释里写明「配置 id 在前（保序），
 /// 发现的 id 追加」，因为配置代表操作者的意图，应当排在猜测前面。
+/// 去掉 Windows verbatim 路径前缀（`\\?\` 与 `\\?\UNC\`）。
+///
+/// 为什么需要：`canonicalize()` 在 Windows 上返回带前缀的路径，它绕过了 MAX_PATH
+/// 与路径规范化 —— 对内部使用是好事，但 `savedTo` 要给人看、要交给别的程序，
+/// 带前缀会让一部分工具打不开。只在**输出**处剥，内部的越界判断仍然用真实路径。
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    path.to_owned()
+}
+
 fn ordered_model_options(
     default_model: &str,
     models: &BTreeMap<String, ModelCapability>,
@@ -912,16 +927,23 @@ impl StudioCore {
                 ),
             );
         };
-        let Some(name) = workspace_image_name(asset_id, media_type) else {
-            return (
-                None,
-                Some(format!(
-                    "媒体类型 {media_type} 没有对应的工作区扩展名，已仅存到数据目录"
-                )),
-            );
-        };
-        match write_workspace_image(&root, &config.workspace_folder, &name, bytes) {
-            Ok(path) => (Some(path.to_string_lossy().to_string()), None),
+        // ★ 走 workspace_save 那份实现，而不是这里的旧版本。差别有实质：',
+        //   - 旧版只做**词法**越界判断，符号链接能把文件写到根外面去；
+        //     新版先 canonicalize 最近已存在祖先，建完目录再判一次。
+        //   - 旧版用 std::fs::write，撞名时静默覆盖；新版 create_new（等价 Node 的 'wx'）。
+        //   - 旧版临时名只有 pid，同进程并发同一张图会共用 staging 名；
+        //     新版带 uuid。
+        match crate::workspace_save::save_image_to_workspace(
+            &root,
+            &config.workspace_folder,
+            asset_id,
+            media_type,
+            bytes,
+        ) {
+            // ★ 剥掉 Windows 的 verbatim 前缀（\\?\）。
+            //   canonicalize 会加上它，但 savedTo 是给人和别的程序用的：
+            //   带前缀的路径贴进资源管理器能打开、贴进大多数工具却不能。
+            Ok(path) => (Some(strip_verbatim_prefix(&path.to_string_lossy())), None),
             Err(error) => (
                 None,
                 Some(format!("写入工作区失败：{error}；已仅存到数据目录")),

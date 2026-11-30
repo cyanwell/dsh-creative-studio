@@ -324,7 +324,13 @@ fn decode_base64(payload: &str) -> Result<ResolvedImage, ApiError> {
     // 内存已经花掉了，护栏等于没装。这个 4/3 + 8 的估法与 image_adapters 里
     // 处理 Google 返回时用的是同一形状（那边是 64 MiB，这边是 16 MiB）。
     if compact.len() > MAX_REFERENCE_BYTES.saturating_mul(4) / 3 + 8 {
-        return Err(too_large(compact.len() * 3 / 4));
+        // 这里报「载荷太长」而不是复用 too_large()：此刻还没解码，
+        // 手里只有长度估算，说「当前 16.0 MiB」会和上限撞成一句废话。
+        return Err(ApiError::invalid(format!(
+            "参考图的 base64 载荷有 {} 个字符，解码后必然超过单张上限 {}：请先压缩再传",
+            compact.len(),
+            describe_bytes(MAX_REFERENCE_BYTES)
+        )));
     }
     let bytes = BASE64.decode(compact.as_bytes()).map_err(|_| {
         if compact.contains('-') || compact.contains('_') {
@@ -427,10 +433,11 @@ fn check_single_file_size(len: usize) -> Result<(), ApiError> {
 }
 
 fn too_large(actual: usize) -> ApiError {
+    // 实际值用**字节数**而不是 MiB：上限正好是 16 MiB，
+    // 超出一个字节时两边都会被格式化成「16.0 MiB」，读起来像在说废话。
     ApiError::invalid(format!(
-        "单张参考图不得超过 {}（当前 {}）：这是防内存爆的硬上限，请压缩或换小图",
-        describe_bytes(MAX_REFERENCE_BYTES),
-        describe_bytes(actual)
+        "单张参考图不得超过 {}（当前 {actual} 字节）：这是防内存爆的硬上限，请压缩或换小图",
+        describe_bytes(MAX_REFERENCE_BYTES)
     ))
 }
 
@@ -589,9 +596,12 @@ mod tests {
 
     #[test]
     fn svg_is_rejected_with_a_reason() {
+        // 先绑定：数组字面量里直接放 &临时() 会让借用的寿命变得依赖整条语句，
+        // 换个编译器版本就可能报 E0716。绑一下最省事。
+        let svg = svg_bytes();
         for source in [
             ImageSource::Bytes {
-                bytes: &svg_bytes(),
+                bytes: &svg,
                 declared_media_type: Some("image/svg+xml"),
             },
             ImageSource::Encoded("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
@@ -736,7 +746,7 @@ mod tests {
         let huge = "A".repeat(MAX_REFERENCE_BYTES / 3 * 4 + 64);
         let error = resolve_image(ImageSource::Encoded(&huge), &ctx_without_root())
             .expect_err("长度预估就该拦下");
-        assert!(error.message.contains("MiB"), "{}", error.message);
+        assert!(error.message.contains("上限"), "{}", error.message);
     }
 
     #[test]
