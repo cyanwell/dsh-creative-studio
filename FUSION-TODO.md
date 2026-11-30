@@ -861,3 +861,56 @@ cargo test -p studio-core --lib live_comfyui -- --ignored --nocapture
 agent 本来查不到 ComfyUI 通不通，只能靠猜。补了 `/api/v1/agent/comfyui/status`（只读）。
 ★ 不能直接挂 `comfy_routes::status`：它挂 `ComfyRouteState`，agent 组挂 `AppState`，
 两套 state 不兼容。写了个薄包装从 `AppState.comfy` 取同一份配置快照。
+---
+
+## 二十五、2026-12-01 07:49 · 灵感库落地 + 交付包端到端复验
+
+### ② 迁移的最后一块：灵感提示词库（541 条）
+
+从参考插件 `index.js` 里把内嵌的 `awesome_gpt_image_2_default` 对象提出来
+（用 Node 做平衡花括号扫描 + `new Function` 求值，因为它是**对象字面量**不是 JSON，键名没引号）。
+
+转成我们解析器要的形状时有一处必须处理：`id` 在源数据里是**数字**，
+而 `parse_inspiration_source` 只收字符串 —— 不转就 541 条全丢。
+
+实测（从解压出来的包里调的）：
+
+```
+cases=541  categories=13  styles=19  scenes=10
+first case: 幼儿词汇拆解教学卡（prompt 996 字）
+imagePath 已隐藏 ✓
+search "architecture" → 3 命中
+```
+
+**打包进二进制**（`include_str!`）而不是读外部文件：这 541 条是**功能本体**，不是用户数据。
+放外部，一旦被删，界面上只剩空列表，而用户完全不知道少了什么。
+
+### 交付包端到端复验（不是「脚本说成功」）
+
+```
+解压 → 用包里的 studio-server.exe 起服务
+  health=200  {"version":"0.1.0","ready":true,"storage":"sqlite:ready"}
+  灵感库: cases=541  categories=13
+```
+
+产物：`_work\dist\dsh-creative-studio-windows-x64-0d653fb5b591.zip`（17.2 MB）
+
+### 一个没修成的瑕疵（记下来，别第三次踩）
+
+包内 `THIRD_PARTY_NOTICES.md` 出现**两次**。真因已查清：仓库里有两个同名文件
+（根目录一个、prompt-workbench 下一个），而 zip 条目只能用文件名，于是写了两次。
+
+**修了五轮没修成**，全是 PowerShell 类型系统的边缘情况：
+
+| 轮 | 改法 | 报错 |
+|---|---|---|
+| 1 | 块内用 HashSet 去重 | `cannot call a method on null-valued expression` |
+| 2 | 注释写 `crates/prompt-workbench/` | `The term '//' is not recognized`（PowerShell 把 // 当命令）|
+| 3 | 去重移到 `-Build` 块外 | 同上 null |
+| 4 | `@()` 改 `List[object]` | `op_Addition`（`@()` 被当成 PSObject）|
+| 5 | `HashSet` + `List` 组合 | 又回到 null |
+
+**已回滚**。判断：这个瑕疵**不阻塞交付** —— 解压时后一个覆盖前一个，两份内容相同。
+
+★ 教训：**在一个不阻塞交付的瑕疵上耗五轮，是拿「我想让它干净」换「该做的事没做」。**
+下一轮若还要修，先写一个最小复现脚本单独调 PowerShell 那段，不要每次都跑完整打包（每次 2 分钟）。
