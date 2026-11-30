@@ -814,6 +814,27 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// GET /api/v1/agent/comfyui/status —— 丹房只读状态。
+///
+/// 为什么需要包装而不是直接挂 `comfy_routes::status`：那一个挂在 `ComfyRouteState` 上，
+/// 而 agent 组挂在 `AppState` 上。两者不兼容，硬转只会把类型问题推到运行期。
+/// 这里从 `AppState.comfy` 取同一份配置快照，转成 JSON。
+async fn agent_comfyui_status(
+    State(state): State<AppState>,
+) -> Json<SuccessEnvelope<serde_json::Value>> {
+    let status = state.comfy.capability_status();
+    // request_id 用固定的：这个 handler 没有 HeaderMap，而且这个端点是只读的，
+    // 不需要按请求追踪（真要追踪走桌面端带 token 的那条）。
+    let id = uuid::Uuid::nil();
+    success(
+        id,
+        serde_json::json!({
+            "configured": status.configured,
+            "reason": status.reason,
+        }),
+    )
+}
+
 /// POST /api/v1/profile-test —— 探测渠道连通性。
 ///
 /// 刻意做成 POST 而不是 GET：它**会带着密钥去打外部服务**，不该被浏览器预取或缓存命中。
@@ -1338,6 +1359,9 @@ fn app_router(state: AppState) -> Router {
     // 这样 DSH 插件只要把 base 换成 /api/v1/agent 就能用，不必持有桌面端的凭据。
     let agent = Router::new()
         .route("/api/v1/agent/capabilities", get(capabilities))
+        // 丹房状态：agent 需要知道本地 ComfyUI 通不通，否则它没法判断
+        // 「该让用户去启动 ComfyUI」还是「该等模型加载」。只读，不带任何改配置的能力。
+        .route("/api/v1/agent/comfyui/status", get(agent_comfyui_status))
         // 工作台描述：DSH 侧要靠它知道每家通道能选什么、默认选哪个。
         // 不给 agent 这条路，插件就只能自己猜参数 —— 而猜错的表现是
         // 「界面上能选、发出去被拒」，最难查的那种。
