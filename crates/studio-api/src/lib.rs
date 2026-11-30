@@ -155,9 +155,22 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CompatEditFormat {
+    /// 标准 OpenAI multipart 表单 —— 大多数中转站都吃这个。
     Multipart,
+    /// OpenAI 的 `images: [{ image_url }]` JSON 契约（如 SenseNova）。
     JsonImageUrlArray,
+    /// `reference_images` 表单字段。
     FormReferenceImages,
+    /// 硅基流动的 JSON 形状。
+    SiliconflowJson,
+    /// xAI 的 JSON 形状（`image` 单图 / `images` 多图，不发 size）。
+    XaiJson,
+    /// 通义千问的 JSON 形状。
+    QwenJson,
+    /// ModelScope 的**异步任务流**：提交 → 轮询 `/v1/tasks/{id}` → 下载 `output_images`。
+    ///
+    /// 这一支不只影响编辑：它把**生成**也换成异步任务流，所以要单独标记。
+    ModelscopeAsync,
 }
 
 /// 七家图生图通道。

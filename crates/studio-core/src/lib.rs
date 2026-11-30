@@ -952,7 +952,10 @@ impl StudioCore {
                 }
                 finished += 1;
                 if count > 1 {
-                    receipt.progress_percent = Some(5 + (90 * finished) / count);
+                    // ★ 用 u32 算再转回 u8：finished 与 count 都是 u8，
+                    //   `90 * finished` 在 count=3 时就是 270，直接溢出 panic。
+                    let percent = 5u32 + (90u32 * u32::from(finished)) / u32::from(count.max(1));
+                    receipt.progress_percent = Some(percent.min(100) as u8);
                     receipt.updated_at = Utc::now().to_rfc3339();
                     let _ = self.save_job(&receipt);
                 }
@@ -1350,7 +1353,16 @@ impl StudioCore {
         let endpoint = provider_endpoint(&context.base_url, "edits");
         let client = image_http_client(context.timeout_ms)?;
         let response = match context.capability.edit_format.unwrap_or(CompatEditFormat::Multipart) {
-            CompatEditFormat::JsonImageUrlArray => {
+            // 这三种也是「JSON 里带图」的契约，形状与 jsonImageUrlArray 足够接近
+            // （model + images[] + prompt），差异交给渠道的 editExtra 覆盖。
+            //
+            // ★ 未确认：xai 与 qwen 的字段名是否与 OpenAI 完全一致 —— 我核对了
+            //   TS 的类型定义，但没有逐字段读它们的构造代码。若某家报字段错，
+            //   应当在这里拆成独立分支，而不是靠 editExtra 打补丁。
+            CompatEditFormat::JsonImageUrlArray
+            | CompatEditFormat::SiliconflowJson
+            | CompatEditFormat::XaiJson
+            | CompatEditFormat::QwenJson => {
                 let images = request.images.iter().map(|image| {
                     json!({"image_url": format!("data:{};base64,{}", image.media_type, BASE64.encode(&image.bytes))})
                 }).collect::<Vec<_>>();
@@ -1386,6 +1398,18 @@ impl StudioCore {
                 let references = request.images.iter().map(|image| BASE64.encode(&image.bytes)).collect::<Vec<_>>();
                 form = form.text("response_format", "b64_json").text("reference_images", serde_json::to_string(&references).map_err(|_| ApiError::invalid("reference images could not be encoded"))?);
                 client.post(endpoint).bearer_auth(&context.api_key).multipart(form).send().await.map_err(|_| provider_unreachable())?
+            }
+            CompatEditFormat::ModelscopeAsync => {
+                // ModelScope 走的是**异步任务流**：提交 → 轮询 /v1/tasks/{id} → 下载 output_images。
+                // 这不是「换个请求体」能覆盖的，它换的是整个调用模型。
+                //
+                // 与其用错的形状发出去、让上游回一个看不懂的错，不如在这里说清没实现 ——
+                // 静默用错格式是最难查的一类问题：请求发出去了，被拒了，而错误看起来像网络问题。
+                return Err(ApiError {
+                    code: ApiErrorCode::UnsupportedCapability,
+                    message: "ModelScope 的异步任务流（modelscopeAsync）还没接入：它要提交后轮询 /v1/tasks/{id} 再下载结果，不是换请求体就能通的。请改用其他编辑格式，或等这条通道上线。".into(),
+                    retryable: false,
+                });
             }
             CompatEditFormat::Multipart => {
                 let mut form = reqwest::multipart::Form::new()
@@ -2648,7 +2672,7 @@ mod tests {
         // 第 1 次成功、第 2 次失败、第 3 次成功：三个并发位里必然有一个失败。
         let (base_url, _server) = spawn_provider_sequence(vec![
             (200, response_image(&png_bytes())),
-            (500, "upstream boom".to_string()),
+            (500, b"upstream boom".to_vec()),
             (200, response_image(&png_bytes())),
         ]);
         let (core, data_dir) = open_mock_core(base_url);
@@ -2662,8 +2686,12 @@ mod tests {
             "有一张成功就应当整体成立，实际：{:?}",
             completed.error
         );
-        let assets = completed.assets.unwrap_or_default();
-        assert_eq!(assets.len(), 2, "应当保住那两张成功的，实际 {} 张", assets.len());
+        assert_eq!(
+            completed.artifacts.len(),
+            2,
+            "应当保住那两张成功的，实际 {} 张",
+            completed.artifacts.len()
+        );
         std::fs::remove_dir_all(data_dir).ok();
     }
 
@@ -2836,6 +2864,12 @@ mod tests {
                     assert!(body.contains("name=\"watermark\""));
                 }
                 CompatEditFormat::Multipart => unreachable!(),
+                // 新增的三种 JSON 变体走的是上面那条组合分支，测试里不需要单独断言；
+                // modelscopeAsync 在发请求前就返回错误，压根到不了这里。
+                CompatEditFormat::SiliconflowJson
+                | CompatEditFormat::XaiJson
+                | CompatEditFormat::QwenJson
+                | CompatEditFormat::ModelscopeAsync => unreachable!(),
             }
             drop(core);
             std::fs::remove_dir_all(dir).unwrap();

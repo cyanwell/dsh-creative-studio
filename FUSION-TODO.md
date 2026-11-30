@@ -661,3 +661,63 @@ Windows Schannel 的**证书吊销检查**这一步失败，整条 TLS 连接被
 **在拿不到真实界面之前，不该讨论美化。**
 我此前多次说「界面先放一放」，其中有一部分其实是**没法看**，而不是不急。
 现在能看见了，UI 才是一个可以真正推进的题目。
+---
+
+## 二十一、2026-12-01 02:21 · 硬阻塞：R 盘不见了，整套 Rust 工具链不可用
+
+### 现状
+
+```
+Get-PSDrive → 只有 C: D:
+Get-Volume   → 只有 C(234GB) D(763GB) + 三个无盘符小分区
+net use      → 没有任何映射
+Test-Path R:\ → False
+```
+
+**R 盘是物理盘，重启后没挂上。** 上面这些全在 R 盘：
+
+| 路径 | 用途 |
+|---|---|
+| `R:\cargo\bin\cargo.exe` | cargo 本体 |
+| `R:\rustup` | 工具链 |
+| `R:\winlibs\mingw64` | gnu 链接器 |
+| `R:\llvm-mingw` | 备用工具链 |
+
+→ 后果：**编译、测试、打包全部做不了**。
+
+### 这不是代码问题
+
+`cargo test` 返回空 rc、无输出、日志文件都没生成 —— 一开始我以为是脚本或输出捕获的问题，
+连试了三种写法才发现 cargo.exe 这个路径根本不存在。
+
+★ 教训：**rc 为空且零输出，先怀疑「程序没被执行」，不要先怀疑输出管道。**
+  类似的形状上次也踩过：`git fetch` 无输出 → 其实是证书问题，不是网络。
+
+### 已完成的（代码已落盘，与 R 盘无关）
+
+四个新模块已交付但**未提交**（在工作区里，安全）：
+
+| 文件 | 行数 | 内容 |
+|---|---|---|
+| `canvas_state.rs` | 2205 | 无限画布会话状态 + 字段级校验 + 摘要（28 测试） |
+| `zip_bundle.rs` | 1363 | 手写 ZIP（Store + ZIP64 + CRC32，20 测试，用 .NET/python 双向验过） |
+| `import_upload.rs` | 1461 | 流式 multipart + 导入（28 测试） |
+| `comfy_workflow.rs` | ~780 | 工作流校验 + 占位符注入 + 桶尺寸（24 测试） |
+
+另外 `CompatEditFormat` 从 3 种补齐到 **7 种**（siliconflow/xai/qwen/modelscopeAsync）。
+
+### 中断时还挂着的 3 个测试
+
+| 测试 | 状态 |
+|---|---|
+| `a_partial_failure_keeps_the_images_that_did_succeed` | **已修**：`90 * finished` 在 u8 上溢出（count=3 时 270），改写 u32 |
+| `unsafe_filenames_are_rejected` | **已修**：`sanitize_filename` 先 `trim` 再判 `ends_with(' ')`，那条规则成了死代码，`"trailing "` 被静默改名而不是拒绝 |
+| `canvas_state::the_digest_collapses_long_inventories_and_selections` | **未修**：digest 输出与断言不符 |
+
+前两个改完**没有验证过**（R 盘不在，编译不了）。
+
+### 解除阻塞要做的
+
+1. 把 R 盘挂回来（或者把工具链搬到 C/D）
+2. 然后跑一次 `cargo test -p studio-core --lib` 确认 392+ 全绿
+3. 再修第三个测试
