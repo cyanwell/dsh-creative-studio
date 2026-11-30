@@ -1659,7 +1659,8 @@ impl StudioApp {
             //   一动一静之间就有了景深，这是最简单也最像「3D」的一招。
             //   0.035 是量出来的：再大图像会"飘"，再小看不出。
             let parallax = theme::pointer_parallax(ui.ctx(), hero_rect);
-            theme::paint_parallax_image(&painter, texture.id(), hero_rect, uv, parallax, 0.035);
+            // 平移 0.035 + 变焦 0.02：单靠平移像是"图在滑"，加上推拉才像镜头在动。
+            theme::paint_dolly_image(&painter, texture.id(), hero_rect, uv, parallax, 0.035, 0.02);
             painter.line_segment(
                 [egui::pos2(hero_rect.left() + 26.0, hero_rect.top() + 1.0), egui::pos2(hero_rect.right() - 26.0, hero_rect.top() + 1.0)],
                 Stroke::new(1.0, theme::HIGHLIGHT),

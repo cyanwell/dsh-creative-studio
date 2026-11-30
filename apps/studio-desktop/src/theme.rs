@@ -725,6 +725,88 @@ pub fn pointer_parallax(ctx: &egui::Context, rect: egui::Rect) -> (f32, f32) {
 ///
 /// `strength` 是最大偏移量（占图像宽/高的比例）。0.03 大约是 3%，
 /// 再多就会让人觉得图在飘。
+/// 把一个**实心矩形**画成任意四边形（四点透视）。
+///
+/// 这是 egui 里做「3D 倾斜」的唯一办法：`rect_filled` 只能画轴对齐矩形，
+/// 而 Mesh 的顶点可以任意摆放 —— 四个角一挪，就成了斜切的平面。
+///
+/// 参数是四个角的最终位置，顺序：左上、右上、左下、右下。
+pub fn paint_quad(painter: &egui::Painter, corners: [egui::Pos2; 4], color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    for corner in corners {
+        mesh.colored_vertex(corner, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 同上，但把一张纹理贴到四边形上（UV 固定为整张图）。
+pub fn paint_quad_textured(
+    painter: &egui::Painter,
+    texture: egui::TextureId,
+    corners: [egui::Pos2; 4],
+    uv: egui::Rect,
+    tint: Color32,
+) {
+    let mut mesh = egui::Mesh::default();
+    // 顶点顺序必须与 corners 一致：左上、右上、左下、右下。
+    let uvs = [
+        egui::pos2(uv.left(), uv.top()),
+        egui::pos2(uv.right(), uv.top()),
+        egui::pos2(uv.left(), uv.bottom()),
+        egui::pos2(uv.right(), uv.bottom()),
+    ];
+    for (corner, uv_point) in corners.iter().zip(uvs) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *corner,
+            uv: uv_point,
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    mesh.texture_id = texture;
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 按「绕 Y 轴（左右转）与 X 轴（上下俯仰）各转一点点」算出四个角的新位置。
+///
+/// 不做真正的 3D 变换矩阵：卡片是平面，只要让**近侧边变长、远侧边变短**，
+/// 人眼就会读出「它转向我了」。这是透视投影最省的一阶近似。
+///
+/// `tilt_x` / `tilt_y` 取 -1..1（指针位置），`depth` 是最大收缩比例。
+pub fn card_corners(rect: egui::Rect, tilt_x: f32, tilt_y: f32, depth: f32) -> [egui::Pos2; 4] {
+    let half_w = rect.width() * 0.5;
+    let half_h = rect.height() * 0.5;
+    // 指针在右侧 → 右边是近侧（变高），左边是远侧（变矮）。
+    let left_scale = 1.0 + (-tilt_x) * depth;
+    let right_scale = 1.0 + tilt_x * depth;
+    // 指针在上方 → 上边是近侧（变宽），下边变窄。
+    let top_scale = 1.0 + (-tilt_y) * depth;
+    let bottom_scale = 1.0 + tilt_y * depth;
+    let center = rect.center();
+    [
+        // 左上：受 left 与 top 两侧共同影响，取两者的平均收缩。
+        egui::pos2(
+            center.x - half_w * (left_scale + top_scale) * 0.5,
+            center.y - half_h * (left_scale + top_scale) * 0.5,
+        ),
+        egui::pos2(
+            center.x + half_w * (right_scale + top_scale) * 0.5,
+            center.y - half_h * (right_scale + top_scale) * 0.5,
+        ),
+        egui::pos2(
+            center.x - half_w * (left_scale + bottom_scale) * 0.5,
+            center.y + half_h * (left_scale + bottom_scale) * 0.5,
+        ),
+        egui::pos2(
+            center.x + half_w * (right_scale + bottom_scale) * 0.5,
+            center.y + half_h * (right_scale + bottom_scale) * 0.5,
+        ),
+    ]
+}
+
 pub fn paint_parallax_image(
     painter: &egui::Painter,
     texture: egui::TextureId,
@@ -733,15 +815,37 @@ pub fn paint_parallax_image(
     (px, py): (f32, f32),
     strength: f32,
 ) {
+    paint_dolly_image(painter, texture, rect, base_uv, (px, py), strength, 0.0);
+}
+
+/// 视差 + 变焦：`zoom` 是推拉幅度（0 = 不变焦）。
+///
+/// 两者叠加比单用视差更像「镜头」：指针偏离中心时，取景既**平移**又**微微推近**，
+/// 人眼把这种组合读成「相机在动」，而文字不动就自然成了前景。
+pub fn paint_dolly_image(
+    painter: &egui::Painter,
+    texture: egui::TextureId,
+    rect: egui::Rect,
+    base_uv: egui::Rect,
+    (px, py): (f32, f32),
+    strength: f32,
+    zoom: f32,
+) {
     // UV 窗口按相反方向挪：鼠标往右上，取景往左下，视觉上是「镜头跟着移」。
-    let width = base_uv.width();
-    let height = base_uv.height();
+    // 变焦：离中心越远，取样窗口越小（= 推近）。
+    let distance = (px * px + py * py).sqrt().min(1.0);
+    let shrink = 1.0 - zoom * distance;
+    let width = base_uv.width() * shrink;
+    let height = base_uv.height() * shrink;
     let shift_x = -px * strength * width;
     let shift_y = -py * strength * height;
     // 夹在 0..1 内，绝不把 UV 推到图外（那会采到边缘拉伸的像素）。
-    let left = (base_uv.left() + shift_x).clamp(0.0, (1.0 - width).max(0.0));
-    let top = (base_uv.top() + shift_y).clamp(0.0, (1.0 - height).max(0.0));
-    let shifted = egui::Rect::from_min_size(egui::pos2(left, top), base_uv.size());
+    // 变焦后窗口以原中心为基准收缩。
+    let center_u = base_uv.center().x + shift_x;
+    let center_v = base_uv.center().y + shift_y;
+    let left = (center_u - width * 0.5).clamp(0.0, (1.0 - width).max(0.0));
+    let top = (center_v - height * 0.5).clamp(0.0, (1.0 - height).max(0.0));
+    let shifted = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
     painter.with_clip_rect(rect).image(texture, rect, shifted, Color32::WHITE);
 }
 
