@@ -318,7 +318,6 @@ async fn studio_description(
         .core
         .describe_studio()
         .map(|value| success(id.clone(), value))
-        .map(Json)
         .map_err(|error| map_core_error(error, id))
 }
 
@@ -1007,12 +1006,17 @@ fn app_router(state: AppState) -> Router {
     // 这样 DSH 插件只要把 base 换成 /api/v1/agent 就能用，不必持有桌面端的凭据。
     let agent = Router::new()
         .route("/api/v1/agent/capabilities", get(capabilities))
+        // 工作台描述：DSH 侧要靠它知道每家通道能选什么、默认选哪个。
+        // 不给 agent 这条路，插件就只能自己猜参数 —— 而猜错的表现是
+        // 「界面上能选、发出去被拒」，最难查的那种。
+        .route("/api/v1/agent/studio", get(studio_description))
         .route("/api/v1/agent/profiles", get(profiles))
         .route("/api/v1/agent/images/generate", post(generate_image))
         .route("/api/v1/agent/images/edit", post(edit_image))
         .route("/api/v1/agent/gallery/recent", get(gallery_recent))
         .route("/api/v1/agent/gallery/page", get(gallery_page))
         .route("/api/v1/agent/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
+        .route("/api/v1/agent/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))

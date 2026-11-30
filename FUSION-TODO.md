@@ -593,3 +593,40 @@ GIF 字段合并）。**编排层缺的是「统一的入口与决策顺序」**
 
 ★ 但这是**结构问题不是功能问题**：功能上现在能出图。要不要拆，看后续加工作台时会不会疼。
 施工图的判断是「是加工作台时第一个会疼的地方」—— 同意，但**不急**。
+---
+
+## 十九、2026-11-30 21:23 · 交付阻塞：本机 git 推不上 GitHub
+
+### 状态
+
+- 远端 `cyanwell/dsh-creative-studio`（public），`main` 在 `58f09b2`
+- 本地 `984810f`，**领先 12 个提交、落后 0 个** —— 干净的快进关系，推送不会冲突或覆盖任何人
+- 但 `git fetch/push` 全部失败
+
+### 根因（已定位，未解决）
+
+```
+schannel: next InitializeSecurityContext failed: CRYPT_E_NO_REVOCATION_CHECK (0x80092012)
+```
+
+Windows Schannel 的**证书吊销检查**这一步失败，整条 TLS 连接被拒。试过两条路都不行：
+
+| 尝试 | 结果 |
+|---|---|
+| `http.sslBackend=openssl` | 变成 `unable to get local issuer certificate` —— 这版 Git 安装没带 CA 包 |
+| `http.schannelCheckRevoke=false` | **无效**，同一错误原样复现 |
+
+### 已排除
+
+- 不是网络不通：`Invoke-RestMethod` 打 `api.github.com` **正常**（读到仓库元数据、分支、提交列表）
+- 不是仓库权限：仓库 public，`origin` URL 正确
+- 不是分叉：本地领先 12、落后 0
+
+### 结论
+
+**这是本机 Git 安装的证书链问题，不是代码问题。**
+要推上去有两条路，都需要爀曦决定：
+1. 修本机 Git 的证书配置（换 Git for Windows 版本 / 补 CA 包 / 走代理）
+2. 由他在自己的环境里推（代码已在本地提交好，12 个 commit 就绪）
+
+★ 我没有绕道去用 GitHub API 一个个建 commit —— 那样会伪造提交历史，比推不上去更坏。
