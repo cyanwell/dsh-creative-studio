@@ -272,12 +272,13 @@ mod tests {
     fn keeps_the_key_name_when_a_json_pair_is_echoed() {
         // 这条是「照 TS 的顺序」的直接证据：sk- 先被抹掉，key=value 那道就不再命中，
         // 于是 api_key 这个名字留下来了。
-        // ★ 假值保持短（sk- 后 16 位，与上面那条测试一致）：
-        //   打包脚本的凭据扫描认「sk- 后 20 位以上」，假密钥没必要长到能被当成真钥匙。
-        //   脱敏规则本身对长度没有下限，所以这条仍然测到了 sk- 前缀。
-        let out = redact(r#"{"error":"bad","api_key": "sk-abcdefgh12345678"}"#);
+        // ★ 假值必须带 EXAMPLE：打包脚本的凭据扫描有两条规则会打到这里 ——
+        //   「sk- 后 20 位以上」和「key: "值≥8位"」。只缩短躲不过第二条，
+        //   而 EXAMPLE 前缀被扫描器显式豁免。脱敏规则本身不看前缀之后的内容，
+        //   所以这条仍然测到了 sk- 的抹除行为。
+        let out = redact(r#"{"error":"bad","api_key": "sk-EXAMPLEgh12345678"}"#);
         assert!(out.contains("api_key"), "标签应保留: {out}");
-        assert!(!out.contains("sk-abcdefgh"), "{out}");
+        assert!(!out.contains("sk-EXAMPLEgh"), "{out}");
     }
 
     #[test]
