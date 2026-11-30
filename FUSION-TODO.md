@@ -721,3 +721,49 @@ Test-Path R:\ → False
 1. 把 R 盘挂回来（或者把工具链搬到 C/D）
 2. 然后跑一次 `cargo test -p studio-core --lib` 确认 392+ 全绿
 3. 再修第三个测试
+---
+
+## 二十二、2026-12-01 · 工具链真相：R 盘是 subst 别名，不是物理盘
+
+### 事实
+
+| | |
+|---|---|
+| **真实位置** | `D:\AI\yanqing-soul\60-工具\rust` |
+| **R 盘是什么** | `env.ps1` 里用 `subst.exe R: <真实路径>` 造出来的 **ASCII 别名** |
+| **为什么需要别名** | 真实路径含中文（`60-工具`），GNU 工具链对非 ASCII 路径不稳 |
+| **重启后** | 别名消失 → `R:\cargo` 之类全部失效 |
+
+### 重建方式（env.ps1 被 ExecutionPolicy 拦了，只能手搓）
+
+```powershell
+# 1) 找空闲盘符建别名
+& subst.exe R: "D:\AI\yanqing-soul\60-工具\rust"
+
+# 2) 照 env.ps1 设全套变量
+$env:RUSTUP_HOME="R:\rustup"
+$env:CARGO_HOME="R:\cargo"
+$env:RUSTUP_TOOLCHAIN="stable-x86_64-pc-windows-gnu"
+$env:PATH="R:\cargo\bin;R:\winlibs\mingw64\bin;R:\llvm-mingw\bin;$env:PATH"
+$env:CARGO_BUILD_TARGET="x86_64-pc-windows-gnu"
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="R:\winlibs\mingw64\bin\x86_64-w64-mingw32-gcc.exe"
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR="R:\winlibs\mingw64\bin\ar.exe"
+$env:RUSTC="D:\AI\yanqing-soul\_work\rust-toolchain-ascii\stable-x86_64-pc-windows-gnu\bin\rustc.exe"
+$env:RUSTFLAGS="--sysroot=D:\AI\yanqing-soul\_work\rust-toolchain-ascii\stable-x86_64-pc-windows-gnu"
+$env:TEMP="D:\AI\yanqing-soul\_work\studio-build-temp"
+$env:TMP=$env:TEMP
+```
+
+已落成 `_work\rust-env.ps1`，`_work\runtest.cmd` 是配套的测试入口。
+
+### ★★ 两个害我绕了很久的坑
+
+**坑一：`rc=0` 是假的。**
+PowerShell 里 `$LASTEXITCODE` 拿不到 cargo 的退出码（取到空）。
+我一连几次看到 `rc=0` 就以为测试通过了 —— **实际那次有 3 个测试挂着**。
+★ 判据：**cargo 的输出和退出码，在 PowerShell 管道里都不可靠**；
+  用 `.cmd` 文件 + `> log 2>&1` + `echo exitcode=%errorlevel%` 才拿到真值。
+
+**坑二：`rc` 为空且零输出，先怀疑「程序没被执行」。**
+我先查了输出捕获、查了脚本写法、换了三种方式，最后才发现 `R:\cargo\bin\cargo.exe` 这个路径不存在。
+一件事排查超过两步还没进展，就该去确认**最基础的那个前提**（文件在不在、进程起没起）。

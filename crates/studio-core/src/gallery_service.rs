@@ -49,6 +49,19 @@ pub struct GalleryThumbnail {
     pub bytes: Vec<u8>,
 }
 
+/// 一批作品打成的 ZIP。
+#[derive(Debug, Clone)]
+pub struct GalleryBundle {
+    /// 整个 ZIP 的字节（Store 模式，未压缩 —— 图片本身已压过）。
+    pub bytes: Vec<u8>,
+    /// 真的打进去几张。
+    pub included: usize,
+    /// 没打进去的（文件找不到 / 状态不是 succeeded）。
+    ///
+    /// 单独回报而不是静默跳过：用户选了 20 张只拿到 19 张时，他有权知道少了哪一张。
+    pub skipped: Vec<String>,
+}
+
 impl StudioCore {
     pub fn gallery_recent(
         &self,
@@ -389,6 +402,107 @@ impl StudioCore {
             media_type: "image/png",
             bytes,
         }))
+    }
+
+    /// 把若干作品打成 ZIP —— 图库「批量下载」的落点。
+    ///
+    /// 为什么在这里而不是 HTTP 层：取原图字节的路径（receipt → artifact →
+    /// `image_asset_path` → `read_bounded_file`）是本模块的私事，HTTP 层
+    /// 不该知道文件怎么找。ZIP 打包本身则是 `zip_bundle` 的事，这里只做「挑图 + 命名」。
+    ///
+    /// ★ 逐张失败不拖垮整包：选中的 20 张里有 1 张文件没了，用户该拿到 19 张，
+    ///   而不是一个错误。跳过的条目单独记下来，调用方可以告诉他是哪几张。
+    pub fn bundle_assets_zip(
+        &self,
+        targets: &[(Uuid, Uuid)],
+    ) -> Result<GalleryBundle, GalleryError> {
+        if targets.is_empty() {
+            return Err(GalleryError::NotFound);
+        }
+        let mut writer = crate::zip_bundle::ZipWriter::new(Vec::new());
+        let mut used_names: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        let mut included = 0usize;
+        let mut skipped: Vec<String> = Vec::new();
+        for (job_id, asset_id) in targets {
+            let Some((bytes, media_type)) = self.original_asset_bytes(*job_id, *asset_id)? else {
+                skipped.push(format!("{job_id}/{asset_id}"));
+                continue;
+            };
+            let extension = image_extension(&media_type).unwrap_or("bin");
+            // 文件名用「短 job 号-短 asset 号」：用户认得出是哪张，且天然不重名。
+            let base = format!(
+                "{}-{}",
+                &job_id.to_string()[..8],
+                &asset_id.to_string()[..8]
+            );
+            let mut name = format!("{base}.{extension}");
+            // 真重名（理论上不会）时加序号，而不是静默覆盖 —— 覆盖会少一张图。
+            if let Some(count) = used_names.get_mut(&name) {
+                *count += 1;
+                name = format!("{base}-{count}.{extension}");
+            } else {
+                used_names.insert(name.clone(), 0);
+            }
+            writer
+                .add(&name, &bytes)
+                .map_err(|_| GalleryError::NotFound)?;
+            included += 1;
+        }
+        if included == 0 {
+            return Err(GalleryError::NotFound);
+        }
+        // finish() 只负责把中央目录与 EOCD 写完（返回 ()），sink 要从 writer 取回。
+        // 踩过：先写了 `writer.finish()?.into_inner()`，但 finish 返回的是 ()，没法链式取。
+        writer.finish().map_err(|_| GalleryError::NotFound)?;
+        let bytes = writer.into_inner();
+        Ok(GalleryBundle {
+            bytes,
+            included,
+            skipped,
+        })
+    }
+
+    /// 取某张作品的**原图**字节（不是缩略图）。
+    fn original_asset_bytes(
+        &self,
+        job_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<Option<(Vec<u8>, String)>, GalleryError> {
+        let encoded = {
+            let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+            db.query_row(
+                "SELECT receipt_json FROM jobs WHERE id=?1 AND state='succeeded'",
+                [job_id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let receipt: JobReceipt = serde_json::from_str(&encoded)?;
+        if receipt.job_id != job_id || receipt.state != JobState::Succeeded {
+            return Ok(None);
+        }
+        let Some(artifact) = receipt.artifacts.iter().find(|item| {
+            Uuid::parse_str(&item.asset_id).ok() == Some(asset_id)
+                && image_extension(&item.media_type).is_some()
+        }) else {
+            return Ok(None);
+        };
+        let Some(path) = image_asset_path(&self.data_dir, job_id, asset_id, &artifact.media_type)
+        else {
+            return Ok(None);
+        };
+        if !file_is_readable(&path) {
+            return Ok(None);
+        }
+        Ok(Some((
+            read_bounded_file(&path)?,
+            artifact.media_type.clone(),
+        )))
     }
 }
 

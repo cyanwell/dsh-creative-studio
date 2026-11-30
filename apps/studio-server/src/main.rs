@@ -813,6 +813,85 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// POST /api/v1/gallery/batch/zip —— 把一批作品打成一个 ZIP 下载。
+///
+/// 与其它端点不同，它返回**二进制**而不是 JSON 信封 —— 因为是文件下载。
+/// 出错时仍然回 JSON，这样客户端只用一个错误解析路径。
+///
+/// ★ 逐张失败不拖垮整包：选中的 20 张里 1 张文件没了，用户该拿到 19 张。
+///   跳过的数量放在 `X-Skipped-Count` 头里，客户端可以据此提示。
+async fn gallery_batch_zip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<studio_api::GalleryBatchRequest>,
+) -> Result<axum::response::Response, HttpApiError> {
+    let id = request_id(&headers);
+    // 打包比收藏重得多：每张都要读进内存再写进 zip。上限压得比收藏低。
+    const MAX_ZIP: usize = 200;
+    if input.asset_ids.len() > MAX_ZIP {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            format!("一次最多打包 {MAX_ZIP} 张，收到 {}", input.asset_ids.len()),
+            false,
+        ));
+    }
+    // asset_ids 是 "jobId:assetId" 的形状 —— 与缩略图端点保持同一套标识。
+    let mut targets: Vec<(Uuid, Uuid)> = Vec::with_capacity(input.asset_ids.len());
+    for raw in &input.asset_ids {
+        let mut parts = raw.split(':');
+        let (Some(job), Some(asset), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                format!("作品标识要写成 jobId:assetId，收到 {raw}"),
+                false,
+            ));
+        };
+        let (Ok(job), Ok(asset)) = (Uuid::parse_str(job), Uuid::parse_str(asset)) else {
+            return Err(HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                format!("作品标识里的 id 不是合法 UUID：{raw}"),
+                false,
+            ));
+        };
+        targets.push((job, asset));
+    }
+    let core = state.core.clone();
+    // 打包是纯 CPU + 磁盘，放 blocking 池里，别占 async 线程。
+    let bundle = tokio::task::spawn_blocking(move || core.bundle_assets_zip(&targets))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Zip task failed",
+                true,
+            )
+        })?
+        .map_err(|error| map_gallery_error(error, id))?;
+    let skipped = bundle.skipped.len();
+    let mut response = axum::response::Response::new(axum::body::Body::from(bundle.bytes));
+    let headers_out = response.headers_mut();
+    headers_out.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/zip"),
+    );
+    headers_out.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_static("attachment; filename=\"studio-gallery.zip\""),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&skipped.to_string()) {
+        headers_out.insert("x-skipped-count", value);
+    }
+    Ok(response)
+}
+
 /// POST /api/v1/gallery/batch/favorite —— 批量设置收藏状态。
 ///
 /// 与单个端点的语义差别是**故意的**：单个是 toggle（点一下翻面），
@@ -985,6 +1064,7 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/gallery/page", get(gallery_page))
         .route("/api/v1/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/gallery/batch/favorite", post(gallery_batch_favorite))
+        .route("/api/v1/gallery/batch/zip", post(gallery_batch_zip))
         .route("/api/v1/jobs/{id}", get(job_status))
         .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
@@ -1017,6 +1097,7 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/gallery/page", get(gallery_page))
         .route("/api/v1/agent/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/agent/gallery/batch/favorite", post(gallery_batch_favorite))
+        .route("/api/v1/agent/gallery/batch/zip", post(gallery_batch_zip))
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
