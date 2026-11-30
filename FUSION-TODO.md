@@ -558,3 +558,38 @@ generation_works_even_when_the_profile_declares_no_capabilities
 
 —— 每条渠道单独算 configured、单独出一行。所以我们之前「建很多 profile」的做法，
 语义上等价但结构不同。转写成它的结构更对，因为渠道选择要跟 provider 联动。
+---
+
+## 十八、2026-11-30 20:49 · 读 `generateFromStudio` 的参数决策（逐家对照）
+
+`studio.ts:356-405` 是七家的分派核心。逐条核对我们有没有做对：
+
+| 家 | size 从哪来 | quality | extraBody | 我们 |
+|---|---|---|---|---|
+| google | **不发 size**，只有 `aspect_ratio` + `image_size` | = input.quality | 无 | ✅ 对 |
+| openai | 官方尺寸表（`officialSizeTable`）→ 像素 | `auto` 时**省略该字段** | GIF 字段 | ⚠️ 缺官方表（B 已补） |
+| openai-compat | 配置的 relay 表（`openAIRequestSize`） | `compatRequestQuality` | 生成/编辑两套 extraBody | ✅ 基本对 |
+| xai | **`undefined`**（根本不发） | — | `aspect_ratio` + `resolution` | ✅ 对 |
+| zhipu | 能力表 `sizeFor` | **恒为 `hd`** | 无 | ✅ 对 |
+| seedream | 能力表 `sizeFor` | — | — | ✅ 对 |
+| dashscope | 能力表 `sizeFor` | — | — | ✅ 对（修了 standard 别名后） |
+
+### 三条容易漏的
+
+**① SVG 必须提前拒**（`studio.ts:402`）。原注释：
+> `rasterOnly` 会等 provider 生成完（**已经计费**）才拒掉 SVG。所以默认输出 SVG 的渠道必须在发请求前就拒。
+
+**② GIF 字段与 relay extras 走同一个 `extraBody` 通道，且合并在其后**（`:399`）：
+`{ ...channelExtraBody, ...gifFields }` —— 顺序有意义：渠道 extras 先，GIF 字段覆盖它。
+
+**③ xai 的 size 是 `undefined` 而不是空串**。JS 里 `size: undefined` 等价于不传；
+Rust 里对应的是 `Option<String>` 为 `None`。写成 `Some("")` 会把空串发出去，上游直接 400。
+
+### 我方现状
+
+这三条在 `image_adapters.rs` 里都已经做对了（xai_shape 不发 size、zhipu 恒 hd、
+GIF 字段合并）。**编排层缺的是「统一的入口与决策顺序」** ——
+我们现在是 `run_image_job` 里既编排又落盘，职责揉在一起。
+
+★ 但这是**结构问题不是功能问题**：功能上现在能出图。要不要拆，看后续加工作台时会不会疼。
+施工图的判断是「是加工作台时第一个会疼的地方」—— 同意，但**不急**。
