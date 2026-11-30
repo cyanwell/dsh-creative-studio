@@ -814,6 +814,47 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// POST /api/v1/profile-test —— 探测渠道连通性。
+///
+/// 刻意做成 POST 而不是 GET：它**会带着密钥去打外部服务**，不该被浏览器预取或缓存命中。
+///
+/// 探测失败也回 200：「连不上」正是用户要知道的那个答案，不是 HTTP 错误。
+#[derive(serde::Deserialize)]
+struct TestChannelBody {
+    #[serde(rename = "profileId")]
+    profile_id: String,
+}
+
+async fn test_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TestChannelBody>,
+) -> Json<SuccessEnvelope<serde_json::Value>> {
+    let id = request_id(&headers);
+    // ★ 先同步取完材料，再 await 探测。顺序不能反：
+    //   `&state.core` 一旦跨过 .await，future 就失去 Send，axum 会拒绝这个 handler，
+    //   而它的报错是「Handler is not satisfied」—— 看不出真因。
+    let material = state.core.channel_probe_material(&body.profile_id);
+    let probe = match material {
+        Ok((provider, base_url, api_key)) => {
+            studio_core::probe_channel_once(provider, base_url, api_key).await
+        }
+        Err(error) => studio_core::ChannelProbe {
+            reachable: false,
+            status: None,
+            detail: error.message,
+        },
+    };
+    success(
+        id,
+        serde_json::json!({
+            "reachable": probe.reachable,
+            "status": probe.status,
+            "detail": probe.detail,
+        }),
+    )
+}
+
 /// DELETE /api/v1/jobs/{job_id}/assets/{asset_id} —— 删除一张作品。
 async fn delete_asset(
     State(state): State<AppState>,
@@ -1284,6 +1325,7 @@ fn app_router(state: AppState) -> Router {
         // 能改它就能把生成结果落到机器上任意目录。所以读走 protected、写走 admin。
         .route("/api/v1/image-gen/settings", put(put_image_gen_settings))
         .route("/api/v1/profiles/{id}", put(upsert_profile))
+        .route("/api/v1/profile-test", post(test_channel))
         .route(
             "/api/v1/profiles/{id}/credential",
             put(put_profile_credential).delete(delete_profile_credential),
@@ -1301,6 +1343,8 @@ fn app_router(state: AppState) -> Router {
         // 「界面上能选、发出去被拒」，最难查的那种。
         .route("/api/v1/agent/studio", get(studio_description))
         .route("/api/v1/agent/profiles", get(profiles))
+        // 探测不写任何东西，只是带着已有密钥去读目录接口 —— 放进 agent 组是安全的。
+        .route("/api/v1/agent/profile-test", post(test_channel))
         .route("/api/v1/agent/images/generate", post(generate_image))
         .route("/api/v1/agent/images/edit", post(edit_image))
         .route("/api/v1/agent/gallery/recent", get(gallery_recent))

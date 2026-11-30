@@ -229,6 +229,88 @@ where
     results.into_iter().flatten().collect()
 }
 
+/// 一次渠道探测的结果。
+#[derive(Debug, Clone)]
+pub struct ChannelProbe {
+    pub reachable: bool,
+    pub status: Option<u16>,
+    pub detail: String,
+}
+
+/// 真正去打外部服务的那个 async 函数。
+///
+/// ★ 刻意**不接收 `&StudioCore`**：axum 的 handler 要求返回的 future 是 `Send`，
+///   而 `&StudioCore` 一旦跨过 `.await`，编译器就要去证明 `StudioCore: Sync` ——
+///   它内含 `Mutex<Connection>`，那条推断链在这里过不去。表现出来是一句几乎读不懂的
+///   「trait bound `Handler` is not satisfied」，改参数顺序、换 extractor 全都没用。
+///   把 await 挪到不碰 self 的地方，问题就消失了。
+pub async fn probe_channel_once(
+    provider: Provider,
+    base_url: String,
+    api_key: String,
+) -> ChannelProbe {
+    // 用 profile 自带的 base_url，不借全局 ImageGenConfig ——
+    // 换工作台配置不该顺手改掉某份 profile 的地址。
+    let target_url = match crate::test_route::models_endpoint_for_base(provider, &base_url) {
+        Ok(url) => url,
+        Err(error) => {
+            return ChannelProbe {
+                reachable: false,
+                status: None,
+                detail: error.to_string(),
+            };
+        }
+    };
+    let client = match crate::test_route::probe_client(false) {
+        Ok(client) => client,
+        Err(error) => {
+            return ChannelProbe {
+                reachable: false,
+                status: None,
+                detail: error.to_string(),
+            };
+        }
+    };
+    let mut request = client
+        .get(&target_url)
+        .timeout(std::time::Duration::from_secs(10));
+    // Google 认 x-goog-api-key，其余六家都是 Bearer。统一成 Bearer 会让 Google 回 401，
+    // 然后用户去怀疑自己的 key —— 那是最坏的一种「帮倒忙」。
+    request = if provider == Provider::Google {
+        request.header("x-goog-api-key", api_key.as_str())
+    } else {
+        request.header("authorization", format!("Bearer {api_key}"))
+    };
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let reachable = response.status().is_success();
+            ChannelProbe {
+                reachable,
+                status: Some(status),
+                detail: if reachable {
+                    "渠道可用".to_owned()
+                } else if status == 401 || status == 403 {
+                    format!("服务返回 {status}：API Key 不对或没有这个模型的权限")
+                } else if status == 404 {
+                    format!("服务返回 404：地址可能不对（当前探测 {target_url}）")
+                } else {
+                    format!("服务返回 {status}")
+                },
+            }
+        }
+        Err(error) => ChannelProbe {
+            reachable: false,
+            status: None,
+            detail: if error.is_timeout() {
+                "请求超时：地址可能不通，或需要代理".to_owned()
+            } else {
+                format!("连不上：{error}")
+            },
+        },
+    }
+}
+
 fn strip_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
@@ -1523,6 +1605,38 @@ impl StudioCore {
             None,
         )
         .await
+    }
+
+    /// 取出一条渠道探测所需的材料（同步、不跨 await）。
+    ///
+    /// 为什么拆成同步：见 `probe_channel_once` 的注释 —— `&self` 跨 await 会让
+    /// future 失去 `Send`，而 axum 要求它。这里只读数据库，不碰网络。
+    pub fn channel_probe_material(
+        &self,
+        profile_id: &str,
+    ) -> Result<(Provider, String, String), ApiError> {
+        validate_profile_id(profile_id).map_err(|_| ApiError::invalid("profileId is invalid"))?;
+        let db = self.db.lock().map_err(|_| internal_provider_error())?;
+        let row = db.query_row(
+            "SELECT provider,base_url FROM profiles WHERE id=?1",
+            [profile_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        );
+        drop(db);
+        let (provider_slug, base_url) = row.map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => ApiError {
+                code: ApiErrorCode::ProfileNotFound,
+                message: "Profile was not found".into(),
+                retryable: false,
+            },
+            _ => internal_provider_error(),
+        })?;
+        let provider = Provider::from_slug(&provider_slug)
+            .ok_or_else(|| ApiError::invalid("unknown provider for this profile"))?;
+        let api_key = self
+            .resolve_provider_credential(profile_id)
+            .map_err(|_| ApiError::invalid("this profile has no stored credential"))?;
+        Ok((provider, base_url, api_key))
     }
 
     fn image_provider_context(
