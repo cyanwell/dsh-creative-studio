@@ -813,6 +813,111 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// POST /api/v1/import/images —— 上传参考图，返回每张的实测类型与内容哈希。
+///
+/// 为什么不用 axum 的 `Multipart` 提取器：我们自己那份 `MultipartReader` 是**流式**的，
+/// 超限时立刻返回错误而不是先把整个 body 收完。axum 的提取器会先缓冲，
+/// 一次 40 MB 的上传会把内存顶上去，而我们要挡的正是这个。
+///
+/// 本端点**不落盘**：只做「解析 + 校验 + 算哈希」，把结果回给调用方。
+/// 存到哪是调用方（或后续的 attachments 端点）的事 —— 这样这个端点可以纯粹被测试。
+async fn import_images(
+    State(_state): State<AppState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let Some(boundary) = studio_core::import_upload::parse_boundary(&content_type) else {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "请求必须是 multipart/form-data，且带 boundary",
+            false,
+        ));
+    };
+    let mut reader = studio_core::import_upload::MultipartReader::new(
+        boundary,
+        studio_core::import_upload::MultipartLimits::default(),
+    )
+    .map_err(|error| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            format!("multipart 边界不合法：{}", error.code()),
+            false,
+        )
+    })?;
+    let mut parts = Vec::new();
+    let mut body = request.into_body().into_data_stream();
+    use futures_util::StreamExt;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "读取上传内容时中断",
+                false,
+            )
+        })?;
+        match reader.push(&chunk) {
+            Ok(mut produced) => parts.append(&mut produced),
+            Err(error) => {
+                // 超限 / 格式坏：立刻停手，不再读剩下的 body。
+                return Err(HttpApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    id,
+                    ApiErrorCode::InvalidRequest,
+                    format!("上传内容被拒绝：{}", error.code()),
+                    false,
+                ));
+            }
+        }
+    }
+    let mut tail = reader.finish().map_err(|error| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            format!("上传内容不完整：{}", error.code()),
+            false,
+        )
+    })?;
+    parts.append(&mut tail);
+    let report = studio_core::import_upload::import_parts(
+        &parts,
+        studio_core::import_upload::ImportLimits::default(),
+    );
+    let images: Vec<serde_json::Value> = report
+        .images
+        .iter()
+        .map(|asset| {
+            serde_json::json!({
+                "name": asset.name,
+                "mediaType": asset.media_type.as_mime(),
+                "bytes": asset.bytes.len(),
+                "contentHash": asset.content_hash,
+            })
+        })
+        .collect();
+    let failures: Vec<serde_json::Value> = report
+        .failures
+        .iter()
+        .map(|failure| serde_json::json!({ "index": failure.index, "code": failure.code }))
+        .collect();
+    Ok(success(
+        id,
+        serde_json::json!({ "images": images, "failures": failures }),
+    ))
+}
+
 /// POST /api/v1/gallery/batch/zip —— 把一批作品打成一个 ZIP 下载。
 ///
 /// 与其它端点不同，它返回**二进制**而不是 JSON 信封 —— 因为是文件下载。
@@ -1065,6 +1170,7 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/gallery/batch/zip", post(gallery_batch_zip))
+        .route("/api/v1/import/images", post(import_images))
         .route("/api/v1/jobs/{id}", get(job_status))
         .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
@@ -1098,6 +1204,7 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/agent/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/agent/gallery/batch/zip", post(gallery_batch_zip))
+        .route("/api/v1/agent/import/images", post(import_images))
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
