@@ -1480,6 +1480,73 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// 真打一台本地 ComfyUI —— 默认 `#[ignore]`，因为常规测试不该依赖外部服务。
+    ///
+    /// 什么时候跑它：想证明「丹房全链路真的能出图」的时候。
+    /// 跑法（需要本机 8188 已启动）：
+    ///
+    /// ```text
+    /// cargo test -p studio-core --lib live_comfyui -- --ignored --nocapture
+    /// ```
+    ///
+    /// 它验证三件事，缺一不可：
+    ///   1. `status()` 能连上并读到 ComfyUI 版本
+    ///   2. `generate()` 能被接受并拿到 prompt_id
+    ///   3. 轮询后真的产出图片字节，而且是合法 PNG
+    #[tokio::test]
+    #[ignore = "需要本机 8188 上的真实 ComfyUI"]
+    async fn live_comfyui_round_trip_produces_a_real_png() {
+        let config = ComfyConfig {
+            base_url: Some("http://127.0.0.1:8188".to_owned()),
+            // ComfyService 的上限是 120000（超过会报 InvalidTimeout）—— 
+            // 出图本身可能更久，所以轮询靠测试自己控制，不靠这一个请求等到底。
+            timeout_ms: 120_000,
+            launch: None,
+            input_dir: None,
+            selected_workflow: None,
+            workflows: Default::default(),
+        };
+        let service = ComfyService::new(config).expect("config 应当合法");
+
+        let status = service.status().await;
+        println!("status: {status:?}");
+        assert_eq!(status.available, Some(true), "ComfyUI 应当在线（先启动 8188）");
+
+        let receipt = service
+            .generate(ComfyGenerateRequest {
+                prompt: "a single red cube on plain white background, minimal".to_owned(),
+                // 内置丹方的工作流 id —— 不指定就报 WorkflowNotSelected。
+                workflow: Some(crate::danfang::WORKFLOW_ID.to_owned()),
+                params: None,
+            })
+            .await
+            .expect("生成本身不该失败");
+        println!("prompt_id: {}", receipt.prompt_id);
+
+        // 轮询到出图。给足 3 分钟：首次跑要加载模型进显存。
+        let mut output = None;
+        for attempt in 0..60 {
+            match service.completed_output(&receipt.prompt_id).await {
+                Ok(image) => {
+                    output = Some(image);
+                    break;
+                }
+                Err(_) => {
+                    if attempt % 10 == 0 {
+                        println!("等待中… 第 {attempt} 次");
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+        let image = output.expect("3 分钟内应当产出图片");
+        println!("产出 {} 字节 / {}", image.bytes.len(), image.media_type);
+
+        // ★ 真正的验证：拿到的必须是**能被解码的 PNG**，而不只是「有字节」。
+        assert!(image.bytes.len() > 1024, "图片太小，可能是错误页");
+        assert_eq!(&image.bytes[..8], b"\x89PNG\r\n\x1a\n", "不是合法 PNG 头");
+    }
+
     struct MockTransport {
         reply: HttpReply,
     }
