@@ -876,6 +876,58 @@ async fn test_channel(
     )
 }
 
+/// GET /api/v1/inspiration —— 内置灵感提示词库的目录。
+///
+/// 541 条、13 个分类，打包进二进制（见 `INSPIRATION_SNAPSHOT` 的注释）。
+async fn inspiration_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let catalog = state
+        .core
+        .inspiration_catalog()
+        .map_err(|error| map_core_error(error, id))?;
+    // 走 public_inspiration_catalog 而不是直接序列化 catalog：
+    // 那个函数的存在意义就是「这里不会带出 imagePath」。
+    Ok(success(
+        id,
+        studio_core::inspiration::public_inspiration_catalog(&catalog),
+    ))
+}
+
+/// GET /api/v1/inspiration/search —— 在灵感库里搜可复用的提示词。
+///
+/// 模型最需要的正是这条路：它手上常常只有「我想要某种感觉」，
+/// 而这里能给它一条**已经被验证过有效**的完整提示词。
+async fn inspiration_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<InspirationSearchQuery>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let request = studio_core::inspiration::InspirationSearchRequest {
+        query: query.q.unwrap_or_default(),
+        source_id: query.source,
+        category: query.category,
+        limit: query.limit,
+    };
+    let result = state
+        .core
+        .search_inspiration(&request)
+        .map_err(|error| map_core_error(error, id))?;
+    Ok(success(id, serde_json::to_value(result).unwrap_or(serde_json::Value::Null)))
+}
+
+/// 灵感搜索的查询参数。全部可选 —— 不给就返回全部（受 limit 约束）。
+#[derive(Debug, Default, serde::Deserialize)]
+struct InspirationSearchQuery {
+    q: Option<String>,
+    source: Option<String>,
+    category: Option<String>,
+    limit: Option<usize>,
+}
+
 /// POST /api/v1/jobs/{id}/assets/{asset_id}/save-workspace —— 把一件已有作品另存到工作区。
 ///
 /// 和生成时的自动保存不是一回事：那个受 `saveToWorkspace` 开关约束，
@@ -1420,6 +1472,10 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
+        // 灵感提示词库：模型手上常常只有「我想要某种感觉」，
+        // 这里给它一条已经被验证过有效的完整提示词。
+        .route("/api/v1/agent/inspiration", get(inspiration_catalog))
+        .route("/api/v1/agent/inspiration/search", get(inspiration_search))
         // 手动「另存到工作区」：agent 也该能用，否则它想帮用户存图就得绕一圈。
         .route(
             "/api/v1/agent/jobs/{id}/assets/{asset_id}/save-workspace",

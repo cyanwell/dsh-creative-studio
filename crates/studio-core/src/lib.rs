@@ -1283,6 +1283,38 @@ impl StudioCore {
         }
     }
 
+    /// 灵感提示词库的内置快照路径。
+    ///
+    /// 为什么打包进二进制而不是读外部文件：这 541 条提示词是**功能本体**，
+    /// 不是用户数据。放进二进制，安装到哪都能用；放外部文件，一旦被误删，
+    /// 界面上就只剩一个空列表，而用户完全不知道少了什么。
+    const INSPIRATION_SNAPSHOT: &'static str =
+        include_str!("../../../assets/inspiration/awesome-gpt-image-2.json");
+
+    /// 加载内置灵感库（每次解析，不缓存）。
+    ///
+    /// 1.2 MB 的 JSON 解析在几十毫秒量级，而这个接口是用户点开「提示词工坊」时才调的，
+    /// 一秒几次都不到 —— 为它加一层缓存，换来的是「快照换了但缓存没失效」这种难查的 bug，
+    /// 不划算。真到了性能压力再上缓存，那时也有实测数据支撑。
+    pub fn inspiration_catalog(&self) -> Result<crate::inspiration::InspirationCatalog, CoreError> {
+        let value: serde_json::Value = serde_json::from_str(Self::INSPIRATION_SNAPSHOT)
+            .map_err(|error| CoreError::InvalidProfile(format!("内置灵感库解析失败：{error}")))?;
+        crate::inspiration::parse_inspiration_snapshot(&value, None, None)
+            .map_err(|error| CoreError::InvalidProfile(format!("内置灵感库无效：{error}")))
+    }
+
+    /// 在灵感库里搜可复用的提示词。
+    pub fn search_inspiration(
+        &self,
+        request: &crate::inspiration::InspirationSearchRequest,
+    ) -> Result<crate::inspiration::InspirationSearchResult, CoreError> {
+        let catalog = self.inspiration_catalog()?;
+        Ok(crate::inspiration::search_inspiration_cases(
+            &catalog,
+            request,
+        ))
+    }
+
     /// 把一件已经生成好的作品再存一份到工作区（手动「另存为」）。
     ///
     /// 与生成时的自动保存的区别：那个是「按配置存」，这个是「用户点名要存」，
