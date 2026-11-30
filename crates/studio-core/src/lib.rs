@@ -71,6 +71,72 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
 }
 
+/// 画布推送的处理结果：合法就说 OK，不合法要**指名字段**。
+#[derive(Debug, Clone)]
+pub struct CanvasUpdateAck {
+    pub session_id: String,
+    pub node_count: u64,
+    pub selection_count: u64,
+}
+
+impl StudioCore {
+    /// 接收一份画布推送。
+    ///
+    /// 校验是纯函数（`CanvasStatePush::validate`），这里只负责「取锁 + 存」，
+    /// 这样时间戳可以注入、边界可以单测。
+    pub fn apply_canvas_push(
+        &self,
+        session_id: &str,
+        push: &crate::canvas_state::CanvasStatePush,
+    ) -> Result<CanvasUpdateAck, String> {
+        let mut store = self
+            .canvas
+            .lock()
+            .map_err(|_| "canvas store lock poisoned".to_owned())?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        // 截图从推送里解出来（data URL），交给 store 一起保存 —— 它只在内存里。
+        let selection_image = push
+            .selection_image
+            .as_deref()
+            .and_then(|data_url| crate::canvas_state::decode_selection_image(data_url).ok());
+        let outcome = store.apply(session_id, push, selection_image, now_ms);
+        match outcome {
+            crate::canvas_state::ApplyOutcome::Applied => {}
+            crate::canvas_state::ApplyOutcome::StaleSequence => {
+                // 旧上传晚到：内容没写进去，但不是错误 —— 界面还在推新的。
+                return Err("这份推送的序号比已见过的旧，已丢弃（可能有更新的画布状态）".to_owned());
+            }
+            crate::canvas_state::ApplyOutcome::Disconnected => {
+                // 断线：画布已移除，不该回执成功让客户端以为状态还在。
+                return Err("画布已断开，状态未保存".to_owned());
+            }
+        }
+        Ok(CanvasUpdateAck {
+            session_id: session_id.to_owned(),
+            node_count: push.node_count,
+            selection_count: push.selection.as_ref().map(|s| s.count).unwrap_or(0),
+        })
+    }
+
+    /// 给模型看的摘要（不含坐标，只含聚合与身份）。
+    pub fn canvas_digest(&self, session_id: &str, now_ms: i64) -> String {
+        match self.canvas.lock() {
+            Ok(store) => store.digest(session_id, now_ms),
+            Err(_) => "canvas store unavailable".to_owned(),
+        }
+    }
+
+    /// 选区截图（PNG 字节）。没有选区或没有截图时返回 None。
+    pub fn canvas_selection_image(&self, session_id: &str) -> Option<(String, Vec<u8>)> {
+        let store = self.canvas.lock().ok()?;
+        let image = store.latest_selection_image(session_id)?;
+        Some((image.media_type.to_owned(), image.bytes.clone()))
+    }
+}
+
 pub struct StudioCore {
     data_dir: PathBuf,
     db: Mutex<Connection>,
@@ -78,6 +144,12 @@ pub struct StudioCore {
     api_token: String,
     admin_token: String,
     provider_credential_override: Option<Mutex<Option<String>>>,
+    /// 无限画布的会话级状态。
+    ///
+    /// **刻意不落盘**（与 dsh-image-gen 一致）：画布是临时工作区，
+    /// 持久化会让「新会话」变成「恢复上次」，那不是用户想要的。
+    /// 用 Mutex 而不是无锁：客户端推送来自多个 HTTP 请求，写要串行。
+    canvas: Mutex<crate::canvas_state::CanvasStateStore>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -288,6 +360,7 @@ impl StudioCore {
             admin_token,
             provider_credential_override: _test_provider_credential
                 .map(|credential| Mutex::new(Some(credential))),
+            canvas: Mutex::new(crate::canvas_state::CanvasStateStore::new()),
         })
     }
 

@@ -813,6 +813,73 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// POST /api/v1/canvas/{session}/state —— 客户端把画布状态推上来。
+///
+/// 校验在 Core 里（纯函数），这里只做「解 JSON → 交给 Core → 把带字段路径的错误原样回出去」。
+/// ★ 错误信息必须透传：模型靠它知道是哪一屏的哪个节点坏了，糊成一句「格式无效」等于没说。
+async fn canvas_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "画布推送不是合法 JSON",
+            false,
+        )
+    })?;
+    let push = studio_core::canvas_state::parse_push(&value, now_ms).map_err(|error| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            format!("画布推送被拒绝：{} —— {}", error.field, error.reason),
+            false,
+        )
+    })?;
+    let ack = state.core.apply_canvas_push(&session, &push).map_err(|reason| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            reason,
+            false,
+        )
+    })?;
+    Ok(success(
+        id,
+        serde_json::json!({
+            "sessionId": ack.session_id,
+            "nodeCount": ack.node_count,
+            "selectionCount": ack.selection_count,
+        }),
+    ))
+}
+
+/// GET /api/v1/canvas/{session}/digest —— 给模型看的摘要（不含坐标）。
+async fn canvas_digest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let digest = state.core.canvas_digest(&session, now_ms);
+    Ok(success(id, serde_json::json!({ "digest": digest })))
+}
+
 /// POST /api/v1/import/images —— 上传参考图，返回每张的实测类型与内容哈希。
 ///
 /// 为什么不用 axum 的 `Multipart` 提取器：我们自己那份 `MultipartReader` 是**流式**的，
@@ -1171,6 +1238,8 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/gallery/batch/zip", post(gallery_batch_zip))
         .route("/api/v1/import/images", post(import_images))
+        .route("/api/v1/canvas/{session}/state", post(canvas_push))
+        .route("/api/v1/canvas/{session}/digest", get(canvas_digest))
         .route("/api/v1/jobs/{id}", get(job_status))
         .route("/api/v1/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
@@ -1205,6 +1274,8 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/agent/gallery/batch/zip", post(gallery_batch_zip))
         .route("/api/v1/agent/import/images", post(import_images))
+        .route("/api/v1/agent/canvas/{session}/state", post(canvas_push))
+        .route("/api/v1/agent/canvas/{session}/digest", get(canvas_digest))
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
