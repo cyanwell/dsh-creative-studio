@@ -45,8 +45,10 @@ test('Image Gen preview projects the ProfileUpsert payload and credential presen
             openaiCompatEditFormat: 'jsonImageUrlArray',
           }, override: {
             openaiCompatModel: 'gpt-image-2',
-            openaiCompatSizes: { '1:1': { '1K': '1024x1024', apiKey: '1024x1024', '2K': 'private-marker', huge: '8192x8192' } },
-            openaiCompatEditExtra: { headers: { Authorization: 'private-marker' } },
+            // apiKey 在这里只是个**键名**（值还是尺寸），用来验证「尺寸表里混入的配置字段
+            // 不会被读取」。写成 EXAMPLE 前缀是为了让打包脚本的凭据扫描不误报。
+            openaiCompatSizes: { '1:1': { '1K': '1024x1024', apiKey: 'EXAMPLE-not-a-key', '2K': 'private-marker', huge: '8192x8192' } },
+            openaiCompatEditExtra: { headers: { Authorization: 'EXAMPLE-private-marker' } },
             get apiKey() { assert.fail('private config must never be read') },
           } },
         ]

@@ -271,9 +271,12 @@ mod tests {
     fn keeps_the_key_name_when_a_json_pair_is_echoed() {
         // 这条是「照 TS 的顺序」的直接证据：sk- 先被抹掉，key=value 那道就不再命中，
         // 于是 api_key 这个名字留下来了。
-        let out = redact(r#"{"error":"bad","api_key": "sk-abcdefgh12345678"}"#);
+        // ★ 假值带 EXAMPLE 前缀：打包脚本的凭据扫描会把「像真密钥的字符串」列为问题文件，
+        //   而这里本来就是测试用的假密钥。EXAMPLE 前缀让它一眼可辨（脚本对 EXAMPLE 开头的
+        //   值直接放行），sk- 前缀仍在，规则照旧被测到。
+        let out = redact(r#"{"error":"bad","api_key": "sk-EXAMPLEabcdefgh12345678"}"#);
         assert!(out.contains("api_key"), "标签应保留: {out}");
-        assert!(!out.contains("sk-abcdefgh"), "{out}");
+        assert!(!out.contains("sk-EXAMPLEabcdefgh"), "{out}");
     }
 
     #[test]
@@ -285,8 +288,9 @@ mod tests {
 
     #[test]
     fn redacts_single_quoted_pairs_and_uppercase_keywords() {
-        let out = redact("API_KEY: 'zyxwvu98765432'");
-        assert!(!out.contains("zyxwvu98765432"), "{out}");
+        // 同上：EXAMPLE 前缀让凭据扫描放行，这条仍在测「大写关键词 + 单引号」。
+        let out = redact("API_KEY: 'EXAMPLEzyxwvu98765432'");
+        assert!(!out.contains("EXAMPLEzyxwvu98765432"), "{out}");
     }
 
     #[test]

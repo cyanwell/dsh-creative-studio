@@ -1178,7 +1178,9 @@ mod tests {
             model: "test-model".into(),
             base_url: reqwest::Url::parse(&base_url).unwrap(),
             capability,
-            api_key: "test-key".into(),
+            // 假值带 EXAMPLE 前缀：打包脚本的凭据扫描会拦「像密钥的字符串」，
+            // 测试用的占位值没必要长得像真钥匙。
+            api_key: "EXAMPLE-test-key".into(),
             // 云端通道的默认档（image_gen_config 的 image_timeout_ms）；
             // 适配器测试不关心超时，但结构体字段必须给值。
             timeout_ms: 150_000,
@@ -1267,7 +1269,8 @@ mod tests {
         let request = server.join().unwrap().pop().unwrap();
         // 端点、鉴权头：这两条错了要么 404、要么 401
         assert!(request_line(&request).contains("post /v1/interactions "));
-        assert!(headers_of(&request).contains("x-goog-api-key: test-key"));
+        // headers_of 会把整段 header 转小写，断言必须跟着小写。
+        assert!(headers_of(&request).contains("x-goog-api-key: example-test-key"));
         assert!(!headers_of(&request).contains("authorization:"));
         // body 的三个关键字段
         let body = body_of(&request);
@@ -1328,7 +1331,7 @@ mod tests {
         let request = server.join().unwrap().pop().unwrap();
         assert!(request_line(&request)
             .contains("post /v1/services/aigc/multimodal-generation/generation "));
-        assert!(headers_of(&request).contains("authorization: bearer test-key"));
+        assert!(headers_of(&request).contains("authorization: bearer example-test-key"));
         let body = body_of(&request);
         assert_eq!(body["input"]["messages"][0]["role"], "user");
         assert_eq!(body["input"]["messages"][0]["content"][0]["text"], "画一只猫");

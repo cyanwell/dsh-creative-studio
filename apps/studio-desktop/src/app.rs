@@ -4606,8 +4606,10 @@ mod tests {
         for value in [
             serde_json::json!({"provider":"openai"}),
             serde_json::json!({"model":"  "}),
-            serde_json::json!({"apiKey":"synthetic-field"}),
-            serde_json::json!({"models":{"model":{"extraBody":{"authorization":"synthetic-field"}}}}),
+            // EXAMPLE 前缀：这是「必须被拒绝的合成字段」，不该长得像真凭据
+            // （打包脚本的凭据扫描会拦像密钥的字符串）。
+            serde_json::json!({"apiKey":"EXAMPLE-synthetic-field"}),
+            serde_json::json!({"models":{"model":{"extraBody":{"authorization":"EXAMPLE-synthetic-field"}}}}),
             serde_json::json!({"models":{"model":{"sizeTable":{"1:1":{"1K":"8192x8192"}}}}}),
         ] {
             let mut input = fixture.clone();
