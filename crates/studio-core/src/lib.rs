@@ -14,6 +14,7 @@ pub mod prompt_service;
 pub mod ratio_labels;
 pub mod reference_image;
 pub mod redact;
+pub mod retry;
 mod sha256;
 pub mod ssrf_download;
 pub mod test_route;
