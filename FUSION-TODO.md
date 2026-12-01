@@ -914,3 +914,78 @@ search "architecture" → 3 命中
 
 ★ 教训：**在一个不阻塞交付的瑕疵上耗五轮，是拿「我想让它干净」换「该做的事没做」。**
 下一轮若还要修，先写一个最小复现脚本单独调 PowerShell 那段，不要每次都跑完整打包（每次 2 分钟）。
+## 三十一、收尾阶段踩到的几个坑（2026-12-01）
+
+### 1. `runtest.cmd` 只跑 `-p studio-core --lib`，前端测试从未被统计
+
+我报了十几轮「409 passed」。那个数字是真的，但它**只是 studio-core 的**。
+
+`crates/studio-desktop` 的 38 条、`canvas` 14 条、`gallery3d` 9 条、`studio-server` 21 条，
+全都从来没进过统计。改成 `cargo test --workspace` 之后第一次跑就红了：
+
+```
+test app::tests::gpt_image_two_defaults_resolve_ratio_to_literal_pixels ... FAILED
+panicked at app.rs:6193: no entry found for key
+```
+
+是我自己引入的回归：给 `effective_size_table` 加了「没配渠道时给通用档位」的兜底分支，
+判据是 `profile.id.is_empty()`，而 `Profile::default()` 的 id 恰好是空串，
+于是测试走进了兜底分支，拿到的 tier 叫 `1K` 而不是 `standard`。
+
+**教训：一条统计口径错误，能把二十多条测试藏起来。**
+报「全部通过」之前先问一句：这个数字覆盖了哪些 crate？
+
+### 2. 加了原语不等于用上了（第三次）
+
+`paint_edge_refraction` / `hover_shadow` / `card_corners` 三个绘制原语写好、测过，
+**线上一处调用都没有**。
+
+根因很具体：`egui::Frame` 是**声明式**的，`glass_card().show(...)` 的返回值被丢掉了，
+拿不到 rect，就永远补不上折射。要写一个 `glass_card_show` 包装器把 rect 接住。
+
+**判据：加完一个绘制原语，立刻 grep 它的调用点。搜不到就是没接。**
+
+### 3. `cargo check` 过了、`cargo build` 挂了
+
+批量改 31 处 `TextEdit` 时，正则把链式调用插进了**跨行参数内部**，
+`cargo check` 返回 rc=0，`run-rel.ps1` 报 `build=101`。
+
+**判据：这台机器上只有 `run-rel.ps1` 输出的 `build=` 数字算数。**
+
+### 4. 把白框改成全透明，等于把「刺眼」换成「看不见」
+
+36 个 `TextEdit` 里只有 4 个设了透明背景，其余在深色主题下呈白块。
+批量改成 `TRANSPARENT` 之后编译通过、白框没了 ——
+**但输入框在深色底上也消失了**，用户不知道那里能输入。
+
+最终改成 `GLASS_LO` 浅玻璃底才是答案。
+
+**教训：修「太亮」的时候，别一竿子打到「全无」。中间那档才是有用的。**
+
+### 5. 打包脚本的许可证去重（以前判成「无害」，是错的）
+
+写许可证时用 `GetFileName()` 丢掉目录，仓库根目录和子目录下的同名
+`THIRD_PARTY_NOTICES.md` 被写成**同一个 zip 条目**。
+
+`ZipFile.ExtractToDirectory` 遇到重复条目直接抛「文件已存在」。
+
+我以前判它「不阻塞交付」，判错了 —— 它不阻塞**构建**，但阻塞**用户解压**。
+
+### 6. 启动脚本：本机 ExecutionPolicy 五个 scope 全是 Undefined
+
+此时 `-ExecutionPolicy RemoteSigned` 会拒绝加载未签名的 `.ps1`，
+而 `cmd` 里那一行失败**不显示任何东西** —— 用户双击就是「什么都没发生」。
+改成 `Bypass`（只影响这一次调用，不改系统策略）。
+
+★ **但这条因果我判错过一次**：当时把「启动失败」归因成脚本 bug，
+后来爀曦说 360 拦了我太多次程序调用 —— **360 拦截进程创建，表现也是「没起来」**，
+和脚本 bug 一模一样。改完的版本本身是对的（ASCII、单行、Bypass），
+但「原来那版因为这个坏了」这个因果关系，**我没有证据**。
+
+### 7. 交付前必须走一遍用户路径
+
+我验证了包内 `studio-server.exe` 能跑（`GET /` 返回 200），
+也验证了包内 `dsh-creative-studio.exe` 能渲染界面。
+
+但 **`start-studio.cmd` 双击这条路径本身**，最终没能在干净环境下确认 ——
+被 360 拦了。这条要如实写进交付说明。
