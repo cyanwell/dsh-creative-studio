@@ -60,6 +60,26 @@ impl Section {
         Self::Profiles,
     ];
 
+    /// 从 slug 还原一个 Section —— 给 `CREATIVE_STUDIO_SECTION` 用。
+    ///
+    /// 存在的理由有两条，都不是为了测试：
+    ///   1. 别的程序（DSH 插件、快捷方式）可以直接把人送到某一页，
+    ///      而不是让他打开后再自己点。
+    ///   2. 截图/验收时可以指定停在哪一页 —— 之前为了拍「渠道设置」
+    ///      用模拟鼠标点击，那套在 egui 上不可靠（合成帧不变）。
+    fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "home" | "创作首页" => Some(Self::Home),
+            "gallery" | "作品图库" => Some(Self::Gallery),
+            "cloud" | "cloud-image" | "云端生图" => Some(Self::CloudImage),
+            "prompt" | "prompt-workbench" | "提示词工坊" => Some(Self::PromptWorkbench),
+            "comfyui" | "comfy" | "本地丹房" => Some(Self::ComfyUi),
+            "video" | "视频剪辑" => Some(Self::Video),
+            "profiles" | "channels" | "渠道设置" => Some(Self::Profiles),
+            _ => None,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Home => "创作首页",
@@ -413,7 +433,12 @@ impl StudioApp {
             // 曾经用 CREATIVE_STUDIO_START 环境变量覆盖起始页（为了截图方便），
             // 但那条路径会让窗口创建成 6×6 的空壳 —— 一个只为验收服务的开关
             // 反过来破坏验收，不如去掉。
-            selected: Section::Home,
+            // 允许从环境变量指定打开的页：`CREATIVE_STUDIO_SECTION=profiles`。
+        // 写错了就当没写，回首页 —— 一个错的环境变量不该让程序起不来。
+        selected: std::env::var("CREATIVE_STUDIO_SECTION")
+            .ok()
+            .and_then(|slug| Section::from_slug(&slug))
+            .unwrap_or(Section::Home),
             auto_spawn_attempted: false,
             core_recheck_at: None,
             core_recheck_left: 0,
@@ -2350,11 +2375,18 @@ impl StudioApp {
         }
         ui.add_space(12.0);
         ui.label(RichText::new("提示词").strong());
-        ui.add(
-            egui::TextEdit::multiline(&mut self.image_prompt)
-                .desired_rows(6)
-                .hint_text("描述想生成或编辑的内容"),
-        );
+        // 同上：套深色玻璃框，输入框自身透明 —— 否则这一大片白色会是整页最扎眼的地方。
+        theme::glass_sunken().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+            ui.add_sized(
+                [ui.available_width(), 120.0],
+                egui::TextEdit::multiline(&mut self.image_prompt)
+                    .desired_rows(6)
+                    .hint_text("描述想生成或编辑的内容")
+                    .background_color(Color32::TRANSPARENT)
+                    .text_color(TEXT)
+                    .frame(false),
+            );
+        });
         ui.add_space(12.0);
         if self.image_mode == ImageMode::Generate {
             ui.horizontal(|ui| {
@@ -2457,10 +2489,21 @@ impl StudioApp {
         let profile = self.active_profile();
         let options: Vec<String> = profile.models.keys().cloned().collect();
         if options.is_empty() {
-            ui.add_sized(
-                [190.0, 26.0],
-                egui::TextEdit::singleline(&mut self.image_model).hint_text("模型名称"),
-            );
+            // ★ 和 gallery_query 同一个坑：TextEdit 自带的底是白的，
+            //   只设 background_color 会被外层填充盖回去。
+            //   做法是外面套一层深色玻璃 Frame，输入框自己透明、无框。
+            theme::glass_sunken()
+                .inner_margin(egui::Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    ui.add_sized(
+                        [190.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.image_model)
+                            .hint_text("模型名称")
+                            .background_color(Color32::TRANSPARENT)
+                            .text_color(TEXT)
+                            .frame(false),
+                    );
+                });
         } else {
             egui::ComboBox::from_id_salt("image_model")
                 .selected_text(if self.image_model.is_empty() {
@@ -3269,7 +3312,9 @@ impl StudioApp {
         ui.add_space(10.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_min_width(180.0);
+                // 左列用 set_width 而不是 set_min_width：min 只会「至少这么宽」，
+                // 里面一行长文案就能把它撑开，右边面板的空间随之被吃掉。
+                ui.set_width(220.0);
                 ui.label(RichText::new("已保存渠道").strong().color(MUTED));
                 ui.separator();
                 // 空列表是最常见的第一次见面状态。这里必须给出下一步，
@@ -3322,7 +3367,11 @@ impl StudioApp {
             });
             ui.separator();
             ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
+                // ★ 这里必须减掉一段安全余量。
+                //   `horizontal_top` 里 `available_width()` 给的是「这一行还剩多少」，
+                //   但 vertical 子容器加上 inner margin 后总会再吃掉几个像素 ——
+                //   取满就会把内容推到窗口外，右边只剩一条被裁掉的窄带（实测踩过）。
+                ui.set_width((ui.available_width() - 16.0).max(320.0));
                 ui.label(RichText::new("渠道信息").strong().color(MUTED));
                 ui.horizontal(|ui| {
                     ui.label("ID");
