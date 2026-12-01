@@ -395,6 +395,32 @@ pub struct Injection {
     pub size: Option<Size>,
 }
 
+/// 这段工作流用不用占位符？
+///
+/// 判据：正文里出现**任意一个**占位符（含旧式 %prompt% 那一套）就算。
+///
+/// 为什么需要它：ComfyUI 的工作流有两种写法 ——「占位符」与「固定节点」。
+/// 前者必须走 `prepare`（替换 + 槽位校验），后者必须走「改某个节点的某个 input」。
+/// 拿错路子的后果是**提示词根本没被替换**：ComfyUI 把字面量 "{{prompt}}" 当提示词
+/// 跑出一张莫名其妙的东西，而界面上一切正常。
+///
+/// 用「出现过任意占位符」而不是「有 {{prompt}} 就行」，是因为一个工作流可能只用了
+/// {{seed}} 或 {{image}} —— 那同样属于占位符风格，同样不能被当成固定节点。
+pub fn uses_placeholders(json: &str) -> bool {
+    [
+        PROMPT_PLACEHOLDER,
+        SEED_PLACEHOLDER,
+        IMAGE_PLACEHOLDER,
+        WIDTH_PLACEHOLDER,
+        HEIGHT_PLACEHOLDER,
+        LEGACY_PROMPT_PLACEHOLDER,
+        LEGACY_SEED_PLACEHOLDER,
+        LEGACY_IMAGE_PLACEHOLDER,
+    ]
+    .iter()
+    .any(|placeholder| json.contains(placeholder))
+}
+
 /// 把值填进工作流，返回**新**的节点图。原 JSON 字符串不动。
 ///
 /// 语义逐条照 TS 的 prepareComfyUIWorkflow：
@@ -1063,28 +1089,27 @@ mod tests {
             assert!(random_seed() <= 0xFFFF_FFFF);
         }
     }
-}
 
-// ───────────────────────────────────────────────────────────────────────────
-// 给 comfy_service.rs 的建议（**本次不动手**，只记在这里）
-//
-// 重叠与差异：
-//   1. 自定义工作流的「提示词注入」有两套：comfy_service 的 PromptBinding（整段覆写一个
-//      输入）与本模块的 prompt 占位符（就地替换，可嵌在长句里）。功能重叠，语义不同。
-//   2. 尺寸合规有两套：comfy_service::check_dimension（32 对齐、就近吸附、报 adjustments）
-//      与 RATIO_SIZES（64 对齐的固定桶）。服务于不同输入，不该合并。
-//   3. 工作流结构校验只有本模块有；comfy_service 目前只靠 apply_prompt_binding 的三条
-//      现场检查（node 在不在 / inputs 是不是对象 / 那个 input 是不是字符串）。
-//   4. 比例标签在 ratio_labels.rs（28 条），与本模块的 10 条桶表不重合 —— 标签是给人看的，
-//      桶是真要跑的数，不要让一张表兼两用。
-//
-// 建议（按代价从低到高）：
-//   a. 立刻可做：comfy_service::generate 走自定义工作流分支时先 validate() 一遍，
-//      把 WorkflowErrors 转成 ComfyError::InvalidWorkflow。好处是「缺 prompt 占位符」
-//      这类问题在发请求前就说清，而不是等 ComfyUI 回一句 prompt_outputs_failed_validation。
-//   b. 中期：给 SelectedWorkflow 加 binding: Option<PromptBinding>。None 时走本模块的
-//      占位符注入（并补上 seed / width / height / image），Some 时保持现在的覆写。
-//      老配置不用迁移，新工作流可以享受占位符。
-//   c. 不建议：把 check_dimension 改成 64 对齐。那会让丹方的「拖到 900 就近吸附」口径
-//      整体变化，属于破坏性改动，而且和 TS 也不一致。
-// ───────────────────────────────────────────────────────────────────────────
+    #[test]
+    fn placeholders_are_detected_so_the_right_branch_is_taken() {
+        // ★ 这条锁的是「工作流该走哪条路」这个判据本身。
+        //   判错的后果不是报错，是**提示词根本没被替换**：
+        //   ComfyUI 拿字面量 "{{prompt}}" 去生成，出一张莫名其妙的东西，
+        //   而界面上一切正常 —— 这是最难查的一类坏。
+        assert!(uses_placeholders(r#"{"6":{"inputs":{"text":"{{prompt}}"}}}"#));
+        assert!(uses_placeholders(r#"{"3":{"inputs":{"seed":"{{seed}}"}}}"#));
+        assert!(uses_placeholders(r#"{"1":{"inputs":{"image":"{{image}}"}}}"#));
+        // 只说 width 也算 —— 占位符风格就是占位符风格。
+        assert!(uses_placeholders(r#"{"5":{"inputs":{"width":"{{width}}"}}}"#));
+        // 旧式 %prompt% 同样算。
+        assert!(uses_placeholders(r#"{"6":{"inputs":{"text":"%prompt%"}}}"#));
+    }
+
+    #[test]
+    fn a_fixed_node_workflow_is_not_mistaken_for_a_placeholder_one() {
+        // 提示词写死在节点里的工作流要走 apply_prompt_binding，不能被 prepare 抢走：
+        // prepare 找不到占位符会把整段文本原样留着，等于没注入。
+        assert!(!uses_placeholders(r#"{"6":{"inputs":{"text":"a photo of a cat"}}}"#));
+        assert!(!uses_placeholders(r#"{"6":{"inputs":{"text":""}}}"#));
+    }
+}

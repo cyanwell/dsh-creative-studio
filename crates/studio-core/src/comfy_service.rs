@@ -622,11 +622,49 @@ impl ComfyService {
                 .workflows
                 .get(&workflow_id)
                 .ok_or_else(|| ComfyError::WorkflowNotFound(workflow_id.clone()))?;
-            (
-                apply_prompt_binding(&workflow.graph, &workflow.positive_prompt, &prompt)?,
-                None,
-                Vec::new(),
-            )
+            // ★ 两种工作流风格都要能跑。
+            //
+            //   1. **占位符风格**：用户在 ComfyUI 里导出 API 工作流，把提示词位置写成
+            //      {{prompt}}、种子写成 {{seed}}、底图写成 {{image}}。
+            //      这类工作流必须走 comfy_workflow::prepare —— 它做占位符注入、
+            //      图像槽位数量校验、按节点序分配源图。
+            //   2. **固定节点风格**：提示词写死在某个节点的某个 input 里，
+            //      由 `positivePrompt` 指名。这类继续走 apply_prompt_binding。
+            //
+            //   之前只实现了第 2 条分支，于是带 {{prompt}} 的工作流发上去后，
+            //   提示词**根本没被替换**：ComfyUI 拿工作流里那个字面量 "{{prompt}}" 去生成，
+            //   出一张莫名其妙的东西，而界面上一切正常。
+            //
+            //   判据用 prepare 自己的占位符集合：工作流里只要出现任意一个，就归它管。
+            let graph_json = serde_json::to_string(&workflow.graph)
+                .map_err(|_| ComfyError::InvalidWorkflow("workflow graph is not serialisable".into()))?;
+            if crate::comfy_workflow::uses_placeholders(&graph_json) {
+                // 自定义工作流这条路上没有源图注入（丹房才 stage 底图），
+                // 所以 images 给空；prepare 会据此校验槽位数。
+                let injection = crate::comfy_workflow::Injection {
+                    prompt: prompt.clone(),
+                    // 自定义工作流的 {{seed}} 用当前时间当种子：
+                    // 用户要的是「换一张」，不是「复现上一张」。
+                    seed: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64 % 1_000_000_000)
+                        .unwrap_or(0),
+                    images: Vec::new(),
+                    size: None,
+                };
+                (
+                    crate::comfy_workflow::prepare(&graph_json, &injection)
+                        .map_err(|errors| ComfyError::InvalidWorkflow(errors.to_string()))?,
+                    None,
+                    Vec::new(),
+                )
+            } else {
+                (
+                    apply_prompt_binding(&workflow.graph, &workflow.positive_prompt, &prompt)?,
+                    None,
+                    Vec::new(),
+                )
+            }
         };
         let url = self.endpoint("prompt").ok_or(ComfyError::NotConfigured)?;
         let client_id = Uuid::new_v4().to_string();
