@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
     [ValidateSet('All', 'Source', 'Binary')][string]$PackageType = 'All',
@@ -185,7 +185,24 @@ function Resolve-Executable {
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw ('Executable not found: ' + $Name) }
         return (Resolve-Path -LiteralPath $candidate).Path
     }
-    $candidates = @((Join-Path $script:RepoRoot ('target/x86_64-pc-windows-msvc/release/' + $Name)), (Join-Path $script:RepoRoot ('target/x86_64-pc-windows-gnu/release/' + $Name)), (Join-Path $script:RepoRoot ('target/release/' + $Name)))
+    # ★ 跟随 CARGO_TARGET_DIR。
+    #
+    #   2026-12-01 把 target 移出了仓库根：`51-形象` 这一层关了 ACL 继承，
+    #   rustc 的子进程不继承权限，构建会报「拒绝访问 (os error 5)」。
+    #   于是 target 落在 _work/studio-target。
+    #
+    #   打包脚本原来只认 RepoRoot/target/*，于是「文件明明在，脚本说找不到」——
+    #   报错文案还是「pass -ServerExe」，看着像参数问题，实际是路径约定变了。
+    #   这里把环境变量也算进候选，脚本就跟着构建走，不用改死路径。
+    $targetRoots = @(Join-Path $script:RepoRoot 'target')
+    if ($env:CARGO_TARGET_DIR) { $targetRoots += $env:CARGO_TARGET_DIR }
+    $candidates = @()
+    foreach ($root in $targetRoots) {
+        foreach ($triple in @('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')) {
+            $candidates += (Join-Path $root ($triple + '/release/' + $Name))
+        }
+        $candidates += (Join-Path $root ('release/' + $Name))
+    }
     foreach ($candidate in $candidates) { if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Resolve-Path -LiteralPath $candidate).Path } }
     $parameter = if ($Name -eq 'studio-server.exe') { 'ServerExe' } else { 'DesktopExe' }
     throw ('Executable not found; pass -' + $parameter + ' or build the Windows x64 release binary.')
