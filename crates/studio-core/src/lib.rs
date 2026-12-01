@@ -2714,6 +2714,9 @@ fn validate_size_tables(models: &BTreeMap<String, ModelCapability>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 尺寸链路测试要用到这两样：它们定义在 capability_tables 里，
+    // `use super::*` 只带到 lib 根的名字，带不到兄弟模块的函数。
+    use crate::capability_tables::{official_size_table, size_for};
     use image::{Delay, Frame, Rgba, RgbaImage};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -3145,6 +3148,92 @@ mod tests {
             artifact.media_type
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    /// ★ 锁住「界面选了比例+清晰度 → 真正发出去的像素」这条缝。
+    ///
+    /// # 为什么要专门锁它
+    ///
+    /// 工作台上用户看到的是两个下拉：**比例**（1:1 / 3:2 / …）和
+    /// **清晰度**（1K / 2K / 4K）。而 OpenAI 形状的上游要的是像素。
+    ///
+    /// 这中间有一次换算，跨了三个地方：
+    ///   ① 界面：`table[ratio][tier]` 取字面像素
+    ///   ② `validate_size`：放不放行
+    ///   ③ 适配器：`size_for` 再按 provider/model 做一次分档
+    ///
+    /// 2026-12-01 的真机测试已经证明「直接给 1024x1024 能出图」，
+    /// 但那条路是**跳过 ①②** 的。这条测试补的就是前面那两步：
+    /// 从「1:1 + 1K」出发，走完整条链，看最后落到的像素是什么。
+    ///
+    /// 它免费 —— 不碰网络。
+    #[test]
+    fn the_ui_ratio_and_tier_resolve_to_the_pixels_that_actually_get_sent() {
+        // 界面用的那张表就是 official_size_table。
+        let table = official_size_table("gpt-image-2.6-sunburst");
+
+        // ① 界面取的像素
+        let from_ui = table
+            .get("1:1")
+            .and_then(|tiers| tiers.get("1K"))
+            .cloned()
+            .expect("1:1 + 1K 必须在表里");
+        assert_eq!(from_ui, "1024x1024");
+
+        // ② 这个像素必须能过校验。空能力表也要能过 ——
+        //    这正是真机测试抓到过的那个 bug。
+        let empty_capability = ModelCapability {
+            sizes: Vec::new(),
+            size_table: BTreeMap::new(),
+            supports_custom_size: false,
+            qualities: Vec::new(),
+            output_formats: Vec::new(),
+            gif_support: false,
+            edit_support: false,
+            edit_format: None,
+            extra_body: None,
+        };
+        assert!(
+            validate_size(&empty_capability, &from_ui).is_ok(),
+            "界面算出来的 {from_ui} 被本地校验拒了，用户会看到一个无法理解的 400",
+        );
+
+        // ③ 适配器按 model 再算一次：拿字面像素当 request 的话，
+        //    size_for 必须能把它还原成同一个像素（幂等，不能再换算偏一次）。
+        assert_eq!(
+            size_for(Provider::OpenAi, "gpt-image-2.6-sunburst", "1:1", "1K")
+                .expect("不该报错")
+                .as_deref(),
+            Some("1024x1024"),
+            "比例+档位换算出来的像素与界面显示的不一致",
+        );
+
+        // 2K 那档：这是 2026-12-01 实测过「上游真能出 2048x2048」的那一档。
+        assert_eq!(
+            size_for(Provider::OpenAi, "gpt-image-2.6-sunburst", "1:1", "2K")
+                .expect("不该报错")
+                .as_deref(),
+            Some("2048x2048"),
+        );
+
+        // 每一档都要能过校验、且是合法像素。逐个走一遍，
+        // 免得将来加档位时只改了表、忘了校验那一侧。
+        for (ratio, tiers) in table.iter() {
+            for (tier, pixels) in tiers.iter() {
+                assert!(
+                    validate_size(&empty_capability, pixels).is_ok(),
+                    "比例 {ratio} 档位 {tier} 的像素 {pixels} 过不了校验",
+                );
+                assert_eq!(
+                    size_for(Provider::OpenAi, "gpt-image-2.6-sunburst", ratio, tier)
+                        .expect("不该报错")
+                        .as_deref(),
+                    Some(pixels.as_str()),
+                    "比例 {ratio} 档位 {tier} 的两侧换算不一致",
+                );
+            }
+        }
     }
 
     /// 多张生成：**一张失败不该让其余成功的一起作废**。
