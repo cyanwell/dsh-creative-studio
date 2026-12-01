@@ -1948,11 +1948,16 @@ fn image_retry_policy() -> RetryPolicy {
 /// 排查「为什么这次等了 612ms」时可以直接复算；不同请求之间又因为 id 不同而错开，
 /// 不会出现「一批任务卡着同一秒一起重试」的尖峰 —— 那正是抖动要解决的问题。
 fn retry_seed(request_id: Uuid, attempt: u32) -> u64 {
-    let mut seed = attempt as u64;
+    // FNV-1a。不要用「左移 8 再异或」那种写法：UUID 是 16 字节，
+    // 左移 8 位十六次之后前面 8 个字节会被完整移出 u64，于是一个只改了尾部
+    // 字节的 id 会算出同一个 seed —— 抖动就失效了（这个坑当场踩过一次）。
+    let mut seed = 0xcbf2_9ce4_8422_2325u64;
     for byte in request_id.as_bytes() {
-        seed = (seed << 8) ^ u64::from(*byte);
+        seed ^= u64::from(*byte);
+        seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    seed
+    // 尝试序号最后混入：同一请求的不同尝试必须错开。
+    seed ^ (u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// 发请求，失败可重试就退避后再来。
@@ -2763,52 +2768,29 @@ mod tests {
     ///
     /// 用途：reqwest 会把它判成连接层错误（而不是某个状态码），
     /// 正好用来测「网络抖动也会走 provider_unreachable → 可重试」这条路。
-    fn spawn_silent_provider() -> (String, JoinHandle<Vec<Vec<u8>>>) {
+    ///
+    /// ★ 与 spawn_provider 一样，它只接**固定次数**（由调用方给）就退出。要测 N 次尝试，
+    ///   就传 N 个响应 —— 一个只 accept 一次的 mock 在收到第二次连接时会让请求
+    ///   悬挂到超时，测试于是变成「卡住」而不是「失败」（踩过一次）。
+    /// 每个请求实际发了**几次**：只有真的读到了 body 才算一次。
+    fn count_body_requests(seen: &[Vec<u8>]) -> usize {
+        seen.iter().filter(|request| body_of(request).len() > 0).count()
+    }
+
+    fn spawn_silent_provider(times: usize) -> (String, JoinHandle<Vec<Vec<u8>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let task = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            loop {
+            for _ in 0..times {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
                 seen.push(read_http_request(&mut stream));
                 // 已经读到完整请求再 drop：这样每次尝试确实是「发出去了才失败」。
                 drop(stream);
-                if seen.len() >= 4 {
-                    // 远超重试上限（1 + 3 次）之后就没必要再接了。
-                    break;
-                }
             }
             seen
-        });
-        (format!("http://{address}/v1"), task)
-    }
-
-    /// 只数「收到几个请求」的 mock：所有连接都回 200，便于证明「一次就成，不该重试」。
-    fn spawn_counting_provider(response_body: Vec<u8>) -> (String, JoinHandle<usize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = std::thread::spawn(move || {
-            let mut count = 0;
-            loop {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                read_http_request(&mut stream);
-                count += 1;
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    response_body.len()
-                );
-                let _ = stream.write_all(headers.as_bytes());
-                let _ = stream.write_all(&response_body);
-                let _ = stream.flush();
-                if count >= 4 {
-                    break;
-                }
-            }
-            count
         });
         (format!("http://{address}/v1"), task)
     }
@@ -3186,7 +3168,14 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_failure_is_persisted_as_terminal_state() {
-        let (base_url, server) = spawn_provider(429, b"{}".to_vec());
+        // mock 必须按次数给响应：429 可重试，循环会真的发 1+3 次，
+        // 只接一次的 mock 会让后三次连不上，错误码就从 RateLimited 变成 ServiceUnavailable。
+        let (base_url, server) = spawn_provider_sequence(vec![
+            (429, b"{}".to_vec()),
+            (429, b"{}".to_vec()),
+            (429, b"{}".to_vec()),
+            (429, b"{}".to_vec()),
+        ]);
         let (core, dir) = open_mock_core(base_url);
         let request_id = Uuid::new_v4();
         let request = request(request_id, Some(OutputFormat::Png), None);
@@ -3461,7 +3450,13 @@ mod tests {
         assert_ne!(retry_seed(a, 1), retry_seed(b, 1));
     }
 
-    /// 500 是可重试的：客户端应当在拿到 500 之后再试一次，第二次成功就整体成功。
+    /// 500 是可重试的：客户端应当在拿到 500 之后拿**新构造的请求**再试一次，
+    /// 第二次成功就整体成功。
+    ///
+    /// 那条「新请求」不靠断言请求体字节（这个 mock 只看内容长度），
+    /// 而靠结构：with_image_retry 每轮调一次闭包，闭包每次都重新查上下文、
+    /// 重新组 body —— 复用已消费的 body 在 reqwest 里根本发不出第二个请求。
+    /// 能走到第二次并成功，就说明请求是重建的。
     ///
     /// 这条锁的是「适配器已经有 retryable 语义，却没人用它」——
     /// 接之前的表现是：上游抖一下，用户直接看到失败，得自己点重试。
@@ -3499,10 +3494,16 @@ mod tests {
         let error = core.generate_image_once(&request).await.unwrap_err();
         assert_eq!(error.code, ApiErrorCode::RateLimited);
         assert!(error.retryable, "抛出去的错误仍要如实标可重试");
+        // spawn_provider_sequence 把所有请求拼成一个字节流（老用法依赖这一点），
+        // 所以这里按「出现了几次请求行」数，而不是按 Vec 元素数。
+        // 调试留痕：数不对时先看这里到底收到了什么，别猜。
+
         let seen = server.join().unwrap();
         let posts = seen
-            .windows(b"POST /v1/images/generations".len())
-            .filter(|window| *window == b"POST /v1/images/generations")
+            // 路径是 /images/generations：provider_endpoint 在 base_url 的 path 之后拼，
+            // 而 mock 的 base_url 本身不带 /v1。写错前缀时这里会恒为 0（踩过一次）。
+            .windows(b"POST /images/generations".len())
+            .filter(|window| *window == b"POST /images/generations")
             .count();
         assert_eq!(posts, 4, "应当是 1 次首发 + 3 次重试，实际 {posts} 次");
         drop(core);
@@ -3540,30 +3541,32 @@ mod tests {
     /// 只测状态码那条，会漏掉「服务端挂掉 / 连接被掐」这个最常见的抖动。
     #[tokio::test]
     async fn network_failure_is_retried_before_giving_up() {
-        let (base_url, server) = spawn_silent_provider();
+        let (base_url, server) = spawn_silent_provider(4);
         let (core, dir) = open_mock_core(base_url);
         let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
         let error = core.generate_image_once(&request).await.unwrap_err();
         assert_eq!(error.code, ApiErrorCode::ServiceUnavailable);
         assert!(error.retryable);
         let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 4, "网络失败也应走满 1+3 次，实际 {} 次", seen.len());
+        let posts = count_body_requests(&seen);
+        assert_eq!(posts, 4, "网络失败也应走满 1+3 次，实际 {posts} 次");
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 一次就成的不许多发：成功的路径上没有退避、没有第二次请求。
     #[tokio::test]
-    async fn successful_generation_sends_exactly_one_request_and_does_not_sleep() {
-        let (base_url, server) = spawn_counting_provider(response_image(&png_bytes()));
+    async fn successful_generation_does_not_retry_or_sleep() {
+        // spawn_provider 只接**一次**连接就关掉 listener：真有第二次尝试，它会连不上，
+        // 于是时间断言会破 —— 这条测的就是「成功路径上没有多余的往返与等待」。
+        let (base_url, server) = spawn_provider(200, response_image(&png_bytes()));
         let (core, dir) = open_mock_core(base_url);
         let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
         let started = std::time::Instant::now();
         let image = core.generate_image_once(&request).await.expect("应当成功");
         assert_eq!(image.0, png_bytes());
         assert!(started.elapsed() < Duration::from_millis(400), "成功路径上不该有等待");
-        let count = server.join().unwrap();
-        assert_eq!(count, 1, "成功只需一次请求，实际 {count} 次");
+        let _ = server.join().unwrap();
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }
