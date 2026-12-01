@@ -270,6 +270,9 @@ pub fn draw_canvas(
     doc: &mut CanvasDoc,
     view: &mut Viewport,
     rect: Rect,
+    // 按 asset id 取纹理：节点自己不解码图片，也不重复下载 ——
+    // 图库已经下过一份，画布只是借用。
+    resolve_texture: &dyn Fn(&str) -> Option<egui::TextureHandle>,
 ) -> CanvasResponse {
     let mut out = CanvasResponse::default();
     // 背景板
@@ -357,7 +360,8 @@ pub fn draw_canvas(
         match item.kind {
             CanvasKind::Image => {
                 painter.rect_filled(screen_rect, egui::CornerRadius::same(8), egui::Color32::from_rgba_unmultiplied(20, 24, 34, 230));
-                if let Some(texture) = item.texture.as_ref() {
+                let resolved = item.texture.clone().or_else(|| item.gallery_id.as_deref().and_then(resolve_texture));
+                if let Some(texture) = resolved.as_ref() {
                     painter.image(
                         texture.id(),
                         screen_rect,
@@ -419,4 +423,115 @@ fn draw_grid(ui: &egui::Ui, rect: Rect, view: &Viewport) {
         y += step;
     }
     let _ = origin;
+}
+/// 把画布转成 Core 的推送格式（`POST /api/v1/canvas/{session}/state`）。
+///
+/// 三条必须对上的约定：
+/// - `clientInstance` 区分「同时挂着的多块画布」，我们自己只有一个实例。
+/// - `sequence` 必须**单调递增**：Core 是靠它判断「这一推比上一推新」。
+/// - `nodeCount` 是**总数**，`nodes` 允许被裁（Core 有上限）。
+pub fn push_payload(doc: &CanvasDoc, client_instance: &str, sequence: u64) -> serde_json::Value {
+    let nodes: Vec<serde_json::Value> = doc
+        .items
+        .iter()
+        .map(|item| {
+            let mut node = serde_json::json!({
+                "kind": item.kind.as_str(),
+                "x": item.pos.x.round() as i64,
+                "y": item.pos.y.round() as i64,
+                "width": item.size.x.round() as i64,
+                "height": item.size.y.round() as i64,
+                "z": item.z,
+            });
+            if let Some(gallery_id) = item.gallery_id.as_ref() {
+                node["galleryId"] = serde_json::Value::String(gallery_id.clone());
+            }
+            if !item.label.is_empty() {
+                // 提示词预览：Core 那边上限 120 字符，这里先截到 200 让它自己再裁。
+                let trimmed: String = item.label.chars().take(200).collect();
+                node["text"] = serde_json::Value::String(trimmed);
+            }
+            node
+        })
+        .collect();
+    let selection: Vec<&CanvasItem> = doc.items.iter().filter(|i| i.selected).collect();
+    let mut payload = serde_json::json!({
+        "clientInstance": client_instance,
+        "connected": true,
+        "nodeCount": doc.items.len(),
+        "nodes": nodes,
+        "sequence": sequence,
+    });
+    if !selection.is_empty() {
+        payload["selection"] = serde_json::json!({
+            "count": selection.len(),
+            "kinds": selection.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(),
+        });
+    }
+    payload
+}
+
+/// 推送前的轻量校验：Core 会拒掉非法值，但在本地先挡一次，
+/// 错误信息能直接指到是哪个节点，而不是 Core 回一句「第 3 个节点 x 不是有限数」。
+pub fn validate_for_push(doc: &CanvasDoc) -> Result<(), String> {
+    for item in &doc.items {
+        if !item.pos.x.is_finite() || !item.pos.y.is_finite() {
+            return Err(format!("节点 {} 的坐标不是有限数", item.id));
+        }
+        if !item.size.x.is_finite() || !item.size.y.is_finite() || item.size.x <= 0.0 || item.size.y <= 0.0 {
+            return Err(format!("节点 {} 的尺寸非法", item.id));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+    use eframe::egui::Vec2;
+
+    #[test]
+    fn push_payload_carries_count_and_sequence() {
+        let mut doc = CanvasDoc::default();
+        doc.add(CanvasItem {
+            id: "a".to_owned(),
+            kind: CanvasKind::Image,
+            pos: Vec2::new(10.4, 20.6),
+            size: Vec2::new(200.0, 150.0),
+            z: 0,
+            texture: None,
+            gallery_id: Some("asset-1".to_owned()),
+            label: "一只猫".to_owned(),
+            selected: true,
+        });
+        let payload = push_payload(&doc, "native-1", 7);
+        assert_eq!(payload["nodeCount"], 1);
+        assert_eq!(payload["sequence"], 7);
+        assert_eq!(payload["connected"], true);
+        assert_eq!(payload["clientInstance"], "native-1");
+        // 坐标四舍五入：Core 那边存整数。
+        assert_eq!(payload["nodes"][0]["x"], 10);
+        assert_eq!(payload["nodes"][0]["y"], 21);
+        assert_eq!(payload["nodes"][0]["galleryId"], "asset-1");
+        // 选中项要有 count 与 kinds。
+        assert_eq!(payload["selection"]["count"], 1);
+        assert_eq!(payload["selection"]["kinds"][0], "image");
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_coordinates() {
+        let mut doc = CanvasDoc::default();
+        doc.add(CanvasItem {
+            id: "bad".to_owned(),
+            kind: CanvasKind::Image,
+            pos: Vec2::new(f32::NAN, 0.0),
+            size: Vec2::new(10.0, 10.0),
+            z: 0,
+            texture: None,
+            gallery_id: None,
+            label: String::new(),
+            selected: false,
+        });
+        assert!(validate_for_push(&doc).is_err());
+    }
 }

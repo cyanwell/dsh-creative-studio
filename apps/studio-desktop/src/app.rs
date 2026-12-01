@@ -425,6 +425,13 @@ pub struct StudioApp {
     /// 节点在这儿摆放、拖动，然后推给 Core 的 /canvas 接口。
     canvas_doc: crate::canvas::CanvasDoc,
     canvas_view: crate::canvas::Viewport,
+    /// 画布推送序号，必须单调递增（Core 靠它判断新旧）。
+    canvas_sequence: u64,
+    /// 画布有改动、等待推送的时刻。
+    ///
+    /// ★ 必须防抖：拖动一次会触发几十帧，每帧推一次等于把 Core 打满。
+    ///   做法是「记下最后一次变化的时间」，静默 400ms 后再推。
+    canvas_push_due: Option<Instant>,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -593,6 +600,8 @@ impl StudioApp {
         compare_targets: Vec::new(),
         canvas_doc: crate::canvas::CanvasDoc::default(),
         canvas_view: crate::canvas::Viewport::default(),
+        canvas_sequence: 0,
+        canvas_push_due: None,
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -2583,6 +2592,39 @@ impl StudioApp {
     /// 把当前画廊里最近的几张作品摆到画布上。
     ///
     /// 这是「画布」与「图库」之间最关键的一条通路：没有它，画布永远是空的。
+    /// 标记画布有改动；真正的推送由 `pump_canvas_push` 在静默 400ms 后发出。
+    fn mark_canvas_dirty(&mut self) {
+        self.canvas_push_due = Some(Instant::now() + Duration::from_millis(400));
+    }
+
+    /// 每帧调一次：到点了就把画布推给 Core。
+    fn pump_canvas_push(&mut self) {
+        let Some(due) = self.canvas_push_due else { return };
+        if Instant::now() < due {
+            return;
+        }
+        self.canvas_push_due = None;
+        if let Err(reason) = crate::canvas::validate_for_push(&self.canvas_doc) {
+            // 本地先挡：Core 的报错只会说「第 N 个节点」，指不到是哪个。
+            self.results.insert(
+                "canvas_push".to_owned(),
+                ResultView {
+                    tone: ERR,
+                    status: "画布没推出去".to_owned(),
+                    body: Some(serde_json::json!({ "data": { "message": reason } })),
+                },
+            );
+            return;
+        }
+        self.canvas_sequence += 1;
+        let payload = crate::canvas::push_payload(&self.canvas_doc, "native-desktop", self.canvas_sequence);
+        self.queue(
+            Section::ComfyUi,
+            "canvas_push",
+            ApiCall::CanvasPush { session: "default".to_owned(), payload },
+        );
+    }
+
     fn place_recent_on_canvas(&mut self) {
         let picks: Vec<(String, String)> = self
             .gallery_items
@@ -2952,6 +2994,11 @@ impl StudioApp {
         });
         ui.add_space(12.0);
         if self.image_mode == ImageMode::Generate {
+            // ★ 文生图也给参考图入口。
+            //   参考实现的文生图同样支持最多 5 张参考图（它叫「垫图」），
+            //   而我们把参考图只放在编辑模式下 —— 用户想「按这张的风格画」时无路可走。
+            self.draw_reference_picker(ui);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_enabled(caps.gif_support, egui::Checkbox::new(&mut self.gif_mode, "生成 GIF 动图"));
                 if self.gif_mode {
@@ -3000,27 +3047,7 @@ impl StudioApp {
             ui.label(RichText::new("Core 会校验模型尺寸与 GIF 能力。任务排队不代表图片已完成。").small().color(MUTED));
             self.draw_result(ui, "image_generate");
         } else {
-            ui.horizontal(|ui| {
-                if ui.button("添加参考图").clicked() {
-                    if let Some(files) = rfd::FileDialog::new()
-                        .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
-                        .pick_files()
-                    {
-                        self.edit_files = files;
-                    }
-                }
-                if ui.button("清除参考图").clicked() {
-                    self.edit_files.clear();
-                }
-                ui.label(RichText::new(format!("已选择 {} 张", self.edit_files.len())).color(MUTED));
-            });
-            for path in &self.edit_files {
-                ui.label(
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("参考图"),
-                );
-            }
+            self.draw_reference_picker(ui);
             ui.horizontal(|ui| {
                 if ui.button("编辑图片").clicked() {
                     let profile = self.active_profile();
@@ -3137,6 +3164,55 @@ impl StudioApp {
                 .or_else(|| caps.output_formats.first().cloned())
                 .or_else(|| provider_default_format(profile, model))
         })
+    }
+
+    /// 参考图选择区（编辑模式必用；文生图也用得上，最多 5 张）。
+    ///
+    /// 参考实现是一块带虚线的投放区；这里做成「可点可拖」的实心块：
+    /// egui 收不到系统拖放的文件路径（要 winit 那边接），所以先把点击选文件做扎实，
+    /// 拖拽入口留一个明确的文案，不假装能用。
+    fn draw_reference_picker(&mut self, ui: &mut egui::Ui) {
+        const MAX_REFS: usize = 5;
+        ui.label(RichText::new(format!("参考图（{}/{MAX_REFS}）", self.edit_files.len())).size(11.0).color(FAINT));
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 92.0), egui::Sense::click());
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(8), theme::GLASS_LO);
+        painter.rect_stroke(rect, egui::CornerRadius::same(8), Stroke::new(1.0, theme::EDGE), egui::StrokeKind::Inside);
+        // 中间一个加号 + 文案
+        let center = rect.center();
+        painter.text(center - Vec2::new(0.0, 10.0), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(20.0), Color32::from_rgba_unmultiplied(150, 165, 190, 200));
+        painter.text(center + Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, "点击选择图片", egui::FontId::proportional(11.5), MUTED);
+        painter.text(center + Vec2::new(0.0, 30.0), egui::Align2::CENTER_CENTER, "支持 JPG / PNG / WebP，最多 5 张", egui::FontId::proportional(10.0), FAINT);
+        if resp.clicked() && self.edit_files.len() < MAX_REFS {
+            if let Some(files) = rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
+                .pick_files()
+            {
+                let room = MAX_REFS.saturating_sub(self.edit_files.len());
+                self.edit_files.extend(files.into_iter().take(room));
+            }
+        }
+        if !self.edit_files.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut remove: Option<usize> = None;
+                for (index, path) in self.edit_files.iter().enumerate() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("参考图");
+                    let short = if name.chars().count() > 14 {
+                        format!("{}…", name.chars().take(13).collect::<String>())
+                    } else {
+                        name.to_owned()
+                    };
+                    if ui.small_button(format!("{short} ×")).clicked() {
+                        remove = Some(index);
+                    }
+                }
+                if let Some(index) = remove {
+                    self.edit_files.remove(index);
+                }
+            });
+        }
     }
 
     fn draw_size_capabilities(&mut self, ui: &mut egui::Ui, include_gif: bool) {
@@ -3746,7 +3822,20 @@ impl StudioApp {
                     ui.add_space(4.0);
                     let available = ui.available_size();
                     let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-                    crate::canvas::draw_canvas(ui, &mut self.canvas_doc, &mut self.canvas_view, rect);
+                    // 画布节点不重复下载图片：按 asset id 从图库借纹理。
+                    let lookup: std::collections::HashMap<String, egui::TextureHandle> = self
+                        .gallery_items
+                        .iter()
+                        .filter_map(|entry| {
+                            entry.texture.as_ref().map(|t| (entry.item.asset_id.clone(), t.clone()))
+                        })
+                        .collect();
+                    let resolve = move |id: &str| lookup.get(id).cloned();
+                    let outcome = crate::canvas::draw_canvas(ui, &mut self.canvas_doc, &mut self.canvas_view, rect, &resolve);
+                    // 只在「结构变了」时推：拖动或选中。缩放平移不算 —— 模型不需要知道你看多远。
+                    if outcome.moved.is_some() || outcome.selection_changed {
+                        self.mark_canvas_dirty();
+                    }
                 });
                 theme::glass_card().show(&mut c[1], |ui| {
                     self.draw_result(ui, "comfy_generate");
@@ -4533,6 +4622,8 @@ impl eframe::App for StudioApp {
         self.recheck_core_if_due();
         self.repaint_first_frame_if_pending();
         self.poll_results(ctx);
+        // 画布改动防抖 400ms 后推给 Core；不放在绘制里，是因为绘制一帧可能跑好几次。
+        self.pump_canvas_push();
         self.draw_top_bar(ctx);
         self.draw_navigation(ctx);
         self.draw_content(ctx);
@@ -4631,6 +4722,27 @@ fn effective_size_table(
 ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
     if !caps.size_table.is_empty() {
         return caps.size_table.clone();
+    }
+    // ★ 没配渠道 / 没选模型时，给一份通用档位，让「比例」「清晰度」这两行**看得见**。
+    //
+    //   原来这里直接返回空表，于是整个尺寸区从界面上消失 —— 用户看到的是
+    //   「这个软件没有分辨率选项」，而不是「先配个渠道就有」。
+    //   功能消失比功能不可用更糟：不可用至少还知道它存在。
+    //   真正发请求时 Core 会按渠道能力再校验一次，这里只是让界面完整。
+    if profile.id.is_empty() || model.is_empty() {
+        return [
+            ("1:1", "1024x1024"),
+            ("3:2", "1536x1024"),
+            ("2:3", "1024x1536"),
+        ]
+        .into_iter()
+        .map(|(ratio, size)| {
+            (
+                ratio.to_owned(),
+                [("1K".to_owned(), size.to_owned())].into_iter().collect(),
+            )
+        })
+        .collect();
     }
     if !is_gpt_image_2(profile, model) {
         return Default::default();
