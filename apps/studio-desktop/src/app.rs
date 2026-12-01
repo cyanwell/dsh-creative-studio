@@ -401,6 +401,8 @@ pub struct StudioApp {
     /// 这两个字段就是补上「用户能自己看」这件事。
     preview_zoom: f32,
     preview_pan: egui::Vec2,
+    /// 大图全屏浮层是否打开
+    gallery_fullscreen: bool,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -564,6 +566,7 @@ impl StudioApp {
         inspiration_loaded: false,
         preview_zoom: 1.0,
         preview_pan: egui::Vec2::ZERO,
+        gallery_fullscreen: false,
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -2158,6 +2161,13 @@ impl StudioApp {
             let mut chosen = None;
             let mut favorite_target = None;
             let mut checked_toggle: Option<String> = None;
+            // ★ 三栏：左网格 / 右详情。参考实现就是这个结构（历史 | 画布 | 参数），
+            //   我们原来只有网格，「点开一张图」之后没有任何地方能看它。
+            let detail_w = if ui.available_width() > 1100.0 { 372.0 } else { 0.0 };
+            let grid_w = (ui.available_width() - detail_w - if detail_w > 0.0 { 12.0 } else { 0.0 }).max(240.0);
+            let mut open_fullscreen = false;
+            ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(grid_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // ★ 宽度必须在 ScrollArea 内部取：外面取到的是滚动条之前的宽度，
                 // 按那个算列数会多排一列，最后一张被挤出右边界。
@@ -2297,6 +2307,14 @@ impl StudioApp {
                     }
                 }
             });
+            });
+            if detail_w > 0.0 {
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(Vec2::new(detail_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    self.draw_gallery_detail(ui, &mut open_fullscreen);
+                });
+            }
+            });
             if let Some(target) = favorite_target {
                 self.queue(Section::Gallery, "gallery_favorite", ApiCall::GalleryFavorite { asset_id: target });
             }
@@ -2311,6 +2329,171 @@ impl StudioApp {
                     self.queue_gallery_thumbnail(index);
                 }
             }
+            if open_fullscreen {
+                self.gallery_fullscreen = true;
+            }
+        });
+        self.draw_gallery_fullscreen(ui.ctx());
+    }
+
+    /// 大图全屏：覆盖整窗的预览，滚轮缩放 + 拖拽平移 + Esc/点击背景关闭。
+    ///
+    /// 单独一个浮层而不是「把详情面板放大」：全屏时要的是**没有别的东西干扰**，
+    /// 而详情面板旁边永远有网格和工具栏。
+    fn draw_gallery_fullscreen(&mut self, ctx: &egui::Context) {
+        if !self.gallery_fullscreen {
+            return;
+        }
+        let Some(entry) = self.gallery_items.get(self.gallery_selected) else {
+            self.gallery_fullscreen = false;
+            return;
+        };
+        let texture = entry.preview.clone().or_else(|| entry.texture.clone());
+        let screen = ctx.screen_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::new("gallery_fullscreen"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(6, 8, 12, 246));
+                if let Some(texture) = texture.as_ref() {
+                    let size = texture.size_vec2();
+                    let fit = ((rect.width() - 80.0) / size.x).min((rect.height() - 80.0) / size.y).max(0.01);
+                    if resp.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.01 {
+                            let old = self.preview_zoom;
+                            let factor = (1.0 + scroll * 0.0018).clamp(0.9, 1.1);
+                            let new = (old * factor).clamp(0.25, 8.0);
+                            if (new - old).abs() > f32::EPSILON {
+                                let center = rect.center() + self.preview_pan;
+                                if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                                    let ratio = 1.0 - new / old;
+                                    self.preview_pan += (pointer - center) * ratio;
+                                }
+                                self.preview_zoom = new;
+                            }
+                        }
+                    }
+                    if resp.dragged() && self.preview_zoom > 1.0 {
+                        self.preview_pan += resp.drag_delta();
+                    }
+                    let image_rect = egui::Rect::from_center_size(rect.center() + self.preview_pan, size * fit * self.preview_zoom);
+                    let clipped = ui.painter().with_clip_rect(rect);
+                    clipped.image(texture.id(), image_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                // 顶部提示 + 关闭
+                ui.painter().text(egui::pos2(rect.center().x, rect.top() + 26.0), egui::Align2::CENTER_CENTER, format!("滚轮缩放 · 拖拽平移 · Esc 关闭 · {}%", (self.preview_zoom * 100.0).round() as i32), egui::FontId::proportional(11.5), Color32::from_rgba_unmultiplied(200, 210, 225, 200));
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                // 只有点背景（不在图上）才关，避免拖图时误触
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            self.gallery_fullscreen = false;
+            self.preview_zoom = 1.0;
+            self.preview_pan = egui::Vec2::ZERO;
+        }
+    }
+
+    /// 图库右侧详情：大图 + 元信息 + 操作。
+    ///
+    /// 参考实现里这块是中间的大画布，可以缩放/全屏。这里先做到「看得清 + 能动手」，
+    /// 缩放留给全屏窗口去做。
+    fn draw_gallery_detail(&mut self, ui: &mut egui::Ui, open_fullscreen: &mut bool) {
+        theme::glass_card().show(ui, |ui| {
+            let Some(entry) = self.gallery_items.get(self.gallery_selected) else {
+                ui.label(RichText::new("选择一张作品查看详情").size(12.0).color(FAINT));
+                return;
+            };
+            let item = entry.item.clone();
+            let texture = entry.preview.clone().or_else(|| entry.texture.clone());
+            ui.label(RichText::new("作品详情").size(13.0).strong().color(TEXT));
+            ui.separator();
+            // 预览区：按宽度铺满，高度按比例，最多占一半高度。
+            let w = ui.available_width();
+            // 高度取「剩余高度的一半」，但给上下限 —— 太小看不清，太大把按钮挤出去。
+            let preview_h = (ui.available_height() * 0.5).clamp(160.0, 420.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, preview_h), egui::Sense::click());
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(10), Color32::from_rgba_unmultiplied(10, 12, 18, 150));
+            if let Some(texture) = texture.as_ref() {
+                let size = texture.size_vec2();
+                let scale = ((rect.width() - 24.0) / size.x).min((rect.height() - 24.0) / size.y).max(0.01);
+                let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
+                let clipped = ui.painter().with_clip_rect(rect);
+                clipped.image(texture.id(), image_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.painter().rect_stroke(image_rect, egui::CornerRadius::same(8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
+            } else {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "预览加载中…", egui::FontId::proportional(11.5), FAINT);
+            }
+            if resp.clicked() {
+                *open_fullscreen = true;
+            }
+            if resp.hovered() {
+                ui.painter().rect_stroke(rect, egui::CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(63, 130, 240, 120)), egui::StrokeKind::Inside);
+            }
+            ui.add_space(8.0);
+            // 元信息
+            let model = item.model.clone().unwrap_or_else(|| "未知来源".to_owned());
+            ui.label(RichText::new(&model).size(11.5).color(Color32::from_rgb(150, 200, 255)));
+            let size_label = match (item.width, item.height) {
+                (Some(w), Some(h)) => format!("{w}×{h}"),
+                _ => "尺寸未知".to_owned(),
+            };
+            ui.label(
+                RichText::new(format!("{} · {}", size_label, gallery_created_at(&item.created_at)))
+                    .size(10.5)
+                    .color(FAINT),
+            );
+            ui.add_space(6.0);
+            // 提示词：可选中复制
+            let prompt = item.prompt.clone().unwrap_or_default();
+            if !prompt.trim().is_empty() {
+                egui::ScrollArea::vertical().id_salt("gallery_detail_prompt").max_height(96.0).show(ui, |ui| {
+                    ui.label(RichText::new(&prompt).size(11.0).color(MUTED));
+                });
+                ui.add_space(6.0);
+            }
+            ui.separator();
+            ui.add_space(4.0);
+            // 操作行
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("查看大图").clicked() {
+                    *open_fullscreen = true;
+                }
+                if ui.button("下载").clicked() {
+                    let file_name = format!("{}.{}", item.asset_id, media_extension(&item.media_type));
+                    if let Some(dest) = rfd::FileDialog::new().set_file_name(file_name).save_file() {
+                        self.request_gallery_asset(false, Some(dest));
+                    }
+                }
+                if ui.button("复制 Prompt").clicked() {
+                    if !prompt.trim().is_empty() {
+                        ui.ctx().copy_text(prompt.clone());
+                    }
+                }
+                if ui.button("再次生成").clicked() {
+                    if !prompt.trim().is_empty() {
+                        self.image_prompt = prompt.clone();
+                        self.image_model = item.model.clone().unwrap_or_default();
+                        self.selected = Section::CloudImage;
+                    }
+                }
+                let fav_label = if item.favorite { "取消收藏" } else { "收藏" };
+                if ui.button(fav_label).clicked() {
+                    self.queue(Section::Gallery, "gallery_favorite", ApiCall::GalleryFavorite { asset_id: item.asset_id.clone() });
+                }
+                if ui.button("删除").clicked() {
+                    self.queue(Section::Gallery, "gallery_delete", ApiCall::DeleteAsset {
+                        job_id: item.job_id.clone(),
+                        asset_id: item.asset_id.clone(),
+                    });
+                }
+            });
         });
     }
 

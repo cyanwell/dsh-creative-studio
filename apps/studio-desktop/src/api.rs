@@ -316,6 +316,8 @@ pub enum ApiCall {
     Inspiration,
     /// 在灵感库里搜可复用提示词
     InspirationSearch { q: String, category: Option<String> },
+    /// 从图库删除一张作品（可选同时删工作区本地文件由 Core 决定）
+    DeleteAsset { job_id: String, asset_id: String },
     /// 切换某张作品的收藏
     GalleryFavorite { asset_id: String },
     /// 网格缩略图；`edge` 决定 Core 输出的边长（默认 320）。
@@ -562,6 +564,12 @@ impl ApiClient {
             ),
             ApiCall::ComfyStatus => self.json(Method::GET, "/api/v1/comfyui/status", None, true),
         ApiCall::Inspiration => self.json(Method::GET, "/api/v1/agent/inspiration", None, true),
+        ApiCall::DeleteAsset { job_id, asset_id } => self.json(
+            Method::DELETE,
+            &format!("/api/v1/jobs/{}/assets/{}", path_segment(&job_id), path_segment(&asset_id)),
+            None,
+            true,
+        ),
         ApiCall::InspirationSearch { q, category } => {
             let mut url = String::from("/api/v1/agent/inspiration/search");
             let mut first = true;
