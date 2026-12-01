@@ -341,6 +341,43 @@ pub fn glass_light(screen: Rect, rect: Rect) -> Color32 {
 ///
 /// 用法：`theme::glass_card().show(ui, |ui| { ... })`
 /// 它自己会画三层弥散阴影 + 内高光 + 上下边，所以内部的 Frame 只负责排版。
+/// 画一段玻璃卡片，**并在画完后补上边缘折射**。
+///
+/// 这是 `glass_card().show(...)` 的替代品：把返回值接住，拿它的 rect 去画折射。
+/// 直接写 `glass_card().show(...)` 的话拿不到 rect（返回值被丢掉了），
+/// 那就永远补不上折射 —— 上一版正是这样：原语写好了，一个地方都没用上。
+pub fn glass_card_show<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let inner = glass_card().show(ui, add_contents);
+    refract_after(ui, inner.response.rect);
+    inner
+}
+
+/// 给已经画好的玻璃容器**补一层边缘折射**，并让它在指针靠近时变亮。
+///
+/// 为什么不在 `glass_card()` 里做：`egui::Frame` 是**声明式**的，
+/// 它返回的 fill/stroke/shadow 在构建那一刻就定死了，拿不到「这一刻指针在哪」。
+/// 而玻璃的折射强度恰恰由距离决定 —— 光离得近，弯折才明显。
+///
+/// 用法：
+/// ```ignore
+/// let inner = theme::glass_card().show(ui, |ui| { ... });
+/// theme::refract_after(ui, inner.response.rect);
+/// ```
+pub fn refract_after(ui: &egui::Ui, rect: Rect) {
+    // 指针到矩形边缘的距离，映射到 0..1：越近越亮。
+    let hover = ui.ctx().pointer_hover_pos().map_or(0.0, |pointer| {
+        let dx = (rect.left() - pointer.x).max(pointer.x - rect.right()).max(0.0);
+        let dy = (rect.top() - pointer.y).max(pointer.y - rect.bottom()).max(0.0);
+        let distance = (dx * dx + dy * dy).sqrt();
+        // 120px 之外不亮，贴边时最亮。
+        (1.0 - distance / 120.0).clamp(0.0, 1.0)
+    });
+    paint_edge_refraction(ui.painter(), rect, RADIUS_CARD, 0.5 + 0.5 * hover);
+}
+
 pub fn glass_card() -> egui::Frame {
     egui::Frame::new()
         .fill(GLASS)

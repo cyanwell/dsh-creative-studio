@@ -2985,7 +2985,7 @@ impl StudioApp {
         let side_width = 320.0f32;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(Vec2::new(rail_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                theme::glass_card().show(ui, |ui| {
+                theme::glass_card_show(ui, |ui| {
                     // 栏头：固定 48px 高，13px/650 —— 三栏顶边对齐
                     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(RichText::new("最近作品").size(13.0).strong().color(TEXT));
@@ -3084,7 +3084,7 @@ impl StudioApp {
                 self.queue_gallery_preview(self.gallery_selected);
             }
             ui.allocate_ui_with_layout(Vec2::new(preview_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                theme::glass_card().show(ui, |ui| {
+                theme::glass_card_show(ui, |ui| {
                     // 中央栏头：与左右栏同构（左标题 + 右状态）
                     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(RichText::new("成品预览").size(13.0).strong().color(TEXT));
@@ -4130,7 +4130,7 @@ impl StudioApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.heading(RichText::new("本地丹房").strong().color(TEXT));
             ui.label(RichText::new("本地生成工作台 · 任务预览与历史").color(MUTED));
-            theme::glass_card().show(ui, |ui| {
+            theme::glass_card_show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("引擎").strong().color(ACCENT));
                     if ui.button("刷新状态").clicked() { self.queue(Section::ComfyUi, "comfy_status", ApiCall::ComfyStatus); }
@@ -4144,7 +4144,7 @@ impl StudioApp {
             if wide {
                 let panel_style = ui.style().clone();
                 ui.columns(3, |c| {
-                theme::glass_card().show(&mut c[0], |ui| {
+                theme::glass_card_show(&mut c[0], |ui| {
                     rail_header(ui, "任务与历史", None);
                     ui.label(RichText::new("提交任务后在中栏查看结果；用任务 ID 查历史或导入作品库。").size(11.5).color(FAINT));
                     ui.add_space(6.0);
@@ -4156,7 +4156,7 @@ impl StudioApp {
                     if self.comfy_history_in_flight { ui.label(RichText::new("正在查询").color(WARN)); }
                     self.draw_result(ui, "comfy_history"); self.draw_result(ui, "comfy_import");
                 });
-                theme::glass_card().show(&mut c[1], |ui| {
+                theme::glass_card_show(&mut c[1], |ui| {
                     rail_header(ui, "画布", Some("滚轮缩放 · 拖空白平移 · 拖节点移动"));
                     // 工具栏
                     ui.horizontal(|ui| {
@@ -4201,10 +4201,10 @@ impl StudioApp {
                         self.mark_canvas_dirty();
                     }
                 });
-                theme::glass_card().show(&mut c[1], |ui| {
+                theme::glass_card_show(&mut c[1], |ui| {
                     self.draw_result(ui, "comfy_generate");
                 });
-                theme::glass_card().show(&mut c[2], |ui| {
+                theme::glass_card_show(&mut c[2], |ui| {
                     rail_header(ui, "工作流与提示词", None);
                     ui.add_space(4.0);
                     ui.selectable_value(&mut self.comfy_workflow_choice, ComfyWorkflowChoice::CoreSelected, "Core 当前选定（默认）");
