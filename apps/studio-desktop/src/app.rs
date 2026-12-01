@@ -1,3 +1,4 @@
+use crate::brand;
 use crate::api::{
     self, ApiCall, ApiClient, ApiError, ApiReply, ComfyAction, CredentialProvider, DEFAULT_ORIGIN,
     GalleryItem, ImageEditMetadata, ImageGenerationRequest, JobReceipt, Profile, ProfileUpdate, PromptCompileRequest,
@@ -286,6 +287,8 @@ pub struct StudioApp {
     ///   于是第一次复查就自己清掉了，一次 health 都没发出去，界面永远停在未连接。
     ///   **用颜色表达状态，再拿颜色反推状态，就是这个下场。**
     core_connected: bool,
+    /// 顶栏 logo 的纹理句柄。懒加载一次，之后每帧复用。
+    brand_logo: Option<egui::TextureHandle>,
     /// Core 从「没连上」变成「就绪」的那一刻要不要补拉首屏数据。
     ///
     /// 踩过：`refresh_all` 在启动时一口气发出 7 个请求，而那时 Core 可能还没起来 ——
@@ -515,6 +518,7 @@ impl StudioApp {
             core_recheck_at: None,
             core_recheck_left: 0,
             core_connected: false,
+            brand_logo: None,
             pending_first_paint: false,
             api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
@@ -1558,6 +1562,36 @@ impl StudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    // ★ 顶栏的品牌位：logo + 名字。
+                    //
+                    //   logo 是编译期嵌进二进制的（见 brand.rs），所以这里不需要
+                    //   任何路径、也不需要担心发布包里少文件。
+                    //   图裂了就不画 —— 一个字也不能因为它消失。
+                    // 纹理句柄缓存在 self 上：`load_texture` 每帧调用会不断生成新纹理，
+                    // 把显存吃光。第一次取到就留着。
+                    if self.brand_logo.is_none() {
+                        self.brand_logo = brand::logo().map(|image| {
+                            ui.ctx().load_texture(
+                                "brand_logo",
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [image.width, image.height],
+                                    &image.rgba,
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                    }
+                    if let Some(logo) = &self.brand_logo {
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                        ui.painter().image(
+                            logo.id(),
+                            logo_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        ui.add_space(7.0);
+                    }
                     ui.label(RichText::new("创作台").strong().color(theme::INK).size(15.0));
                     ui.add_space(10.0);
                     // 状态点 + 一句状态，取代原来那一整行表单

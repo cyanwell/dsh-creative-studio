@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod brand;
 mod canvas;
 mod gallery3d;
 mod theme;
