@@ -135,6 +135,8 @@ pub const RING_RADIUS: f32 = 1650.0;
 /// 拖动的最大偏转。
 pub const MAX_LEAN: f32 = 0.12;
 pub const MAX_TILT: f32 = 0.06;
+/// 每张图的显示尺寸（世界单位）。相机与布局都读这一个值。
+pub const TILE_SIZE: Vec2 = Vec2::new(340.0, 250.0);
 
 /// 轮播状态。所有过渡量都朝目标值指数逼近 —— 这就是「一镜到底」。
 #[derive(Clone, Copy, Debug)]
@@ -236,49 +238,58 @@ impl Carousel {
 
     /// 由轮播状态算出相机。相机没有自由变量 —— 这是整套设计的关键。
     pub fn camera(&self, viewport: Rect, count: usize) -> Camera {
-        // 焦距与距离一起决定缩放比：focal/distance。
-        // 原来 900/1600 = 0.56，300 宽的图只剩 168 像素，小得看不清。
-        // 现在按视口宽度给焦距，让中间那张大约占屏宽的 1/4。
+        // 焦距按视口宽度给：宽屏看得更开阔，窄屏不至于挤爆。
         let focal = viewport.width().max(600.0) * 1.05;
-        // ★ 相机看向「可见那一段弧的中点」，不是「第 scroll 张」。
-        //   第一版让 target 跟着 scroll 那张走：scroll=0 时第 0 张被钉在画面正中，
-        //   其余四张全挤到右边，左边空一大片 —— 截图里一眼就看出来了。
-        //   画廊要看的是「一排」，不是「一张」。
-        let centre_angle = (self.scroll + self.visible_span() * 0.5) * ANGLE_STEP;
-        // ★ y 取**负**才能让整排升到画面中央。
-        //   世界 y 向上、屏幕 y 向下；target.y 抬高等于相机看向更高处，
-        //   于是内容相对**下沉**。第一版写了 +130，整排沉到画面下半部。
-        let target = Vec3::new(
-            centre_angle.sin() * RING_RADIUS,
-            -70.0,
-            (centre_angle.cos() - 1.0) * RING_RADIUS,
-        );
-        // ★ 距离要按「整排占多宽」反推，否则最后几张会被切掉。
-        //   第一版把 1850 写死：五张 340 宽的图加弧面透视后总宽超过视口，
-        //   第 5 张永远露不全。宽屏窄屏还都不一样。
+
+        // ★ 取景的全部依据是**这一排现在实际占的位置**，不是环上某个固定角度。
         //
-        //   算法：整排在世界里的近似宽度 = (count-1)*ANGLE_STEP*RING_RADIUS + tile_w；
-        //   要求它在屏幕上占视口宽度的 88%，于是 distance = focal * worldW / (viewW * 0.88)。
-        let span = (count.saturating_sub(1)) as f32 * ANGLE_STEP * RING_RADIUS + 340.0;
-        let want_px = viewport.width().max(400.0) * 0.88;
-        let distance = (focal * span / want_px).max(600.0);
+        //   前两版都错在这里：
+        //   第一版把相机钉在「第 scroll 张」上 —— scroll=0 时第 0 张居中，
+        //   其余四张全挤到右边，左半屏空着。
+        //   第二版改成「环上 scroll+N 的位置」—— N 是我猜的，五张时猜 3
+        //   偏右一格，猜 2 又差一点，而且张数一变就全错。
+        //
+        //   正确做法：布局出来之后，**量一遍这一排的包围盒**，相机直接看它的中心。
+        //   这样不管几张、滚到哪儿、屏幕多宽，都自然居中。
+        let tiles = self.layout(count, Vec2::new(TILE_SIZE.x, TILE_SIZE.y));
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+        for tile in &tiles {
+            min_x = min_x.min(tile.center.x - tile.half.x);
+            max_x = max_x.max(tile.center.x + tile.half.x);
+            min_z = min_z.min(tile.center.z);
+            max_z = max_z.max(tile.center.z);
+        }
+        if !min_x.is_finite() {
+            return Camera { yaw: self.lean, pitch: self.tilt, distance: 2000.0, target: Vec3::new(0.0, 0.0, 0.0), focal };
+        }
+        let world_w = (max_x - min_x).max(TILE_SIZE.x);
+        let centre = Vec3::new((min_x + max_x) * 0.5, 0.0, (min_z + max_z) * 0.5);
+
+        // 距离：让整排占视口宽度的 84%，两端各留 8% 的余量给人「还有」的感觉。
+        // 透视下近的那一端会比远的大，所以再补半个纵深，免得近端顶出画面。
+        let want_px = viewport.width().max(400.0) * 0.84;
+        let depth_pad = (max_z - min_z).abs() * 0.35;
+        let distance = (focal * world_w / want_px).max(700.0) + depth_pad;
+
         let browse = Camera {
             yaw: self.lean,
             pitch: self.tilt,
             distance,
-            target,
+            target: centre,
             focal,
         };
         if self.zoom <= 0.001 {
             return browse;
         }
         let Some(index) = self.focus else { return browse };
-        let angle = index as f32 * ANGLE_STEP;
+        let Some(tile) = tiles.get(index) else { return browse };
+        // 聚焦：相机挪到这张图的正前方，距离缩到让图占屏宽约 70%。
         let focused = Camera {
-            yaw: angle,
+            yaw: 0.0,
             pitch: 0.0,
-            distance: 620.0,
-            target: Vec3::new(angle.sin() * RING_RADIUS, 0.0, (angle.cos() - 1.0) * RING_RADIUS),
+            distance: (focal * TILE_SIZE.x / (viewport.width().max(400.0) * 0.7)).max(400.0),
+            target: Vec3::new(tile.center.x, 0.0, tile.center.z),
             focal,
         };
         let t = self.zoom.clamp(0.0, 1.0);
