@@ -162,6 +162,12 @@ struct DanfangForm {
     batch: u32,
     ipa_on: bool,
     ipa_weight: f32,
+    /// 重绘幅度（仅图生图）：1.0 = 完全重画，0.3 = 只改一点点。
+    denoise: f32,
+    /// 图生图的底图（ComfyUI input 目录里的文件名）。
+    init_image: String,
+    /// IPAdapter 的参考图（ComfyUI input 目录里的文件名）。
+    ipa_ref: String,
     prefix: String,
     ckpt_options: Vec<String>,
     sampler_options: Vec<String>,
@@ -185,6 +191,9 @@ impl Default for DanfangForm {
             batch: 1,
             ipa_on: false,
             ipa_weight: 0.35,
+            denoise: 1.0,
+            init_image: String::new(),
+            ipa_ref: String::new(),
             prefix: "yq-panel".to_owned(),
             ckpt_options: Vec::new(),
             sampler_options: Vec::new(),
@@ -3580,6 +3589,32 @@ impl StudioApp {
                 ui.add_sized([half - 8.0, 22.0], egui::TextEdit::singleline(&mut self.comfy_params.prefix));
             });
         });
+        // ★ 图生图：底图 + 重绘幅度。
+        //   后端 DanfangParams 早就有 initImage 与 denoise 两个字段，`graph()` 也会用它们，
+        //   但界面上一直没有入口 —— 用户选了「图生图」却没法指定底图，等于这个模式用不了。
+        if self.comfy_params.mode == "img2img" {
+            ui.label(RichText::new("底图（ComfyUI input 目录里的文件名）").size(11.0).color(FAINT));
+            ui.add_sized(
+                [ui.available_width(), 22.0],
+                egui::TextEdit::singleline(&mut self.comfy_params.init_image).hint_text("例如 ref.png，先把图放进 ComfyUI 的 input 目录"),
+            );
+            ui.label(RichText::new("重绘幅度").size(11.0).color(FAINT));
+            ui.add(egui::Slider::new(&mut self.comfy_params.denoise, 0.0..=1.0).step_by(0.05));
+        }
+        // ★ IPAdapter：开关 + 参考图 + 权重。
+        //   原来只有 ipa_on / ipa_weight 两个字段能存值，界面上一行都没有。
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.comfy_params.ipa_on, RichText::new("启用 IPAdapter 参考图").size(11.5));
+        if self.comfy_params.ipa_on {
+            ui.label(RichText::new("参考图（ComfyUI input 目录里的文件名）").size(11.0).color(FAINT));
+            ui.add_sized(
+                [ui.available_width(), 22.0],
+                egui::TextEdit::singleline(&mut self.comfy_params.ipa_ref).hint_text("例如 style.png"),
+            );
+            ui.label(RichText::new("参考权重").size(11.0).color(FAINT));
+            ui.add(egui::Slider::new(&mut self.comfy_params.ipa_weight, 0.0..=2.0).step_by(0.05));
+        }
+        ui.add_space(4.0);
         // 负面提示词
         ui.label(RichText::new("负面提示词").size(11.0).color(FAINT));
         ui.add(egui::TextEdit::multiline(&mut self.comfy_params.negative).desired_rows(2).hint_text("不想出现的东西"));
@@ -3610,6 +3645,9 @@ impl StudioApp {
         if form.batch != defaults.batch { overrides.batch = Some(form.batch); any = true; }
         if form.ipa_on != defaults.ipa_on { overrides.ipa_on = Some(form.ipa_on); any = true; }
         if (form.ipa_weight - defaults.ipa_weight).abs() > f32::EPSILON { overrides.ipa_weight = Some(form.ipa_weight); any = true; }
+        if (form.denoise - defaults.denoise).abs() > f32::EPSILON { overrides.denoise = Some(form.denoise); any = true; }
+        if !form.init_image.trim().is_empty() { overrides.init_image = Some(form.init_image.clone()); any = true; }
+        if !form.ipa_ref.trim().is_empty() { overrides.ipa_ref = Some(form.ipa_ref.clone()); any = true; }
         if form.prefix != defaults.prefix { overrides.prefix = Some(form.prefix.clone()); any = true; }
         any.then_some(overrides)
     }

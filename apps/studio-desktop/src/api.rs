@@ -246,6 +246,15 @@ pub struct DanfangOverridesRequest {
     pub batch: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipa_on: Option<bool>,
+    /// 图生图的重绘幅度；后端 DanfangParams 早就有这个字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<f32>,
+    /// 图生图的底图（ComfyUI input 目录里的文件名）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_image: Option<String>,
+    /// IPAdapter 的参考图（ComfyUI input 目录里的文件名）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipa_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipa_weight: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
