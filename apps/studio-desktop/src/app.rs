@@ -439,6 +439,12 @@ pub struct StudioApp {
     canvas_textures: std::collections::HashMap<String, egui::TextureHandle>,
     /// 已经为画布请求过缩略图的 asset_id，避免重复请求。
     canvas_texture_requested: std::collections::HashSet<String>,
+    /// Core 那边对画布的摘要（模型看到的就是这几行字）。
+    canvas_digest: String,
+    /// 正在拉取模型列表。
+    model_discovering: bool,
+    /// 拉回来的模型名（点一下填进「模型名称」）。
+    discovered_models: Vec<String>,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -611,6 +617,9 @@ impl StudioApp {
         canvas_push_due: None,
         canvas_textures: Default::default(),
         canvas_texture_requested: Default::default(),
+        canvas_digest: String::new(),
+        model_discovering: false,
+        discovered_models: Vec::new(),
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -1084,6 +1093,29 @@ impl StudioApp {
                             }
                         }
                     }
+                }
+                if label == "discover_models" {
+                    self.model_discovering = false;
+                    if reply.http_status < 400 {
+                        let data = reply.body.get("data").cloned().unwrap_or(Value::Null);
+                        self.discovered_models = data
+                            .get("models")
+                            .and_then(Value::as_array)
+                            .map(|rows| {
+                                rows.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                }
+                if label == "canvas_digest" && reply.http_status < 400 {
+                    // digest 是纯文本（Core 那边刻意不带坐标），原样显示即可。
+                    let data = reply.body.get("data").cloned().unwrap_or(Value::Null);
+                    self.canvas_digest = match data {
+                        Value::String(text) => text,
+                        other => other.get("digest").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    };
                 }
                 if let Some(asset_id) = label.strip_prefix("canvas_texture:") {
                     // 画布的缩略图：解出来直接进画布缓存，不进图库。
@@ -2676,6 +2708,12 @@ impl StudioApp {
             "canvas_push",
             ApiCall::CanvasPush { session: "default".to_owned(), payload },
         );
+        // 推完之后顺手拉一次摘要：让用户看到「模型现在看到的是什么」。
+        self.queue(
+            Section::ComfyUi,
+            "canvas_digest",
+            ApiCall::CanvasDigest { session: "default".to_owned() },
+        );
     }
 
     fn place_recent_on_canvas(&mut self) {
@@ -3890,6 +3928,16 @@ impl StudioApp {
                             });
                         }
                     });
+                    // 「模型眼中的画布」——Core 的 digest 是纯文本，刻意不带坐标。
+                    // 显示它不是给用户看的（用户看得见画布），是让用户能判断
+                    // 「模型到底知不知道我摆了什么」。
+                    if !self.canvas_digest.is_empty() {
+                        ui.label(
+                            RichText::new(format!("模型看到：{}", self.canvas_digest))
+                                .size(10.0)
+                                .color(Color32::from_rgba_unmultiplied(130, 150, 175, 200)),
+                        );
+                    }
                     ui.add_space(4.0);
                     let available = ui.available_size();
                     let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
@@ -4512,6 +4560,34 @@ impl StudioApp {
                         [250.0, 26.0],
                         egui::TextEdit::singleline(&mut self.new_model_id).hint_text("模型名称"),
                     );
+                    // ★ 「拉取模型列表」：这是用户能不能用起来的关键一步。
+                    //   他填了服务地址和密钥，却不知道这家支持哪些模型名 ——
+                    //   让人手打模型名，等于让他在猜。
+                    if ui.add_enabled(!self.model_discovering, egui::Button::new(
+                        if self.model_discovering { "正在拉取…" } else { "拉取模型列表" },
+                    )).clicked()
+                    {
+                        self.model_discovering = true;
+                        let provider = if self.profile_draft.provider == "openai-compat" {
+                            None
+                        } else {
+                            Some(self.profile_draft.provider.clone())
+                        };
+                        let key = if self.provider_credential.is_empty() {
+                            None
+                        } else {
+                            Some(self.provider_credential.to_string())
+                        };
+                        self.queue(
+                            Section::Profiles,
+                            "discover_models",
+                            ApiCall::DiscoverModels {
+                                base_url: self.profile_draft.base_url.clone(),
+                                provider,
+                                api_key: key,
+                            },
+                        );
+                    }
                     if ui.button("添加模型行").clicked() && !self.new_model_id.trim().is_empty()
                     {
                         self.profile_draft
@@ -4521,6 +4597,42 @@ impl StudioApp {
                         self.new_model_id.clear();
                     }
                 });
+                // ★ 拉回来的模型名要**显示出来并且可点**。
+                //   上一版把结果存进 discovered_models 就完了 —— 存了不渲染等于没做，
+                //   用户点了按钮看到的是「什么也没发生」。
+                if !self.discovered_models.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("拉取到 {} 个模型，点一下加入渠道：", self.discovered_models.len()))
+                            .size(10.5)
+                            .color(FAINT),
+                    );
+                    let models = self.discovered_models.clone();
+                    let mut picked: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("discovered_models")
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for model in models {
+                                    let already = self.profile_draft.models.contains_key(&model);
+                                    let label = if already { format!("{model} ✓") } else { model.clone() };
+                                    if ui.small_button(label).clicked() && !already {
+                                        picked = Some(model);
+                                    }
+                                }
+                            });
+                        });
+                    if let Some(model) = picked {
+                        self.profile_draft.models.entry(model).or_default();
+                    }
+                    ui.label(
+                        RichText::new("拉不到时多半是：地址不通、密钥没权限，或这家中转站不提供 /v1/models。这时手填模型名即可。")
+                            .size(9.5)
+                            .color(FAINT),
+                    );
+                }
                 ui.add_space(10.0);
                 if !self.invalid_model_json.is_empty() {
                     ui.colored_label(ERR, "保存前请修正错误的 sizeTable 或 extraBody JSON。");

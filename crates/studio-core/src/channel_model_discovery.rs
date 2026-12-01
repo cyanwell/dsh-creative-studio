@@ -314,6 +314,54 @@ pub fn with_cached_channel_models(config: &ImageGenConfig, now: Instant) -> Mode
 /// 失败按成功一样的 TTL 缓存（remember(None) 保留旧值并续期）：
 /// 每次渲染都告诉用户「中转站离线」比只显示配置里的 id 更糟。
 /// baseURL 空着的那一行既不探测也不缓存 —— 用户之后把地址填上，下一帧就生效。
+/// 给「还没保存的草稿」拉一次模型列表 —— 服务端路由用的入口。
+///
+/// 与 `prime_channel_models` 的区别：那个写缓存（键是 base_url），这个**不写**。
+/// 理由：草稿的地址随时会被改，把草稿的结果灌进缓存，等于用一次试验污染了后续所有渲染。
+///
+/// `base_url` 为空时返回空列表，由调用方给用户一句「先填地址」。
+pub async fn discover_for_draft(
+    base_url: &str,
+    provider: Option<crate::Provider>,
+    api_key: Option<&str>,
+) -> Vec<String> {
+    let base = base_url.trim();
+    if base.is_empty() && provider.is_none() {
+        return Vec::new();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+    else {
+        return Vec::new();
+    };
+    // 造一份只用于这次请求的配置：不改全局，不落缓存。
+    let mut config = crate::image_gen_config::ImageGenConfig::default();
+    if !base.is_empty() {
+        config.openai_compat_base_url = base.to_owned();
+    }
+    match provider {
+        Some(provider) => discover_official_models(&client, provider, &config, api_key).await,
+        None => {
+            // ★ 直接调底层取数，不走 prime_channel_models。
+            //   那个函数会 remember() 写缓存 —— 而草稿的地址和密钥随时会改，
+            //   一次失败的试验会把错结论留在缓存里，影响之后所有渲染。
+            let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
+                return Vec::new();
+            };
+            test_route::fetch_openai_image_models(
+                &client,
+                Provider::OpenAiCompat,
+                &config,
+                Some(api_key),
+                CHANNEL_MODEL_DISCOVERY_TIMEOUT,
+            )
+            .await
+            .unwrap_or_default()
+        }
+    }
+}
+
 pub async fn prime_channel_models(
     client: &reqwest::Client,
     config: &ImageGenConfig,

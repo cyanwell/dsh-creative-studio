@@ -327,6 +327,10 @@ pub enum ApiCall {
     InspirationSearch { q: String, category: Option<String> },
     /// 把画布状态推给 Core（让模型知道画布上有什么）
     CanvasPush { session: String, payload: Value },
+    /// 拉 Core 那边的画布摘要 —— 这是「模型眼中的画布」
+    CanvasDigest { session: String },
+    /// 用还没保存的地址和密钥拉一次模型列表
+    DiscoverModels { base_url: String, provider: Option<String>, api_key: Option<String> },
     /// 从图库删除一张作品（可选同时删工作区本地文件由 Core 决定）
     DeleteAsset { job_id: String, asset_id: String },
     /// 切换某张作品的收藏
@@ -575,6 +579,22 @@ impl ApiClient {
             ),
             ApiCall::ComfyStatus => self.json(Method::GET, "/api/v1/comfyui/status", None, true),
         ApiCall::Inspiration => self.json(Method::GET, "/api/v1/agent/inspiration", None, true),
+        ApiCall::DiscoverModels { base_url, provider, api_key } => self.json(
+            Method::POST,
+            "/api/v1/models/discover",
+            Some(json!({
+                "baseUrl": base_url,
+                "provider": provider,
+                "apiKey": api_key,
+            })),
+            true,
+        ),
+        ApiCall::CanvasDigest { session } => self.json(
+            Method::GET,
+            &format!("/api/v1/agent/canvas/{}/digest", path_segment(&session)),
+            None,
+            true,
+        ),
         ApiCall::CanvasPush { session, payload } => self.json(
             Method::POST,
             &format!("/api/v1/canvas/{}/state", path_segment(&session)),

@@ -817,6 +817,67 @@ async fn gallery_page(
         .map_err(|error| map_gallery_error(error, id))
 }
 
+/// POST /api/v1/models/discover —— 用「还没保存」的地址和密钥拉一次模型列表。
+///
+/// 存在的理由很具体：用户填完服务地址和密钥后，**必须先知道这家支持哪些模型**，
+/// 才能填「图片模型」「模型名称」。让人手打模型名，等于让他在猜。
+///
+/// 刻意不要求渠道已经保存：草稿状态也要能试 —— 试通了才值得存。
+#[derive(Debug, serde::Deserialize)]
+// ★ 必须 rename_all：前端发的是 camelCase（baseUrl / apiKey），
+//   而 Rust 字段是 snake_case。少了这一行，serde 会把 baseUrl 当成未知字段安静丢掉，
+//   于是服务端「没收到地址」—— 报错信息看着像用户没填，其实是他填了但被吃了。
+#[serde(rename_all = "camelCase")]
+struct DiscoverModelsRequest {
+    /// 服务地址（openai 兼容中转站用）
+    #[serde(default)]
+    base_url: String,
+    /// 服务商 slug（官方渠道用，比如 openai / dashscope）
+    #[serde(default)]
+    provider: Option<String>,
+    /// 密钥。只在这一次请求里用到，不落盘。
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn discover_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<DiscoverModelsRequest>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let base = body.base_url.trim().to_owned();
+    let provider_slug = body.provider.as_deref().unwrap_or("").trim().to_owned();
+    if base.is_empty() && provider_slug.is_empty() {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "填了服务地址或选一个服务商，才知道去哪儿拉模型",
+            false,
+        ));
+    }
+    // ★ 网络出站放在 studio-core 里做：server 没有 reqwest 依赖，
+    //   而且「怎么问一家渠道要模型列表」本来就该和「怎么用它的模型」住在一起。
+    let provider = if provider_slug.is_empty() {
+        None
+    } else {
+        studio_api::Provider::from_slug(&provider_slug)
+    };
+    let key = body.api_key.as_deref().filter(|k| !k.trim().is_empty());
+    let models = studio_core::channel_model_discovery::discover_for_draft(&base, provider, key).await;
+    let ok = !models.is_empty();
+    Ok(success(
+        id,
+        serde_json::json!({
+            "models": models,
+            "discovered": ok,
+            // 拉不到时给一句能照着查的话，而不是一个空数组。
+            "reason": if ok { serde_json::Value::Null } else { serde_json::json!("没拉取到模型：检查地址是否能访问 /v1/models、密钥是否有权限；有些中转站不提供这个接口，需要手填模型名") },
+        }),
+    ))
+}
+
 /// GET /api/v1/agent/comfyui/status —— 丹房只读状态。
 ///
 /// 为什么需要包装而不是直接挂 `comfy_routes::status`：那一个挂在 `ComfyRouteState` 上，
@@ -1477,6 +1538,8 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
         // 灵感提示词库：模型手上常常只有「我想要某种感觉」，
         // 这里给它一条已经被验证过有效的完整提示词。
+        .route("/api/v1/models/discover", post(discover_models))
+        .route("/api/v1/agent/models/discover", post(discover_models))
         .route("/api/v1/agent/inspiration", get(inspiration_catalog))
         .route("/api/v1/agent/inspiration/search", get(inspiration_search))
         // 手动「另存到工作区」：agent 也该能用，否则它想帮用户存图就得绕一圈。
