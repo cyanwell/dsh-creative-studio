@@ -443,6 +443,9 @@ pub struct StudioApp {
     canvas_digest: String,
     /// 正在拉取模型列表。
     model_discovering: bool,
+    /// 图库的三维视图：相机 + 是否启用。
+    gallery_camera: crate::gallery3d::Camera,
+    gallery_3d: bool,
     /// 拉回来的模型名（点一下填进「模型名称」）。
     discovered_models: Vec<String>,
     /// 图库页：下一页游标；None 表示到底
@@ -619,6 +622,8 @@ impl StudioApp {
         canvas_texture_requested: Default::default(),
         canvas_digest: String::new(),
         model_discovering: false,
+        gallery_camera: Default::default(),
+        gallery_3d: false,
         discovered_models: Vec::new(),
             image_count: 1,
             gallery_next_cursor: None,
@@ -2176,6 +2181,13 @@ impl StudioApp {
                         self.gallery_page_cursor = None;
                         self.queue_gallery_page();
                     }
+                    // 二维 / 三维 切换
+                    if ui
+                        .selectable_label(self.gallery_3d, RichText::new("三维").size(11.0))
+                        .clicked()
+                    {
+                        self.gallery_3d = !self.gallery_3d;
+                    }
                     let shown = self.gallery_total.max(self.gallery_items.len());
                     ui.label(RichText::new(format!("共 {shown} 件")).size(11.0).color(FAINT));
                     // 批量工具：只在真有勾选时出现，平时不占地方。
@@ -2247,6 +2259,12 @@ impl StudioApp {
                     ui.label(RichText::new(label).size(12.5).color(FAINT));
                 });
                 ui.add_space(60.0);
+                return;
+            }
+            // 三维视图走另一条路：它不需要分页网格，也不需要右侧详情栏。
+            if self.gallery_3d {
+                self.draw_gallery_3d(ui);
+                self.draw_gallery_fullscreen(ui.ctx());
                 return;
             }
             // 作品卡片网格：图 + 模型名 + 提示词摘要 + 尺寸·时间 + 收藏。
@@ -2494,6 +2512,82 @@ impl StudioApp {
             self.preview_zoom = 1.0;
             self.preview_pan = egui::Vec2::ZERO;
         }
+    }
+
+    /// 三维图库：作品排成一面微弧的墙，可以绕行、推拉。
+    ///
+    /// 这是「同一批数据、另一种看法」——不是替换二维网格，是给它一个兄弟。
+    /// 二维适合「找某一张」，三维适合「感受这一批」。
+    fn draw_gallery_3d(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_size();
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(available.x, available.y.max(360.0)),
+            egui::Sense::click_and_drag(),
+        );
+        // 交互：拖拽绕行、滚轮推拉。
+        if response.dragged() {
+            self.gallery_camera.orbit(response.drag_delta());
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                self.gallery_camera.dolly(scroll);
+            }
+        }
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(8, 10, 15, 255));
+        let count = self.gallery_items.len();
+        if count == 0 {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "还没有作品", egui::FontId::proportional(13.0), FAINT);
+            return;
+        }
+        // 布局：微弧墙，每行 5 张。
+        let columns = 5.min(count);
+        let tiles = crate::gallery3d::layout_arc(count, columns, 300.0, 220.0, 30.0);
+        // 画家算法：远的先画，近的后画盖住它。
+        let mut order: Vec<usize> = (0..tiles.len()).collect();
+        order.sort_by(|&a, &b| {
+            tiles[b]
+                .depth(&self.gallery_camera)
+                .partial_cmp(&tiles[a].depth(&self.gallery_camera))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let painter = ui.painter().with_clip_rect(rect);
+        for index in order {
+            let Some(quad) = tiles[index].screen_quad(&self.gallery_camera, rect) else {
+                continue;
+            };
+            let selected = index == self.gallery_selected;
+            // 没纹理时画一个占位四边形，让布局可见。
+            match self.gallery_items.get(index).and_then(|e| e.texture.clone()) {
+                Some(texture) => {
+                    painter.add(egui::Shape::mesh(quad_mesh(texture.id(), quad)));
+                }
+                None => {
+                    painter.add(egui::Shape::mesh(quad_mesh_solid(quad, Color32::from_rgba_unmultiplied(30, 36, 48, 230))));
+                }
+            }
+            // 边框
+            for pair in [(0usize, 1usize), (1, 3), (3, 2), (2, 0)] {
+                painter.line_segment(
+                    [quad[pair.0], quad[pair.1]],
+                    Stroke::new(
+                        if selected { 2.0 } else { 1.0 },
+                        if selected {
+                            Color32::from_rgb(63, 130, 240)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                        },
+                    ),
+                );
+            }
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 16.0, rect.top() + 14.0),
+            egui::Align2::LEFT_TOP,
+            format!("拖拽绕行 · 滚轮推拉 · {} 件", count),
+            egui::FontId::proportional(10.5),
+            Color32::from_rgba_unmultiplied(150, 160, 175, 200),
+        );
     }
 
     /// 图库右侧详情：大图 + 元信息 + 操作。
@@ -3091,6 +3185,13 @@ impl StudioApp {
             //   参考实现的文生图同样支持最多 5 张参考图（它叫「垫图」），
             //   而我们把参考图只放在编辑模式下 —— 用户想「按这张的风格画」时无路可走。
             self.draw_reference_picker(ui);
+            if !self.edit_files.is_empty() {
+                ui.label(
+                    RichText::new("带上参考图后会按「编辑」请求发送 —— 生成接口本身不接受参考图。")
+                        .size(10.0)
+                        .color(WARN),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_enabled(caps.gif_support, egui::Checkbox::new(&mut self.gif_mode, "生成 GIF 动图"));
@@ -3110,6 +3211,28 @@ impl StudioApp {
                     // 对比模式下点的是同一个按钮，但发的是「多个模型各一次」。
                     if self.compare_mode && self.compare_targets.len() >= 2 {
                         self.launch_compare();
+                        return;
+                    }
+                    // ★ 选了参考图就必须走「编辑」请求。
+                    //   原来这里无视 edit_files 直接发 Generate —— 图被静默丢掉，
+                    //   用户选中、点生成、然后发现「按这张的风格画」根本没生效。
+                    //   生成接口本身不带参考图字段（后端适配器只认 ImageEditRequest），
+                    //   所以这里改走编辑路径，而不是硬塞一个后端不认识的字段。
+                    if !self.edit_files.is_empty() {
+                        let metadata = ImageEditMetadata {
+                            profile_id: self.selected_profile_id.clone(),
+                            model: nonempty(&model),
+                            prompt: self.image_prompt.clone(),
+                            size: Some(self.current_size(&profile, &model)),
+                            quality: self.selected_quality(&profile, &model, &caps),
+                            output_format: self.selected_output_format(&profile, &model, &caps),
+                            extra_body: caps.extra_body,
+                        };
+                        self.queue(
+                            Section::CloudImage,
+                            "image_edit",
+                            ApiCall::EditImage { metadata, files: self.edit_files.clone() },
+                        );
                         return;
                     }
                     let size = self.current_size(&profile, &model);
@@ -5318,6 +5441,34 @@ fn canvas_content_rect(doc: &crate::canvas::CanvasDoc) -> Option<egui::Rect> {
     let mut iter = doc.items.iter();
     let first = iter.next()?.rect();
     Some(iter.fold(first, |acc, item| acc.union(item.rect())))
+}
+
+/// 把纹理贴到任意四边形（三维投影后的四个角）。
+fn quad_mesh(texture: egui::TextureId, q: [egui::Pos2; 4]) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    mesh.texture_id = texture;
+    let uvs = [
+        egui::pos2(0.0, 0.0),
+        egui::pos2(1.0, 0.0),
+        egui::pos2(0.0, 1.0),
+        egui::pos2(1.0, 1.0),
+    ];
+    for (corner, uv) in q.iter().zip(uvs) {
+        mesh.vertices.push(egui::epaint::Vertex { pos: *corner, uv, color: Color32::WHITE });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    mesh
+}
+
+fn quad_mesh_solid(q: [egui::Pos2; 4], color: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for corner in q {
+        mesh.colored_vertex(corner, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    mesh
 }
 
 fn media_type_label(media_type: &str) -> &'static str {

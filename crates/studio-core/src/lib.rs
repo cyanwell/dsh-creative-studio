@@ -26,12 +26,14 @@ pub mod zip_bundle;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use image::AnimationDecoder;
+use retry::{RetryDecision, RetryPolicy};
 use keyring::{Entry, Error as KeyringError};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use studio_api::{
     ApiError, ApiErrorCode, ArtifactRef, CapabilitiesResponse, CapabilityStatus, CompatEditFormat,
     HealthResponse, ImageEditRequest, ImageGenerateRequest, ImageInput, JobReceipt, JobState,
@@ -1382,12 +1384,17 @@ impl StudioCore {
         if request.prompt.trim().is_empty() {
             return Err(ApiError::invalid("prompt must not be empty"));
         }
-        let context =
-            self.image_provider_context(&request.profile_id, request.model.as_deref(), false)?;
-        if context.provider.uses_openai_images() {
-            return self.generate_openai_image_with(request, &context).await;
-        }
-        image_adapters::generate(context.provider, request, &context).await
+        // 重试包在**分派之外**：适配器拿不到重试这件事，也就不可能各改一套。
+        // 闭包里重新解析 provider 上下文，等价于「每次都重新构造请求」（见 with_image_retry）。
+        with_image_retry(request.request_id.unwrap_or_else(Uuid::new_v4), || async {
+            let context =
+                self.image_provider_context(&request.profile_id, request.model.as_deref(), false)?;
+            if context.provider.uses_openai_images() {
+                return self.generate_openai_image_with(request, &context).await;
+            }
+            image_adapters::generate(context.provider, request, &context).await
+        })
+        .await
     }
 
     async fn generate_openai_image_with(
@@ -1477,12 +1484,16 @@ impl StudioCore {
         // 会先得到一句能照着改的话，而不是先被「凭据未配置」挡住。
         let provider = self.profile_provider(&metadata.profile_id)?;
         Self::validate_reference_count(provider, request.images.len())?;
-        let context =
-            self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
-        if context.provider.uses_openai_images() {
-            return self.edit_openai_image_with(request, &context).await;
-        }
-        image_adapters::edit(context.provider, request, &context).await
+        // 与 generate 对称：本地校验只做一次，出网的整段（含取凭据、组 multipart）可重试。
+        with_image_retry(metadata.request_id.unwrap_or_else(Uuid::new_v4), || async {
+            let context =
+                self.image_provider_context(&metadata.profile_id, metadata.model.as_deref(), true)?;
+            if context.provider.uses_openai_images() {
+                return self.edit_openai_image_with(request, &context).await;
+            }
+            image_adapters::edit(context.provider, request, &context).await
+        })
+        .await
     }
 
     /// 编辑请求里**与 provider 无关**的公共校验：不带 GIF、至少一张、体积与像素。
@@ -1922,6 +1933,77 @@ fn provider_unreachable() -> ApiError {
 ///
 /// 超时由调用方按通道给（云端 150s / 订阅 300s / ComfyUI 300s 起），
 /// 不再是一个写死的 180s —— 那个数字既不是 DSH 的看门狗，也不是任何一家的真实上限。
+/// 单次出站请求的重试策略：3 次、500ms 起、封顶 8s、抖动 20%。
+///
+/// 做成函数而不是常量，是为了让「急成什么样算失败」集中在一个地方 ——
+/// 三档超时（云端 150s / 订阅 300s / ComfyUI 300s）全部远大于这里的 4.5s 总等待，
+/// 所以加这层重试不会把「本来就是慢通道」的请求拖成超时，它只在**明确失败**之后生效。
+fn image_retry_policy() -> RetryPolicy {
+    RetryPolicy::default()
+}
+
+/// 重试的 seed：请求 id 与尝试序号混在一起。
+///
+/// 为什么不用系统时钟：同一个请求重跑两次会得到**同样的退避序列**，
+/// 排查「为什么这次等了 612ms」时可以直接复算；不同请求之间又因为 id 不同而错开，
+/// 不会出现「一批任务卡着同一秒一起重试」的尖峰 —— 那正是抖动要解决的问题。
+fn retry_seed(request_id: Uuid, attempt: u32) -> u64 {
+    let mut seed = attempt as u64;
+    for byte in request_id.as_bytes() {
+        seed = (seed << 8) ^ u64::from(*byte);
+    }
+    seed
+}
+
+/// 发请求，失败可重试就退避后再来。
+///
+/// ★ 为什么包在这一层（generate / edit 的分派入口），而不是改适配器：
+///   1. 适配器有七家，逐个改就是七份一样的循环，将来加一家必然漏掉；
+///   2. 可重试语义本来就只有一处来源 —— 适配器回给我们的 `ApiError.retryable`
+///      （429 / 5xx 在 lib.rs 统一判，网络失败由 provider_unreachable 标）。
+///      重试层只认这个标志，不需要、也不该去猜 HTTP 状态码。
+///   3. 一次尝试 = **一整个**请求，包括「取凭据 → 发请求 → 读回图片」。
+///      只重发 HTTP 那一下是不够的：图床拉取失败、响应读一半断开，同样值得重来。
+///
+/// ★ 每次尝试都重新走 `attempt` 闭包。闭包内部第一次做的事就是
+///   `image_provider_context`（重新查库取凭据）和重新构造请求体，
+///   所以不会出现「复用已经消费掉的 body」这种问题 —— 这条是必须的，
+///   reqwest 的 body 是一次性的。
+async fn with_image_retry<F, Fut>(request_id: Uuid, attempt: F) -> Result<GeneratedImage, ApiError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<GeneratedImage, ApiError>>,
+{
+    let policy = image_retry_policy();
+    let mut attempt_index: u32 = 0;
+    loop {
+        match attempt().await {
+            Ok(image) => return Ok(image),
+            Err(error) => {
+                let seed = retry_seed(request_id, attempt_index);
+                match policy.decide(attempt_index, error.retryable, seed) {
+                    RetryDecision::RetryAfter(delay) => {
+                        // 只记一行：重试期间界面上还显示「运行中」，静默重试会让一次几十秒的
+                        // 等待看起来像卡死。把第几次、为什么、等多久写进日志，事后能对上。
+                        eprintln!(
+                            "[image-retry] request={request_id} attempt={} code={:?} wait={}ms: {}",
+                            attempt_index + 1,
+                            error.code,
+                            delay.as_millis(),
+                            error.message
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt_index += 1;
+                    }
+                    // 不可重试，或者次数用完了：把**最后一次**的错误原样交上去。
+                    // 不做包装 —— 上层与用户看到的错误形态必须和接重试之前一模一样。
+                    RetryDecision::GiveUp => return Err(error),
+                }
+            }
+        }
+    }
+}
+
 fn image_http_client(timeout_ms: u64) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
@@ -2677,6 +2759,60 @@ mod tests {
         (format!("http://{address}/v1"), task)
     }
 
+    /// 服务端**主动闭嘴**的连接：接受后立刻关闭，不写一个字节。
+    ///
+    /// 用途：reqwest 会把它判成连接层错误（而不是某个状态码），
+    /// 正好用来测「网络抖动也会走 provider_unreachable → 可重试」这条路。
+    fn spawn_silent_provider() -> (String, JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                seen.push(read_http_request(&mut stream));
+                // 已经读到完整请求再 drop：这样每次尝试确实是「发出去了才失败」。
+                drop(stream);
+                if seen.len() >= 4 {
+                    // 远超重试上限（1 + 3 次）之后就没必要再接了。
+                    break;
+                }
+            }
+            seen
+        });
+        (format!("http://{address}/v1"), task)
+    }
+
+    /// 只数「收到几个请求」的 mock：所有连接都回 200，便于证明「一次就成，不该重试」。
+    fn spawn_counting_provider(response_body: Vec<u8>) -> (String, JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = std::thread::spawn(move || {
+            let mut count = 0;
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                read_http_request(&mut stream);
+                count += 1;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response_body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(&response_body);
+                let _ = stream.flush();
+                if count >= 4 {
+                    break;
+                }
+            }
+            count
+        });
+        (format!("http://{address}/v1"), task)
+    }
+
     fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
         let mut request = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -3308,6 +3444,126 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ApiErrorCode::UnsupportedCapability);
         assert!(error.message.contains("seedream"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ── 重试：可重试的会重来，不可重试的立刻放弃 ──────────────────────────
+
+    #[test]
+    fn retry_seed_is_reproducible_and_spreads_across_attempts_and_requests() {
+        let a = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let b = Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+        // 同一请求、同一尝试 → 同一个 seed：退避时间可复算。
+        assert_eq!(retry_seed(a, 1), retry_seed(a, 1));
+        // 不同尝试、不同请求 → 不同 seed：不然抖动不会生效。
+        assert_ne!(retry_seed(a, 0), retry_seed(a, 1));
+        assert_ne!(retry_seed(a, 1), retry_seed(b, 1));
+    }
+
+    /// 500 是可重试的：客户端应当在拿到 500 之后再试一次，第二次成功就整体成功。
+    ///
+    /// 这条锁的是「适配器已经有 retryable 语义，却没人用它」——
+    /// 接之前的表现是：上游抖一下，用户直接看到失败，得自己点重试。
+    #[tokio::test]
+    async fn retryable_failure_is_retried_and_can_succeed_on_the_second_try() {
+        let (base_url, _server) = spawn_provider_sequence(vec![
+            (500, b"upstream boom".to_vec()),
+            (200, response_image(&png_bytes())),
+        ]);
+        let (core, dir) = open_mock_core(base_url);
+        let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        let image = core
+            .generate_image_once(&request)
+            .await
+            .expect("第二次应当成功，而不是把第一次的 500 直接抛出来");
+        assert_eq!(image.0, png_bytes(), "拿回来的应当是第二次那份");
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 429 同样是可重试的，且重试用尽后必须把**最后一次**的错误原样交出。
+    ///
+    /// 同时核对次数：1 次首发 + 3 次重试 = 4 次请求。少了说明没接上，
+    /// 多了说明 max_retries 没生效 —— 对限流的上游多打一次都是一次攻击。
+    #[tokio::test]
+    async fn retryable_failure_stops_after_the_budget_and_keeps_its_error() {
+        let (base_url, server) = spawn_provider_sequence(vec![
+            (429, b"{}".to_vec()),
+            (429, b"{}".to_vec()),
+            (429, b"{}".to_vec()),
+            (429, b"{}".to_vec()),
+        ]);
+        let (core, dir) = open_mock_core(base_url);
+        let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        let error = core.generate_image_once(&request).await.unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::RateLimited);
+        assert!(error.retryable, "抛出去的错误仍要如实标可重试");
+        let seen = server.join().unwrap();
+        let posts = seen
+            .windows(b"POST /v1/images/generations".len())
+            .filter(|window| *window == b"POST /v1/images/generations")
+            .count();
+        assert_eq!(posts, 4, "应当是 1 次首发 + 3 次重试，实际 {posts} 次");
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 400 不可重试：只发一次，立刻失败。
+    ///
+    /// 这条与上一条是一对 —— 只测「会重试」是不够的，
+    /// 还得证明「不该重试的确实没有重试」，否则把 401 / 400 也重试三遍照样能过测试，
+    /// 而用户要为此白白多等一个退避周期。
+    #[tokio::test]
+    async fn non_retryable_failure_fails_immediately_without_retrying() {
+        let (base_url, server) = spawn_provider(400, b"{\"error\":\"bad prompt\"}".to_vec());
+        let (core, dir) = open_mock_core(base_url);
+        let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        let started = std::time::Instant::now();
+        let error = core.generate_image_once(&request).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.code, ApiErrorCode::UpstreamError);
+        assert!(!error.retryable);
+        // 首发之后就要立刻退回来：连第一个退避窗口（500ms 起步）都不该等。
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "不可重试的错误不该等退避，实际等了 {elapsed:?}"
+        );
+        let _ = server.join().unwrap();
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 网络层失败（连上了但没拿到任何响应）也是可重试的。
+    ///
+    /// 这是另一条产生 retryable 的路径：不走 HTTP 状态码，走 provider_unreachable。
+    /// 只测状态码那条，会漏掉「服务端挂掉 / 连接被掐」这个最常见的抖动。
+    #[tokio::test]
+    async fn network_failure_is_retried_before_giving_up() {
+        let (base_url, server) = spawn_silent_provider();
+        let (core, dir) = open_mock_core(base_url);
+        let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        let error = core.generate_image_once(&request).await.unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::ServiceUnavailable);
+        assert!(error.retryable);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 4, "网络失败也应走满 1+3 次，实际 {} 次", seen.len());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 一次就成的不许多发：成功的路径上没有退避、没有第二次请求。
+    #[tokio::test]
+    async fn successful_generation_sends_exactly_one_request_and_does_not_sleep() {
+        let (base_url, server) = spawn_counting_provider(response_image(&png_bytes()));
+        let (core, dir) = open_mock_core(base_url);
+        let request = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        let started = std::time::Instant::now();
+        let image = core.generate_image_once(&request).await.expect("应当成功");
+        assert_eq!(image.0, png_bytes());
+        assert!(started.elapsed() < Duration::from_millis(400), "成功路径上不该有等待");
+        let count = server.join().unwrap();
+        assert_eq!(count, 1, "成功只需一次请求，实际 {count} 次");
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod canvas;
+mod gallery3d;
 mod theme;
 #[cfg(test)]
 mod tests;

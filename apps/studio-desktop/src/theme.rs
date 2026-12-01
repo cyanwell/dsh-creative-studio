@@ -878,6 +878,48 @@ pub fn paint_top_light(painter: &egui::Painter, rect: egui::Rect, _radius: u8, s
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// 玻璃的**边缘折射**：内侧一圈比外沿更亮的窄带。
+///
+/// 真实玻璃的边缘会把背后的光弯折进来，表现为「外沿暗、内侧亮」的一条细带。
+/// 少了它，圆角矩形看起来只是「一块半透明颜色」，加上之后才会读成「一片玻璃」。
+///
+/// 做法：用四条内缩 1px 的细矩形画最外圈，再往里一层减弱 —— 比画一整圈描边更像折射，
+/// 因为折射是**渐变**，不是一条硬线。
+pub fn paint_edge_refraction(painter: &egui::Painter, rect: Rect, radius: u8, strength: f32) {
+    let alpha = (strength * 26.0).clamp(0.0, 255.0);
+    if alpha < 1.0 {
+        return;
+    }
+    // 外沿：稍亮
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, alpha as u8)),
+        egui::StrokeKind::Inside,
+    );
+    // 内侧再收 1px，减半 —— 形成两档，读起来是渐变而不是硬边。
+    painter.rect_stroke(
+        rect.shrink(1.0),
+        CornerRadius::same(radius.saturating_sub(1)),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 0.45) as u8)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// 悬停抬升：返回该用的阴影，调用方直接喂给 `epaint::Shadow`。
+///
+/// ★ 为什么抬升只改阴影、不改位置：卡片一动，里面的**文字会跟着抖**，
+///   而文字抖动会让整块界面显得廉价。阴影加深已经足够传达「浮起来了」。
+pub fn hover_shadow(hover: f32) -> egui::epaint::Shadow {
+    let h = hover.clamp(0.0, 1.0);
+    egui::epaint::Shadow {
+        offset: [0, (10.0 + 6.0 * h) as i8],
+        blur: (32.0 + 16.0 * h) as u8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(4, 9, 22, (150.0 + 55.0 * h) as u8),
+    }
+}
+
 pub fn entry_card(ui: &mut egui::Ui, index: usize, title: &str, subtitle: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(210.0, 112.0), egui::Sense::click());
     let hovered = response.hovered();
@@ -915,12 +957,9 @@ pub fn entry_card(ui: &mut egui::Ui, index: usize, title: &str, subtitle: &str) 
     paint_top_light(painter, body, RADIUS_CARD, 1.0);
     // 描边分两层：外面一层暗（把卡片从背景里「切」出来），里面一层亮（玻璃边缘受光）。
     painter.rect_stroke(body, radius, Stroke::new(1.0, EDGE), egui::StrokeKind::Inside);
-    painter.rect_stroke(
-        body.shrink(0.5),
-        egui::CornerRadius::same(RADIUS_CARD.saturating_sub(1)),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
-        egui::StrokeKind::Inside,
-    );
+    // 边缘折射：玻璃的「厚度」来自这一圈，而不是描边本身。
+    // 悬停时折射线更强 —— 光弯得更厉害，说明它离你更近。
+    paint_edge_refraction(painter, body, RADIUS_CARD, 0.55 + 0.45 * hover);
     // 镜面高光跟随指针（规范第 4 件）：只给当前悬停的这张卡画
     if hover > 0.05 {
         if let Some(pointer) = ui.ctx().pointer_hover_pos() {
