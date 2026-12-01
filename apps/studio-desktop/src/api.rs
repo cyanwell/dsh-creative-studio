@@ -312,6 +312,10 @@ pub enum ApiCall {
         /// 按模型/工作流精确筛选（丹房的工作流 id 就在 model 字段里）
         model: Option<String>,
     },
+    /// 内置灵感提示词库（541 条，打包在 Core 里）
+    Inspiration,
+    /// 在灵感库里搜可复用提示词
+    InspirationSearch { q: String, category: Option<String> },
     /// 切换某张作品的收藏
     GalleryFavorite { asset_id: String },
     /// 网格缩略图；`edge` 决定 Core 输出的边长（默认 320）。
@@ -557,6 +561,31 @@ impl ApiClient {
                 true,
             ),
             ApiCall::ComfyStatus => self.json(Method::GET, "/api/v1/comfyui/status", None, true),
+        ApiCall::Inspiration => self.json(Method::GET, "/api/v1/agent/inspiration", None, true),
+        ApiCall::InspirationSearch { q, category } => {
+            let mut url = String::from("/api/v1/agent/inspiration/search");
+            let mut first = true;
+            for (key, value) in [("q", Some(q.as_str())), ("category", category.as_deref())] {
+                if let Some(value) = value.filter(|v| !v.is_empty()) {
+                    url.push(if first { '?' } else { '&' });
+                    first = false;
+                    url.push_str(key);
+                    url.push('=');
+                    // 极简百分号编码：只处理会破坏查询串的字符。
+                    for ch in value.chars() {
+                        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+                            url.push(ch);
+                        } else {
+                            let mut buf = [0u8; 4];
+                            for byte in ch.encode_utf8(&mut buf).bytes() {
+                                url.push_str(&format!("%{byte:02X}"));
+                            }
+                        }
+                    }
+                }
+            }
+            self.json(Method::GET, &url, None, true)
+        }
             // 服务端路由与 ApiCall 变体都已在，只是这里漏了这一臂 —— 漏了整包编译不过（E0004）。
             ApiCall::ComfyOptions => self.json(Method::GET, "/api/v1/comfyui/options", None, true),
             ApiCall::ComfyAction { action } => self.json(

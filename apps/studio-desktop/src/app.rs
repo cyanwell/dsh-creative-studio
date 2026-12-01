@@ -362,6 +362,9 @@ pub struct StudioApp {
     generated_assets: Vec<GeneratedAsset>,
     gallery_items: Vec<GalleryEntry>,
     gallery_selected: usize,
+    /// 多选集合（批量下载/批量收藏用）。与 gallery_selected（右侧预览的单张）并存：
+    /// 单选决定「看哪张」，多选决定「对哪些动手」。
+    gallery_checked: std::collections::BTreeSet<String>,
     gallery_loading: bool,
     gallery_thumbnail_requested: HashSet<String>,
     /// 已请求过原图预览的作品 key（避免切来切去反复冷加载）
@@ -383,6 +386,14 @@ pub struct StudioApp {
     gallery_model_filter: Option<String>,
     /// 从当前已加载的列表里归纳出可选的分类（模型名 → 数量），随分页数据自动更新。
     gallery_model_facets: Vec<(String, usize)>,
+    /// 灵感库：541 条内置提示词。
+    /// 后端的 `inspiration_catalog` 早就能用，但前端一直没接 ——
+    /// 数据做完了却没端上来，等于白做。
+    inspiration_cases: Vec<InspirationCase>,
+    inspiration_categories: Vec<String>,
+    inspiration_query: String,
+    inspiration_category: Option<String>,
+    inspiration_loaded: bool,
     /// 预览图的缩放与平移。
     ///
     /// 参考实现这块有「适应窗口 / 放大 / 缩小 / 全屏」，我们原来只有「按容器自适应」——
@@ -536,6 +547,7 @@ impl StudioApp {
             generated_assets: Vec::new(),
             gallery_items: Vec::new(),
             gallery_selected: 0,
+        gallery_checked: Default::default(),
             gallery_loading: false,
             gallery_thumbnail_requested: HashSet::new(),
             gallery_preview_requested: HashSet::new(),
@@ -545,6 +557,11 @@ impl StudioApp {
             gallery_favorite_only: false,
         gallery_model_filter: None,
         gallery_model_facets: Vec::new(),
+        inspiration_cases: Vec::new(),
+        inspiration_categories: Vec::new(),
+        inspiration_query: String::new(),
+        inspiration_category: None,
+        inspiration_loaded: false,
         preview_zoom: 1.0,
         preview_pan: egui::Vec2::ZERO,
             image_count: 1,
@@ -1238,6 +1255,13 @@ impl StudioApp {
                     } else {
                         self.core_state = "Core 在线 · 就绪状态未知".to_owned();
                         self.core_tone = WARN;
+                    }
+                }
+                if label.starts_with("inspiration") && reply.http_status < 400 {
+                    if let Some((cases, categories)) = decode_inspiration(&reply.body) {
+                        self.inspiration_categories = categories;
+                        self.inspiration_cases = cases;
+                        self.inspiration_loaded = true;
                     }
                 }
                 if label == "profiles" && reply.http_status < 400 {
@@ -2055,6 +2079,26 @@ impl StudioApp {
                     }
                     let shown = self.gallery_total.max(self.gallery_items.len());
                     ui.label(RichText::new(format!("共 {shown} 件")).size(11.0).color(FAINT));
+                    // 批量工具：只在真有勾选时出现，平时不占地方。
+                    if !self.gallery_checked.is_empty() {
+                        let n = self.gallery_checked.len();
+                        if ui.button(format!("打包下载 {n}")).clicked() {
+                            if let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name("studio-bundle.zip")
+                                .save_file()
+                            {
+                                let ids: Vec<String> = self.gallery_checked.iter().cloned().collect();
+                                self.queue(Section::Gallery, "gallery_zip", ApiCall::GalleryZip { asset_ids: ids, destination: dest });
+                            }
+                        }
+                        if ui.button("清空选择").clicked() {
+                            self.gallery_checked.clear();
+                        }
+                    } else if !self.gallery_items.is_empty() {
+                        if ui.button("全选").clicked() {
+                            self.gallery_checked = self.gallery_items.iter().map(|entry| entry.item.asset_id.clone()).collect();
+                        }
+                    }
                 });
             });
             // 第三行：按模型/工作流分类 —— 「继承丹房分类」就长在这里。
@@ -2113,6 +2157,7 @@ impl StudioApp {
             let text_h = 64.0f32;
             let mut chosen = None;
             let mut favorite_target = None;
+            let mut checked_toggle: Option<String> = None;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // ★ 宽度必须在 ScrollArea 内部取：外面取到的是滚动条之前的宽度，
                 // 按那个算列数会多排一列，最后一张被挤出右边界。
@@ -2194,6 +2239,26 @@ impl StudioApp {
                                 _ => gallery_created_at(&item.created_at),
                             };
                             painter.text(egui::pos2(text_left, ty), egui::Align2::LEFT_TOP, size_label, egui::FontId::proportional(10.5), FAINT);
+                            // 多选框：左上角。收藏在右上，勾选在左上 —— 两个角互不打架，
+                            // 也让「看这张」和「对这张动手」在位置上区分开。
+                            let asset_id = self.gallery_items[i].item.asset_id.to_string();
+                            let checked = self.gallery_checked.contains(&asset_id);
+                            if checked || hover > 0.05 {
+                                let box_center = egui::pos2(rect.left() + 15.0, rect.top() + 15.0);
+                                let box_rect = egui::Rect::from_center_size(box_center, Vec2::splat(16.0));
+                                painter.rect_filled(box_rect, egui::CornerRadius::same(4), if checked { ACCENT } else { Color32::from_rgba_unmultiplied(12, 16, 26, (200.0 * hover) as u8) });
+                                painter.rect_stroke(box_rect, egui::CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * if checked { 1.0 } else { hover }) as u8)), egui::StrokeKind::Inside);
+                                if checked {
+                                    // 一个简单的对勾，两点折线。
+                                    let c = box_center;
+                                    painter.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)], Stroke::new(1.8, Color32::WHITE));
+                                    painter.line_segment([egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.0, c.y - 3.0)], Stroke::new(1.8, Color32::WHITE));
+                                }
+                                let hit = egui::Rect::from_center_size(box_center, Vec2::splat(24.0));
+                                if hover > 0.2 && ui.ctx().pointer_hover_pos().is_some_and(|p| hit.contains(p)) && ui.input(|i| i.pointer.primary_clicked()) {
+                                    checked_toggle = Some(asset_id.clone());
+                                }
+                            }
                             // 收藏角标：右上角一颗星，悬停才浮出未收藏的那颗
                             let favorite = self.gallery_items[i].item.favorite;
                             if favorite || hover > 0.05 {
@@ -2234,6 +2299,11 @@ impl StudioApp {
             });
             if let Some(target) = favorite_target {
                 self.queue(Section::Gallery, "gallery_favorite", ApiCall::GalleryFavorite { asset_id: target });
+            }
+            if let Some(asset_id) = checked_toggle {
+                if !self.gallery_checked.remove(&asset_id) {
+                    self.gallery_checked.insert(asset_id);
+                }
             }
             if let Some(index) = chosen {
                 if index != self.gallery_selected {
@@ -2875,10 +2945,127 @@ impl StudioApp {
         }
     }
 
+    /// 灵感素材：541 条内置提示词。
+    ///
+    /// 参考实现把它放在顶部独立页签。这里放在提示词工坊里 ——
+    /// 它们是同一件事的两个来源（自己的词库 / 公开案例），分开两页反而要来回跳。
+    fn draw_inspiration(&mut self, ui: &mut egui::Ui) {
+        theme::glass_card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("灵感素材").strong().color(ACCENT));
+                ui.label(
+                    RichText::new(format!("{} 条公开案例", self.inspiration_cases.len()))
+                        .size(10.5)
+                        .color(FAINT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("加载").clicked() {
+                        self.queue(Section::PromptWorkbench, "inspiration_catalog", ApiCall::Inspiration);
+                    }
+                });
+            });
+            if !self.inspiration_loaded {
+                ui.label(
+                    RichText::new("点「加载」拉取内置提示词库（541 条，含分类与风格标签）。")
+                        .size(11.0)
+                        .color(FAINT),
+                );
+                return;
+            }
+            ui.add_space(6.0);
+            // 搜索 + 分类
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 20.0).max(180.0);
+                let resp = theme::glass_sunken()
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            Vec2::new(width, 24.0),
+                            egui::TextEdit::singleline(&mut self.inspiration_query)
+                                .hint_text("搜标题或提示词")
+                                .background_color(Color32::TRANSPARENT)
+                                .text_color(TEXT)
+                                .frame(false),
+                        )
+                    })
+                    .inner;
+                if resp.changed() || resp.lost_focus() {
+                    let q = self.inspiration_query.clone();
+                    self.queue(
+                        Section::PromptWorkbench,
+                        "inspiration_search",
+                        ApiCall::InspirationSearch { q, category: self.inspiration_category.clone() },
+                    );
+                }
+            });
+            if !self.inspiration_categories.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut pick: Option<Option<String>> = None;
+                    let all = self.inspiration_category.is_none();
+                    if ui.selectable_label(all, RichText::new("全部").size(11.0)).clicked() && !all {
+                        pick = Some(None);
+                    }
+                    for cat in self.inspiration_categories.clone() {
+                        let active = self.inspiration_category.as_deref() == Some(cat.as_str());
+                        if ui.selectable_label(active, RichText::new(&cat).size(11.0)).clicked() && !active {
+                            pick = Some(Some(cat));
+                        }
+                    }
+                    if let Some(next) = pick {
+                        self.inspiration_category = next.clone();
+                        let q = self.inspiration_query.clone();
+                        self.queue(
+                            Section::PromptWorkbench,
+                            "inspiration_search",
+                            ApiCall::InspirationSearch { q, category: next },
+                        );
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            // 案例列表：标题 + 分类 + 「用这条」和「复制」
+            let cases: Vec<_> = self.inspiration_cases.iter().take(40).cloned().collect();
+            let mut use_prompt: Option<String> = None;
+            let mut copy_prompt: Option<String> = None;
+            egui::ScrollArea::vertical().id_salt("inspiration_list").max_height(260.0).show(ui, |ui| {
+                for case in &cases {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&case.title).size(12.0).color(TEXT));
+                        if !case.category.is_empty() {
+                            ui.label(RichText::new(&case.category).size(10.0).color(FAINT));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("复制").clicked() {
+                                copy_prompt = Some(case.prompt.clone());
+                            }
+                            if ui.small_button("用这条").clicked() {
+                                use_prompt = Some(case.prompt.clone());
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some(prompt) = copy_prompt {
+                if !prompt.trim().is_empty() {
+                    ui.ctx().copy_text(prompt);
+                }
+            }
+            if let Some(prompt) = use_prompt {
+                // 直接带回生成页，省掉「复制 → 切页 → 粘贴」三步。
+                self.image_prompt = prompt;
+                self.selected = Section::CloudImage;
+            }
+        });
+    }
+
     fn draw_prompt_workbench(&mut self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("提示词工坊").strong().color(TEXT));
         ui.label(RichText::new("词库管理、草稿处理与多格式输出分区呈现。").color(MUTED));
         ui.add_space(6.0);
+        self.draw_inspiration(ui);
+        ui.add_space(10.0);
         theme::glass_card().show(ui, |ui| {
         ui.label(RichText::new("词库管理").strong().color(ACCENT));
         ui.horizontal_wrapped(|ui| {
@@ -4317,6 +4504,65 @@ fn decode_gallery_items(body: &Value) -> Option<Vec<GalleryItem>> {
         (valid_ids && visual).then_some(item)
     }).collect::<Option<Vec<_>>>()?;
     Some(items)
+}
+
+/// 解析灵感库响应。
+///
+/// 两种形状都要认：`/inspiration` 返回目录（sources[0].cases），
+/// `/inspiration/search` 返回 hits 数组。前者用于首次加载，后者用于搜索。
+fn decode_inspiration(body: &Value) -> Option<(Vec<InspirationCase>, Vec<String>)> {
+    let data = body.get("data").unwrap_or(body);
+    // 目录形状
+    if let Some(source) = data.get("sources").and_then(Value::as_array).and_then(|s| s.first()) {
+        let cases = source
+            .get("cases")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(parse_inspiration_case).collect())
+            .unwrap_or_default();
+        let categories = source
+            .get("categories")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        return Some((cases, categories));
+    }
+    // 搜索形状：hits 只带少量字段，分类沿用上一次的。
+    if let Some(rows) = data.get("hits").and_then(Value::as_array) {
+        let cases = rows.iter().filter_map(parse_inspiration_case).collect();
+        return Some((cases, Vec::new()));
+    }
+    None
+}
+
+fn parse_inspiration_case(row: &Value) -> Option<InspirationCase> {
+    let get = |key: &str| row.get(key).and_then(Value::as_str);
+    let id = get("id")?.to_owned();
+    let title = get("title").unwrap_or_default().to_owned();
+    let prompt = get("prompt").unwrap_or_default().to_owned();
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(InspirationCase {
+        id,
+        title,
+        prompt,
+        category: get("category").unwrap_or_default().to_owned(),
+        styles: row
+            .get("styles")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default(),
+    })
+}
+
+/// 灵感库里的一条案例（只保留界面要用的字段）。
+#[derive(Clone, Debug, Default)]
+struct InspirationCase {
+    id: String,
+    title: String,
+    prompt: String,
+    category: String,
+    styles: Vec<String>,
 }
 
 fn media_type_label(media_type: &str) -> &'static str {
