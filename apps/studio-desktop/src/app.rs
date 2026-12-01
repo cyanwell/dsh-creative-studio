@@ -622,10 +622,19 @@ impl StudioApp {
         canvas_texture_requested: Default::default(),
         canvas_digest: String::new(),
         model_discovering: false,
-        gallery_carousel: Default::default(),
+        // CREATIVE_STUDIO_GALLERY_3D=1 时直接进三维；再给 =2 就直接聚焦第 0 张。
+        // 后者只为截图验收：应用内的点击在自动化里打不进 egui。
+        gallery_carousel: {
+            let mut carousel = crate::gallery3d::Carousel::default();
+            if std::env::var("CREATIVE_STUDIO_GALLERY_3D").is_ok_and(|v| v == "2") {
+                carousel.focus_on(0);
+                carousel.zoom = 1.0;
+            }
+            carousel
+        },
         // 默认二维。CREATIVE_STUDIO_GALLERY_3D=1 时直接进三维 ——
         // 这条只为截图验收存在：应用内的按钮点击在自动化里打不进 egui。
-        gallery_3d: std::env::var("CREATIVE_STUDIO_GALLERY_3D").is_ok_and(|v| v == "1"),
+        gallery_3d: std::env::var("CREATIVE_STUDIO_GALLERY_3D").is_ok_and(|v| v == "1" || v == "2"),
         discovered_models: Vec::new(),
             image_count: 1,
             gallery_next_cursor: None,
@@ -2625,24 +2634,72 @@ impl StudioApp {
             }
         }
 
-        // 聚焦时给详情与编辑入口 —— 「看清之后能动手」。
+        // 聚焦时给详情与**编辑入口** —— 「看清之后能动手」。
+        //
+        //   上一版只画了一行提示词，没有按钮。而爀曦要的原话是
+        //   「展示图片详细信息还有进一步编辑的选项」——「选项」是能点的东西，不是一段字。
         if let Some(index) = self.gallery_carousel.focus {
             if self.gallery_carousel.zoom > 0.6 {
                 if let Some(entry) = self.gallery_items.get(index) {
-                    let name = entry.item.prompt.clone().unwrap_or_else(|| "（没有提示词）".to_owned());
-                    let short: String = name.chars().take(48).collect();
-                    let bar = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 18.0, rect.bottom() - 44.0),
-                        egui::vec2(rect.width() - 36.0, 30.0),
+                    let item = entry.item.clone();
+                    // 面板贴在右侧，纵向居中；宽度随视口收窄，但至少 240。
+                    let panel_w = (rect.width() * 0.26).clamp(240.0, 340.0);
+                    let panel = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - panel_w - 18.0, rect.top() + 56.0),
+                        egui::vec2(panel_w, 268.0),
                     );
-                    painter.rect_filled(bar, egui::CornerRadius::same(8), Color32::from_rgba_unmultiplied(14, 18, 26, 225));
-                    painter.text(
-                        egui::pos2(bar.left() + 12.0, bar.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{short}   ·   点空白退回浏览"),
-                        egui::FontId::proportional(10.5),
-                        Color32::from_rgba_unmultiplied(160, 175, 195, 235),
+                    painter.rect_filled(panel, egui::CornerRadius::same(10), Color32::from_rgba_unmultiplied(12, 15, 22, 242));
+                    painter.rect_stroke(panel, egui::CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)), egui::StrokeKind::Inside);
+
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(panel.shrink(12.0))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
+                    let ui = &mut child;
+                    ui.label(RichText::new("作品详情").size(12.0).strong().color(TEXT));
+                    ui.add_space(4.0);
+                    let model = item.model.clone().unwrap_or_else(|| "未知来源".to_owned());
+                    ui.label(RichText::new(model).size(10.5).color(Color32::from_rgb(150, 200, 255)));
+                    let size_label = match (item.width, item.height) {
+                        (Some(w), Some(h)) => format!("{w}×{h}"),
+                        _ => "尺寸未知".to_owned(),
+                    };
+                    ui.label(RichText::new(format!("{} · {}", size_label, gallery_created_at(&item.created_at))).size(9.5).color(FAINT));
+                    ui.add_space(6.0);
+                    let prompt = item.prompt.clone().unwrap_or_default();
+                    egui::ScrollArea::vertical().id_salt("g3d_prompt").max_height(84.0).show(ui, |ui| {
+                        ui.label(RichText::new(if prompt.trim().is_empty() { "（没有提示词）" } else { prompt.as_str() }).size(10.0).color(MUTED));
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("查看大图").clicked() {
+                            self.gallery_fullscreen = true;
+                        }
+                        if ui.small_button("下载").clicked() {
+                            let file_name = format!("{}.{}", item.asset_id, media_extension(&item.media_type));
+                            if let Some(dest) = rfd::FileDialog::new().set_file_name(file_name).save_file() {
+                                self.request_gallery_asset(false, Some(dest));
+                            }
+                        }
+                        if ui.small_button("复制 Prompt").clicked() && !prompt.trim().is_empty() {
+                            ui.ctx().copy_text(prompt.clone());
+                        }
+                        if ui.small_button("再次生成").clicked() && !prompt.trim().is_empty() {
+                            self.image_prompt = prompt.clone();
+                            self.image_model = item.model.clone().unwrap_or_default();
+                            self.selected = Section::CloudImage;
+                        }
+                        // 「编辑」= 把这张当参考图，去云端生图页继续改。
+                        if ui.small_button("继续编辑").clicked() && !prompt.trim().is_empty() {
+                            self.image_prompt = prompt.clone();
+                            self.image_model = item.model.clone().unwrap_or_default();
+                            self.image_mode = ImageMode::Edit;
+                            self.selected = Section::CloudImage;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("点空白退回浏览").size(9.0).color(FAINT));
                 }
             }
         }

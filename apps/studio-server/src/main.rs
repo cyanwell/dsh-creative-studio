@@ -565,6 +565,35 @@ async fn edit_image(
                         false,
                     )
                 })?;
+                // ★ 声明不可信，要读魔数。
+                //
+                //   上面那段只看了 Content-Type —— 而那是**客户端自己写的**。
+                //   于是「声明 image/png、实际发 SVG」能过，实际发 JPEG 也能过，
+                //   后者会把错的 media type 转给上游：Google 会按 PNG 解 JPEG，直接坏图。
+                //
+                //   `reference_image::resolve_bytes` 本来就写好并测过了，只是一直没人调。
+                //   接上它之后，这里才真正兑现「只收 PNG/JPEG/WebP」这句话。
+                let resolved = studio_core::reference_image::resolve_image(
+                    studio_core::reference_image::ImageSource::Bytes {
+                        bytes: &bytes,
+                        declared_media_type: Some(&media_type),
+                    },
+                    &studio_core::reference_image::ResolveContext {
+                        workspace_root: None,
+                        max_total_bytes: Some(MAX_REFERENCE_BYTES),
+                    },
+                )
+                .map_err(|error| {
+                    HttpApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        header_id,
+                        ApiErrorCode::InvalidRequest,
+                        error.message,
+                        false,
+                    )
+                })?;
+                // 之后一路用**核实过的**类型，不再用声明的那个。
+                let media_type = resolved.media_type.as_mime().to_owned();
                 total_bytes = total_bytes.saturating_add(bytes.len());
                 if bytes.len() > 16 * 1024 * 1024 || total_bytes > MAX_REFERENCE_BYTES {
                     return Err(HttpApiError::new(
