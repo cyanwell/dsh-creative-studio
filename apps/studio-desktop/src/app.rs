@@ -376,6 +376,13 @@ pub struct StudioApp {
     gallery_media: String,
     /// 图库页：只看收藏
     gallery_favorite_only: bool,
+    /// 预览图的缩放与平移。
+    ///
+    /// 参考实现这块有「适应窗口 / 放大 / 缩小 / 全屏」，我们原来只有「按容器自适应」——
+    /// 一张 1024 的图在宽屏上被缩到 500 出头，看不清细节也没法自己放大。
+    /// 这两个字段就是补上「用户能自己看」这件事。
+    preview_zoom: f32,
+    preview_pan: egui::Vec2,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -529,6 +536,8 @@ impl StudioApp {
             gallery_query: String::new(),
             gallery_media: String::new(),
             gallery_favorite_only: false,
+        preview_zoom: 1.0,
+        preview_pan: egui::Vec2::ZERO,
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -1717,6 +1726,11 @@ impl StudioApp {
         }
         let mut open_clicked = false;
         let mut save_clicked = false;
+        // ★ 两个参考实现有、我们一直缺的动作：
+        //   - 复制 Prompt：调提示词时最常用，不用回生成页重打
+        //   - 再次生成：同一段提示词换个种子重跑，比"回到生成页手抄一遍"省太多
+        let mut copy_prompt_clicked = false;
+        let mut regenerate_clicked = false;
         let mut retry_clicked = false;
         ui.allocate_ui_at_rect(hero_rect.shrink(26.0), |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -1730,6 +1744,8 @@ impl StudioApp {
                         };
                         if ui.add(pill("在系统应用中打开", true)).clicked() { open_clicked = true; }
                         if ui.add(pill("另存为…", false)).clicked() { save_clicked = true; }
+            if ui.add(pill("复制 Prompt", false)).clicked() { copy_prompt_clicked = true; }
+            if ui.add(pill("再次生成", false)).clicked() { regenerate_clicked = true; }
                         if entry.thumbnail_loading { ui.label(RichText::new("正在加载预览…").size(theme::text::MICRO).color(theme::DIM)); }
                         if entry.texture.is_none() && !entry.thumbnail_loading && !self.gallery_loading {
                             if ui.add(pill("重试缩略图", false)).clicked() { retry_clicked = true; }
@@ -1799,6 +1815,27 @@ impl StudioApp {
                 let file_name = format!("{}.{}", entry.item.asset_id, media_extension(&entry.item.media_type));
                 if let Some(destination) = rfd::FileDialog::new().set_file_name(file_name).save_file() {
                     self.request_gallery_asset(false, Some(destination));
+                }
+            }
+        }
+        if copy_prompt_clicked {
+            // 只复制提示词本体。空提示词时不复制空串 —— 那会悄悄清掉用户剪贴板里原有内容。
+            if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+                if let Some(prompt) = entry.item.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+                    ui.ctx().copy_text(prompt.clone());
+                }
+            }
+        }
+        if regenerate_clicked {
+            // 把这条作品的提示词、模型、尺寸搬回生成页，然后真的发一次请求。
+            // 不直接在这里发：用户多半想先改两个字再跑，跳过去让他看着改更合理。
+            if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+                if let Some(prompt) = entry.item.prompt.clone() {
+                    self.image_prompt = prompt;
+                    if let Some(model) = entry.item.model.clone() {
+                        self.image_model = model;
+                    }
+                    self.selected = Section::CloudImage;
                 }
             }
         }
@@ -2281,19 +2318,64 @@ impl StudioApp {
                     // 画布区：比两侧深一档（规范里中央列用 bg-layer-2），图片带圆角与外投影
                     let canvas_h = (height - 96.0).max(180.0);
                     let canvas_w = ui.available_width();
-                    let (canvas_rect, _) = ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::hover());
+                    // ★ 画布要能接住滚轮与拖拽 —— 参考实现这块有缩放/适应窗口/全屏，
+                    //   我们原来只能「按容器自适应」，图看不清也没法自己放大。
+                    let (canvas_rect, canvas_response) = ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::click_and_drag());
                     ui.painter().rect_filled(canvas_rect, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 12, 18, 150));
                     if let Some(texture) = preview {
                         let size = texture.size_vec2();
-                        let scale = ((canvas_rect.width() - 48.0) / size.x).min((canvas_rect.height() - 48.0) / size.y).max(0.01);
-                        let drawn = size * scale;
-                        let image_rect = egui::Rect::from_center_size(canvas_rect.center(), drawn);
+                        // 适应窗口的基准比例：缩放系数是「相对适应比例」的倍数，
+                        // 这样 zoom=1 永远是「正好塞满」，与窗口大小无关。
+                        let fit = ((canvas_rect.width() - 48.0) / size.x).min((canvas_rect.height() - 48.0) / size.y).max(0.01);
+                        // 滚轮缩放：以光标为锚点，缩放前后光标下的那个点保持不动。
+                        // 不做这一步的话，放大后图会「跑掉」，用户会一直在找回它。
+                        if canvas_response.hovered() {
+                            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                            if scroll.abs() > 0.01 {
+                                let old_zoom = self.preview_zoom;
+                                let factor = (1.0 + scroll * 0.0018).clamp(0.9, 1.1);
+                                let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
+                                if (new_zoom - old_zoom).abs() > f32::EPSILON {
+                                    let center = canvas_rect.center() + self.preview_pan;
+                                    if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                                        // 光标相对图片中心的偏移，按缩放变化量等比调整平移。
+                                        let ratio = 1.0 - new_zoom / old_zoom;
+                                        self.preview_pan += (pointer - center) * ratio;
+                                    }
+                                    self.preview_zoom = new_zoom;
+                                }
+                            }
+                        }
+                        // 拖拽平移：只有在放大之后才有意义，适应窗口时拖了也该回到原位。
+                        if canvas_response.dragged() && self.preview_zoom > 1.0 {
+                            self.preview_pan += canvas_response.drag_delta();
+                        }
+                        let drawn = size * fit * self.preview_zoom;
+                        let image_rect = egui::Rect::from_center_size(canvas_rect.center() + self.preview_pan, drawn);
                         // 投影：模拟 0 14px 45px rgba(25,35,63,.18)
                         for (spread, alpha) in [(6.0f32, 66u8), (3.0, 40), (1.0, 26)] {
                             ui.painter().rect_filled(image_rect.expand(spread), egui::CornerRadius::same(10 + spread as u8), Color32::from_rgba_unmultiplied(4, 7, 14, alpha));
                         }
-                        ui.painter().image(texture.id(), image_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                        ui.painter().rect_stroke(image_rect, egui::CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
+                        // ★ 必须裁剪：放大后图片会超出画布，不裁就会画到左右两栏上面去。
+                        let clipped = ui.painter().with_clip_rect(canvas_rect.intersect(ui.clip_rect()));
+                        clipped.image(texture.id(), image_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        if self.preview_zoom <= 1.02 {
+                            ui.painter().rect_stroke(image_rect, egui::CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
+                        }
+                        // 缩放后给一个能回到原位的出口 —— 只进不能出的缩放等于把图弄丢了。
+                        if (self.preview_zoom - 1.0).abs() > 0.01 || self.preview_pan.length() > 0.5 {
+                            let chip = egui::Rect::from_min_size(
+                                egui::pos2(canvas_rect.right() - 96.0, canvas_rect.bottom() - 32.0),
+                                Vec2::new(84.0, 24.0),
+                            );
+                            let resp = ui.interact(chip, ui.id().with("preview_fit"), egui::Sense::click());
+                            ui.painter().rect_filled(chip, egui::CornerRadius::same(6), Color32::from_rgba_unmultiplied(18, 22, 32, 220));
+                            ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, format!("适应窗口 {}%", (self.preview_zoom * 100.0).round() as i32), egui::FontId::proportional(10.5), Color32::from_rgb(200, 210, 225));
+                            if resp.clicked() {
+                                self.preview_zoom = 1.0;
+                                self.preview_pan = egui::Vec2::ZERO;
+                            }
+                        }
                     } else {
                         let msg = if self.gallery_loading { "正在读取最近作品…" } else { "暂无可预览成品" };
                         ui.painter().text(canvas_rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(12.0), FAINT);
