@@ -331,7 +331,28 @@ try {
                     desktop = [ordered]@{ executable = 'dsh-creative-studio.exe'; defaultApiOrigin = 'http://127.0.0.1:47321'; apiOriginCanBeChangedInUi = $true }
                 } | ConvertTo-Json -Depth 5
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/release-config.json') -Bytes ([System.Text.UTF8Encoding]::new($false).GetBytes($manifest + [Environment]::NewLine)) -Timestamp $timestamp
-                foreach ($license in $licenseFiles) { Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + [System.IO.Path]::GetFileName($license.Path)) -Bytes $contentByObject[$license.ObjectId] -Timestamp $timestamp }
+                # ★ 必须防重名。原来只用 GetFileName 丢掉目录，于是仓库根目录的
+                #   THIRD_PARTY_NOTICES.md 和某个子目录下的同名文件被写成**同一个 zip 条目**。
+                #   ZipFile.ExtractToDirectory 遇到重复条目直接抛「文件已存在」，
+                #   而 Expand-Archive 只会静默覆盖 —— 用户拿到的包根本解不开。
+                #
+                #   这条以前被我判成「无害，不阻塞交付」，判错了：它阻塞的是**用户解压**。
+                $usedLicenseNames = @{}
+                foreach ($license in $licenseFiles) {
+                    $baseName = [System.IO.Path]::GetFileName($license.Path)
+                    $finalName = $baseName
+                    if ($usedLicenseNames.ContainsKey($finalName)) {
+                        $stem = [System.IO.Path]::GetFileNameWithoutExtension($baseName)
+                        $ext = [System.IO.Path]::GetExtension($baseName)
+                        $n = 2
+                        while ($usedLicenseNames.ContainsKey($finalName)) {
+                            $finalName = "$stem-$n$ext"
+                            $n++
+                        }
+                    }
+                    $usedLicenseNames[$finalName] = $true
+                    Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/' + $finalName) -Bytes $contentByObject[$license.ObjectId] -Timestamp $timestamp
+                }
             }
         }
         $sumLines = [System.Collections.Generic.List[string]]::new()
