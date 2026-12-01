@@ -127,10 +127,11 @@ impl Tile {
     }
 }
 
-/// 相邻两张之间的夹角（弧度）。约 19 度。
-pub const ANGLE_STEP: f32 = 0.33;
-/// 圆环半径。
-pub const RING_RADIUS: f32 = 1450.0;
+/// 相邻两张之间的夹角（弧度）。约 8 度 —— 五张能铺满一屏还留边。
+/// 原来 0.33（19 度）配 1450 半径，第 1 张就横移 470 像素，五张全挤出右边。
+pub const ANGLE_STEP: f32 = 0.19;
+/// 圆环半径。角度小时半径要相应放大，弧长才不会挤在一起。
+pub const RING_RADIUS: f32 = 1650.0;
 /// 拖动的最大偏转。
 pub const MAX_LEAN: f32 = 0.12;
 pub const MAX_TILT: f32 = 0.06;
@@ -213,6 +214,15 @@ impl Carousel {
         moving
     }
 
+    /// 一屏大约放几张 —— 用它把相机对准整排的中点。
+    ///
+    /// ★ 这个数直接决定整排落在画面左右哪一边。
+    ///   第一版写死 3.0：五张图实际中点索引是 (5-1)/2 = 2，
+    ///   相机看向偏右一格的位置，整排就被推到右边、最后一张被切掉。
+    fn visible_span(&self) -> f32 {
+        2.0
+    }
+
     fn approach(current: &mut f32, target: f32, rate: f32) -> bool {
         let delta = target - *current;
         if delta.abs() < 0.0005 {
@@ -225,13 +235,38 @@ impl Carousel {
     }
 
     /// 由轮播状态算出相机。相机没有自由变量 —— 这是整套设计的关键。
-    pub fn camera(&self, viewport: Rect) -> Camera {
-        let focal = viewport.height().max(360.0) * 1.15;
+    pub fn camera(&self, viewport: Rect, count: usize) -> Camera {
+        // 焦距与距离一起决定缩放比：focal/distance。
+        // 原来 900/1600 = 0.56，300 宽的图只剩 168 像素，小得看不清。
+        // 现在按视口宽度给焦距，让中间那张大约占屏宽的 1/4。
+        let focal = viewport.width().max(600.0) * 1.05;
+        // ★ 相机看向「可见那一段弧的中点」，不是「第 scroll 张」。
+        //   第一版让 target 跟着 scroll 那张走：scroll=0 时第 0 张被钉在画面正中，
+        //   其余四张全挤到右边，左边空一大片 —— 截图里一眼就看出来了。
+        //   画廊要看的是「一排」，不是「一张」。
+        let centre_angle = (self.scroll + self.visible_span() * 0.5) * ANGLE_STEP;
+        // ★ y 取**负**才能让整排升到画面中央。
+        //   世界 y 向上、屏幕 y 向下；target.y 抬高等于相机看向更高处，
+        //   于是内容相对**下沉**。第一版写了 +130，整排沉到画面下半部。
+        let target = Vec3::new(
+            centre_angle.sin() * RING_RADIUS,
+            -70.0,
+            (centre_angle.cos() - 1.0) * RING_RADIUS,
+        );
+        // ★ 距离要按「整排占多宽」反推，否则最后几张会被切掉。
+        //   第一版把 1850 写死：五张 340 宽的图加弧面透视后总宽超过视口，
+        //   第 5 张永远露不全。宽屏窄屏还都不一样。
+        //
+        //   算法：整排在世界里的近似宽度 = (count-1)*ANGLE_STEP*RING_RADIUS + tile_w；
+        //   要求它在屏幕上占视口宽度的 88%，于是 distance = focal * worldW / (viewW * 0.88)。
+        let span = (count.saturating_sub(1)) as f32 * ANGLE_STEP * RING_RADIUS + 340.0;
+        let want_px = viewport.width().max(400.0) * 0.88;
+        let distance = (focal * span / want_px).max(600.0);
         let browse = Camera {
             yaw: self.lean,
             pitch: self.tilt,
-            distance: 1600.0,
-            target: Vec3::new(0.0, 0.0, 0.0),
+            distance,
+            target,
             focal,
         };
         if self.zoom <= 0.001 {
@@ -242,7 +277,7 @@ impl Carousel {
         let focused = Camera {
             yaw: angle,
             pitch: 0.0,
-            distance: 520.0,
+            distance: 620.0,
             target: Vec3::new(angle.sin() * RING_RADIUS, 0.0, (angle.cos() - 1.0) * RING_RADIUS),
             focal,
         };
@@ -362,10 +397,10 @@ mod tests {
     fn focus_pushes_the_camera_towards_the_clicked_image() {
         let vit = viewport();
         let mut carousel = Carousel::default();
-        let browse = carousel.camera(vit);
+        let browse = carousel.camera(vit, 5);
         carousel.focus_on(2);
         carousel.zoom = 1.0;
-        let focused = carousel.camera(vit);
+        let focused = carousel.camera(vit, 5);
         assert!(focused.distance < browse.distance * 0.5, "聚焦要明显推近");
         let angle = 2.0 * ANGLE_STEP;
         let want_x = angle.sin() * RING_RADIUS;
@@ -380,7 +415,7 @@ mod tests {
         let mut previous = f32::INFINITY;
         for step in 0..=10 {
             carousel.zoom = step as f32 / 10.0;
-            let distance = carousel.camera(vit).distance;
+            let distance = carousel.camera(vit, 5).distance;
             assert!(distance <= previous + 0.01, "距离必须单调递减，第 {step} 步反了");
             previous = distance;
         }
@@ -402,16 +437,18 @@ mod tests {
     fn each_tile_faces_outwards_from_the_ring() {
         let carousel = Carousel::default();
         let tiles = carousel.layout(5, Vec2::new(300.0, 220.0));
+        // 断言方向，不钉死数值 —— ANGLE_STEP 会随取景反复调整，
+        // 钉死绝对值会让每次调参都得改测试，那是测试在拖累设计。
         assert_eq!(tiles[0].yaw, 0.0, "scroll=0 时第 0 张正对相机");
-        assert!(tiles[2].yaw.abs() > 0.5, "离得远的那张要转过去朝外: yaw={}", tiles[2].yaw);
-        // 第 0 张在中心时，右边的 yaw 为正（往右转）—— 全都同号是**对的**。
-        assert!(tiles[1].yaw > 0.0 && tiles[2].yaw > 0.0, "中心右侧都往同一方向转");
+        assert!(tiles[2].yaw > tiles[1].yaw, "越往右转得越多");
+        assert!(tiles[1].yaw > 0.0, "中心右侧往正方向转");
         // 把轮播推到中间，左右两侧才会出现相反符号。
         let mut centred = carousel;
         centred.scroll = 1.0;
         let tiles = centred.layout(3, Vec2::new(300.0, 220.0));
         assert!(tiles[0].yaw < 0.0, "中心左侧应为负: {}", tiles[0].yaw);
         assert!(tiles[2].yaw > 0.0, "中心右侧应为正: {}", tiles[2].yaw);
+        assert!((tiles[1].yaw).abs() < 1e-6, "中间那张正对相机");
     }
 
     #[test]

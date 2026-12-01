@@ -2552,8 +2552,8 @@ impl StudioApp {
         }
         if response.clicked() {
             if let Some(pointer) = ui.ctx().pointer_hover_pos() {
-                let camera = self.gallery_carousel.camera(rect);
-                let tiles = self.gallery_carousel.layout(count, Vec2::new(300.0, 220.0));
+                let camera = self.gallery_carousel.camera(rect, count);
+                let tiles = self.gallery_carousel.layout(count, Vec2::new(340.0, 250.0));
                 let mut order: Vec<usize> = (0..tiles.len()).collect();
                 order.sort_by(|&a, &b| {
                     tiles[a].depth(&camera).partial_cmp(&tiles[b].depth(&camera)).unwrap_or(std::cmp::Ordering::Equal)
@@ -2582,8 +2582,8 @@ impl StudioApp {
         }
 
         // ---- 绘制 ----
-        let camera = self.gallery_carousel.camera(rect);
-        let tiles = self.gallery_carousel.layout(count, Vec2::new(300.0, 220.0));
+        let camera = self.gallery_carousel.camera(rect, count);
+        let tiles = self.gallery_carousel.layout(count, Vec2::new(340.0, 250.0));
         let mut order: Vec<usize> = (0..tiles.len()).collect();
         order.sort_by(|&a, &b| {
             tiles[b].depth(&camera).partial_cmp(&tiles[a].depth(&camera)).unwrap_or(std::cmp::Ordering::Equal)
