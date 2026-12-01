@@ -432,6 +432,13 @@ pub struct StudioApp {
     /// ★ 必须防抖：拖动一次会触发几十帧，每帧推一次等于把 Core 打满。
     ///   做法是「记下最后一次变化的时间」，静默 400ms 后再推。
     canvas_push_due: Option<Instant>,
+    /// 画布节点的纹理缓存：asset_id → 纹理。
+    ///
+    /// 与图库的纹理分开存：同一个作品可能同时出现在两处，但它们的生命周期不同
+    /// （图库翻页会清空，画布不该跟着掉图）。
+    canvas_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    /// 已经为画布请求过缩略图的 asset_id，避免重复请求。
+    canvas_texture_requested: std::collections::HashSet<String>,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -602,6 +609,8 @@ impl StudioApp {
         canvas_view: crate::canvas::Viewport::default(),
         canvas_sequence: 0,
         canvas_push_due: None,
+        canvas_textures: Default::default(),
+        canvas_texture_requested: Default::default(),
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -1074,6 +1083,26 @@ impl StudioApp {
                                 status = "Core 返回的作品分页格式无效。".to_owned();
                             }
                         }
+                    }
+                }
+                if let Some(asset_id) = label.strip_prefix("canvas_texture:") {
+                    // 画布的缩略图：解出来直接进画布缓存，不进图库。
+                    // 两边各存一份是有意的 —— 图库翻页清空时画布不该掉图。
+                    let asset_id = asset_id.to_owned();
+                    if let Some(preview) = reply.thumbnail_preview.take() {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [preview.width, preview.height],
+                            &preview.rgba,
+                        );
+                        let texture = ctx.load_texture(
+                            format!("canvas_{}", asset_id.replace(':', "_")),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.canvas_textures.insert(asset_id.clone(), texture);
+                    } else {
+                        // 失败就放开占位，下一帧还能重试。
+                        self.canvas_texture_requested.remove(&asset_id);
                     }
                 }
                 if let Some(key) = label.strip_prefix("gallery_thumbnail:") {
@@ -2592,6 +2621,30 @@ impl StudioApp {
     /// 把当前画廊里最近的几张作品摆到画布上。
     ///
     /// 这是「画布」与「图库」之间最关键的一条通路：没有它，画布永远是空的。
+    /// 为画布节点要一张缩略图。
+    ///
+    /// ★ 与图库的缩略图请求**分开**：图库翻页会清空 `gallery_items`，
+    ///   而画布上的作品不该因此掉图。两边各存各的缓存，键都是 asset_id。
+    fn queue_canvas_texture(&mut self, asset_id: &str) {
+        if self.canvas_textures.contains_key(asset_id) || !self.canvas_texture_requested.insert(asset_id.to_owned()) {
+            return;
+        }
+        // 需要 job_id 才能请求；从图库里找。找不到就先不发 —— 宁可空着，也不要发一个错请求。
+        let Some(entry) = self.gallery_items.iter().find(|e| e.item.asset_id == asset_id) else {
+            self.canvas_texture_requested.remove(asset_id);
+            return;
+        };
+        self.queue(
+            Section::ComfyUi,
+            &format!("canvas_texture:{asset_id}"),
+            ApiCall::GalleryThumbnail {
+                job_id: entry.item.job_id.clone(),
+                asset_id: asset_id.to_owned(),
+                edge: Some(512),
+            },
+        );
+    }
+
     /// 标记画布有改动；真正的推送由 `pump_canvas_push` 在静默 400ms 后发出。
     fn mark_canvas_dirty(&mut self) {
         self.canvas_push_due = Some(Instant::now() + Duration::from_millis(400));
@@ -2649,10 +2702,12 @@ impl StudioApp {
                 size: egui::vec2(240.0, 240.0),
                 z: 0,
                 texture: None,
-                gallery_id: Some(asset_id),
+                gallery_id: Some(asset_id.clone()),
                 label: prompt,
                 selected: false,
             });
+            // 放上画布就去要缩略图 —— 空框的画布没有意义。
+            self.queue_canvas_texture(&asset_id);
             placed += 1;
         }
     }
@@ -3044,7 +3099,23 @@ impl StudioApp {
                     );
                 }
             });
-            ui.label(RichText::new("Core 会校验模型尺寸与 GIF 能力。任务排队不代表图片已完成。").small().color(MUTED));
+            // ★ 生成说明：把「点了之后会发生什么」讲清楚。
+            //   原来只有一句「Core 会校验模型尺寸与 GIF 能力」—— 那是内部实现的措辞，
+            //   用户读完仍不知道：多久出图？失败会怎样？图存到哪？
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(RichText::new("生成说明").size(11.0).color(MUTED))
+                .id_salt("generate_help")
+                .show(ui, |ui| {
+                    for line in [
+                        "· 出图时间取决于渠道：云端一般 10–60 秒，本地丹房首次要加载模型，可能 1–3 分钟。",
+                        "· 任务排队不等于已完成。界面顶部显示「Core 已就绪」只代表服务在跑，作品要等下载完成才会出现在这里。",
+                        "· 尺寸按「比例 + 档位」组合。不同模型支持的比例不同，选到不支持的组合会被 Core 拒绝并回一条明确错误。",
+                        "· 一次最多 4 张。多张会并发下载，其中一张失败不影响其它张——成功的那些仍会列出来。",
+                        "· 生成结果会自动收录进「作品图库」；如果配了工作区，还会另存一份到你指定的目录。",
+                    ] {
+                        ui.label(RichText::new(line).size(10.5).color(FAINT));
+                    }
+                });
             self.draw_result(ui, "image_generate");
         } else {
             self.draw_reference_picker(ui);
@@ -3822,14 +3893,13 @@ impl StudioApp {
                     ui.add_space(4.0);
                     let available = ui.available_size();
                     let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-                    // 画布节点不重复下载图片：按 asset id 从图库借纹理。
-                    let lookup: std::collections::HashMap<String, egui::TextureHandle> = self
-                        .gallery_items
-                        .iter()
-                        .filter_map(|entry| {
-                            entry.texture.as_ref().map(|t| (entry.item.asset_id.clone(), t.clone()))
-                        })
-                        .collect();
+                    // 画布用自己的纹理缓存；图库里也有的，退回去借一份（避免重复下载）。
+                    let mut lookup = self.canvas_textures.clone();
+                    for entry in self.gallery_items.iter() {
+                        if let Some(texture) = entry.texture.as_ref() {
+                            lookup.entry(entry.item.asset_id.clone()).or_insert_with(|| texture.clone());
+                        }
+                    }
                     let resolve = move |id: &str| lookup.get(id).cloned();
                     let outcome = crate::canvas::draw_canvas(ui, &mut self.canvas_doc, &mut self.canvas_view, rect, &resolve);
                     // 只在「结构变了」时推：拖动或选中。缩放平移不算 —— 模型不需要知道你看多远。
