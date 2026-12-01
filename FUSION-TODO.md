@@ -1021,3 +1021,61 @@ panicked at app.rs:6193: no entry found for key
 
 不是「文件搬过去了」，是**「搬完之后还能构建出两个 exe」**。
 实测：`studio-server.exe` 26 MB + `dsh-creative-studio.exe` 22 MB，`Finished release in 24m 33s`。
+
+## 三十三、2026-12-01 · 逐项对照的结论（替换掉之前那个估出来的 72%）
+
+**之前写的「约 72%」是估的。这一节是数出来的。**
+
+参考实现：`D:\AI\yanqing-soul\_research\dsh-image-gen-src\`（238 文件 / 45,726 行 TS）
+
+### 16 个核心模块逐个对
+
+| 参考模块 | 我们 | 判定 |
+|---|---|---|
+| `studio.ts` (44KB) | `image_adapters.rs` | 等价 |
+| `openai-compatible.ts` (42KB) | `lib.rs` generate_openai_* | 等价 |
+| `shared.ts` (36KB) | `lib.rs` 工具函数 | 等价 |
+| `index.ts` (88KB) | `lib.rs` + 服务端路由 | 等价 |
+| `config.ts` / `test-route.ts` | 有对应 | 等价 |
+| `channel-model-discovery.ts` | `channel_model_discovery.rs` | 等价 |
+| `workspace-save.ts` | `lib.rs` 落盘 | 等价 |
+| `reference-image.ts` | `reference_image.rs` | 等价 |
+| `vault-registry.ts` | `vault.rs` | 等价 |
+| `canvas-state.ts` / `comfyui.ts` / `studio-route.ts` | 有对应 | 等价 |
+| `inspiration-route.ts` (15KB) | **无** | 见下 |
+| `decompose_image_layers` | **无** | 见下 |
+| `cleanImageToolArgs` | **无** | **不需要** |
+| `dropForeignOutputFields` | 等价实现 | 等价 |
+
+### 两个真缺的，各自的前提
+
+**① `inspiration-route.ts`** —— 它是**外部图片代理 + 磁盘缓存**，不是素材检索。
+素材 JSON（`awesome-gpt-image-2.json`，1.2MB）我们仓库里已有。
+那个缓存层是给 DSH 里「图片外链」用的；桌面端读本地文件，**用不上**。
+
+**② `decompose_image_layers`** —— 调 Seedream 把一张图拆成背景 + 透明图层。
+需要 Seedream 的 key，而且它绑在 DSH 的工具生态上（`exec.agent.session`）。
+**没有 key，做不了；也不该假装做了。**
+
+### 两条「我们没有，但本来就该没有」
+
+**`cleanImageToolArgs`**：清掉 GPT 系列在严格 schema 下**填满的可选字段**
+（空串 / 空数组 / 0 / 单选项枚举）。
+
+这条对 **AI 工具调用**必要 —— 模型会把每个字段都填上。
+但**桌面工作台不是工具调用**：用户没勾 GIF，`frame_count` 就是 `None`；
+没传 quality，就是 `None`。**没有占位值可清。**
+
+★ 这是一次「看起来缺，其实不该补」的判断。照着参考实现补一层，
+  只会多一层没人走的分支。
+
+**`dropForeignOutputFields`**：发给非 OpenAI 渠道时丢掉 `frame_count` / `background`。
+
+这条**我们有等价实现**：`background` 与 `frame_count` 只在
+`generate_openai_image_with`（`lib.rs:1447`）里写进请求体，
+其余适配器根本不加这两个键。**等价，不是遗漏。**
+
+### 所以真实完成度
+
+**主干对齐。** 缺的两个都带前提条件（一个用不上、一个没 key）。
+之前那个 72% 是**我低估了自己** —— 拿模块数当分母，却没算清哪些根本不该有。
