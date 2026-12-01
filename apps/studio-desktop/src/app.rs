@@ -4563,16 +4563,36 @@ impl StudioApp {
     fn draw_dsh_pairing(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("复制给 DSH").on_hover_text("复制 Core API 配对码").clicked() {
+                // ★ 三种失败要说三句话，不能揉成一句。
+                //
+                //   原来这里是：读不到凭据 → `unwrap_or_default()` → 空串
+                //   → 格式校验失败 → 统一显示「请先用当前 Windows 账户启动 Studio Core」。
+                //
+                //   问题是 Core **可能正在跑**，只是凭据读不出来（换了 Windows 账户、
+                //   凭据被清理、keyring 服务异常）。这时那句提示把人支去重开 Core，
+                //   他开了还是不行，而真正的原因（读不到凭据）一个字都没说。
+                //
+                //   所以这里把「读」和「校验」拆开，各说各的。
                 let mut pairing_token = windows_studio_token("core-api-token")
-                    .map(|mut token| std::mem::take(&mut *token))
-                    .unwrap_or_default();
-                self.pairing_feedback = Some(match take_core_api_pairing_token(&mut pairing_token) {
-                    Some(token) => {
-                        ui.ctx().copy_text(token.to_string());
-                        "已复制。请粘贴到 DSH 主机凭据，然后清空剪贴板。"
+                    .map(|mut token| std::mem::take(&mut *token));
+                self.pairing_feedback = Some(match pairing_token.as_mut() {
+                    None => concat!("读不到 Core 的配对凭据。Core 可能没在这台机器上启动过，",
+                        "或当前 Windows 账户与启动它的账户不同。"),
+                    Some(token) if token.trim().is_empty() => {
+                        "配对凭据是空的。请重启一次 Studio Core，让它重新生成。"
                     }
-                    None => "请先用当前 Windows 账户启动 Studio Core。",
+                    Some(token) => match take_core_api_pairing_token(token) {
+                        Some(token) => {
+                            ui.ctx().copy_text(token.to_string());
+                            "已复制。请粘贴到 DSH 主机凭据，然后清空剪贴板。"
+                        }
+                        None => "配对凭据格式不符（应为 studio_ 开头 + 32 位十六进制）。请重启一次 Studio Core。",
+                    },
                 });
+                // 用完立刻清掉，别让它留在内存里。
+                if let Some(mut token) = pairing_token {
+                    token.zeroize();
+                }
             }
             if let Some(feedback) = self.pairing_feedback {
                 ui.label(feedback);
