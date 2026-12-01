@@ -4513,7 +4513,27 @@ impl StudioApp {
                         ui.label(RichText::new(&asset.file_name).strong());
                         ui.label(RichText::new(format!("{} · {} 字节", asset.media_type, asset.byte_len)).small().color(MUTED));
                     });
-                    ui.label(RichText::new(format!("任务 {} · 作品 {}", asset.job_id, asset.asset_id)).small().monospace().color(MUTED));
+                    // ★ 参考实现的「本次结果」底下有一行元数据：模型 · 尺寸 · 时间。
+                    //   我们原来只有任务 ID 和作品 ID —— 那是给人**排查问题**用的，
+                    //   不是给人**看作品**用的。用户想知道的是「这是哪个模型、多大、什么时候出的」。
+                    let model_note = self
+                        .gallery_items
+                        .iter()
+                        .find(|entry| entry.item.asset_id == asset.asset_id)
+                        .map(|entry| {
+                            let size = match (entry.item.width, entry.item.height) {
+                                (Some(w), Some(h)) => format!("{w} × {h}"),
+                                _ => "尺寸未知".to_owned(),
+                            };
+                            format!(
+                                "{} · {} · {}",
+                                entry.item.model.clone().unwrap_or_else(|| "未知来源".to_owned()),
+                                size,
+                                gallery_created_at(&entry.item.created_at)
+                            )
+                        })
+                        .unwrap_or_else(|| format!("{} · {} 字节", asset.media_type, asset.byte_len));
+                    ui.label(RichText::new(model_note).size(10.5).color(FAINT));
                     if let Some(texture) = &asset.texture {
                         ui.add(
                             egui::Image::new((texture.id(), texture.size_vec2()))
@@ -4527,17 +4547,42 @@ impl StudioApp {
                     } else {
                         ui.label(RichText::new("暂不可预览，仍可另存已下载的原文件。").color(WARN));
                     }
-                    if ui.button("另存为…").clicked() {
-                        if let Some(destination) = rfd::FileDialog::new()
-                            .set_file_name(&asset.file_name)
-                            .save_file()
-                        {
-                            save_feedback = Some(match std::fs::copy(&asset.temp_path, &destination) {
-                                Ok(_) => format!("已保存到 {}", destination.display()),
-                                Err(_) => "无法保存下载的作品。".to_owned(),
-                            });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("另存为…").clicked() {
+                            if let Some(destination) = rfd::FileDialog::new()
+                                .set_file_name(&asset.file_name)
+                                .save_file()
+                            {
+                                save_feedback = Some(match std::fs::copy(&asset.temp_path, &destination) {
+                                    Ok(_) => format!("已保存到 {}", destination.display()),
+                                    Err(_) => "无法保存下载的作品。".to_owned(),
+                                });
+                            }
                         }
-                    }
+                        // 参考实现的「本次结果」有一排：收藏 / 复制 / 下载 / 删除。
+                        if ui.button("收藏").clicked() {
+                            let key = format!("{}:{}", asset.job_id, asset.asset_id);
+                            let _ = key;
+                            self.queue(
+                                Section::CloudImage,
+                                "image_favorite",
+                                ApiCall::GalleryFavorite { asset_id: asset.asset_id.clone() },
+                            );
+                        }
+                        if ui.button("复制任务 ID").clicked() {
+                            ui.ctx().copy_text(asset.asset_id.clone());
+                        }
+                        if ui.button("删除").clicked() {
+                            self.queue(
+                                Section::CloudImage,
+                                "image_delete",
+                                ApiCall::DeleteAsset {
+                                    job_id: asset.job_id.clone(),
+                                    asset_id: asset.asset_id.clone(),
+                                },
+                            );
+                        }
+                    });
                 });
         }
         for (label, status) in failed_downloads {
