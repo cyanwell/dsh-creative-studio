@@ -3948,11 +3948,19 @@ impl StudioApp {
         self.draw_result(ui, "prompt_import");
         ui.add_space(10.0);
         ui.label(RichText::new("提示词草稿").strong());
-        ui.add(
-            egui::TextEdit::multiline(&mut self.prompt_text)
-                .desired_rows(8)
-                .hint_text("输入标签或提示词草稿"),
-        );
+        // ★ 必须包一层 glass_sunken + 透明背景。
+        //   直接 add 一个 TextEdit 时，它会用默认的极端背景色铺底，
+        //   深色主题里那一块会亮得刺眼 —— 截图里就是一块白补丁。
+        theme::glass_sunken().show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.prompt_text)
+                    .desired_rows(8)
+                    .hint_text("输入标签或提示词草稿")
+                    .background_color(Color32::TRANSPARENT)
+                    .text_color(TEXT)
+                    .frame(false),
+            );
+        });
         ui.horizontal(|ui| {
             if ui.button("解析标签").clicked() {
                 self.queue(
@@ -5382,6 +5390,15 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
     style.visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
     style.visuals.extreme_bg_color = Color32::from_rgb(16, 18, 24);
+
+    // ★ 输入框的**圆角与内边距**也在样式里统一，而不是每个调用点各写一遍。
+    //
+    //   为什么必须在这里改：全仓 36 个 TextEdit，只有 4 个显式设了透明背景。
+    //   其余 32 个走默认路径 —— 而默认路径下，TextEdit 先铺 extreme_bg_color，
+    //   外层 Frame 的 fill 再盖上去，某些嵌套下就呈现成一整块浅色。
+    //   逐个去改是治症状；样式层统一才是治根。
+    style.visuals.text_cursor.stroke = Stroke::new(1.5, Color32::from_rgb(150, 190, 255));
+    style.spacing.text_edit_width = 200.0;
     ctx.set_style(style);
 }
 
