@@ -444,7 +444,7 @@ pub struct StudioApp {
     /// 正在拉取模型列表。
     model_discovering: bool,
     /// 图库的三维视图：相机 + 是否启用。
-    gallery_camera: crate::gallery3d::Camera,
+    gallery_carousel: crate::gallery3d::Carousel,
     gallery_3d: bool,
     /// 拉回来的模型名（点一下填进「模型名称」）。
     discovered_models: Vec<String>,
@@ -622,8 +622,10 @@ impl StudioApp {
         canvas_texture_requested: Default::default(),
         canvas_digest: String::new(),
         model_discovering: false,
-        gallery_camera: Default::default(),
-        gallery_3d: false,
+        gallery_carousel: Default::default(),
+        // 默认二维。CREATIVE_STUDIO_GALLERY_3D=1 时直接进三维 ——
+        // 这条只为截图验收存在：应用内的按钮点击在自动化里打不进 egui。
+        gallery_3d: std::env::var("CREATIVE_STUDIO_GALLERY_3D").is_ok_and(|v| v == "1"),
         discovered_models: Vec::new(),
             image_count: 1,
             gallery_next_cursor: None,
@@ -2518,73 +2520,137 @@ impl StudioApp {
     ///
     /// 这是「同一批数据、另一种看法」——不是替换二维网格，是给它一个兄弟。
     /// 二维适合「找某一张」，三维适合「感受这一批」。
+    /// 三维图库：环形轮播，点一张推近。
+    ///
+    /// 交互按「一镜到底」设计：拖动 = 照片轮播 + 视角轻微跟随（最多约 7 度，不是绕行）；
+    /// 点击 = 相机连续推近到那张，出详情与编辑入口。
     fn draw_gallery_3d(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(available.x, available.y.max(360.0)),
             egui::Sense::click_and_drag(),
         );
-        // 交互：拖拽绕行、滚轮推拉。
-        if response.dragged() {
-            self.gallery_camera.orbit(response.drag_delta());
-        }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.01 {
-                self.gallery_camera.dolly(scroll);
-            }
-        }
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(8, 10, 15, 255));
         let count = self.gallery_items.len();
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(8, 10, 15, 255));
         if count == 0 {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "还没有作品", egui::FontId::proportional(13.0), FAINT);
             return;
         }
-        // 布局：微弧墙，每行 5 张。
-        let columns = 5.min(count);
-        let tiles = crate::gallery3d::layout_arc(count, columns, 300.0, 220.0, 30.0);
-        // 画家算法：远的先画，近的后画盖住它。
+
+        // ---- 交互 ----
+        if response.dragged() {
+            self.gallery_carousel.drag(response.drag_delta(), count);
+        } else {
+            // 松手后偏转回中：画面自己站稳。
+            self.gallery_carousel.settle();
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                self.gallery_carousel.wheel(scroll, count);
+            }
+        }
+        if response.clicked() {
+            if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                let camera = self.gallery_carousel.camera(rect);
+                let tiles = self.gallery_carousel.layout(count, Vec2::new(300.0, 220.0));
+                let mut order: Vec<usize> = (0..tiles.len()).collect();
+                order.sort_by(|&a, &b| {
+                    tiles[a].depth(&camera).partial_cmp(&tiles[b].depth(&camera)).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut hit: Option<usize> = None;
+                for index in order {
+                    if let Some(quad) = tiles[index].screen_quad(&camera, rect) {
+                        if crate::gallery3d::point_in_quad(pointer, quad) {
+                            hit = Some(index);
+                            break;
+                        }
+                    }
+                }
+                match hit {
+                    Some(index) => {
+                        self.gallery_selected = index;
+                        self.gallery_carousel.focus_on(index);
+                    }
+                    None => self.gallery_carousel.blur(),
+                }
+            }
+        }
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        if self.gallery_carousel.advance(dt) {
+            ui.ctx().request_repaint();
+        }
+
+        // ---- 绘制 ----
+        let camera = self.gallery_carousel.camera(rect);
+        let tiles = self.gallery_carousel.layout(count, Vec2::new(300.0, 220.0));
         let mut order: Vec<usize> = (0..tiles.len()).collect();
         order.sort_by(|&a, &b| {
-            tiles[b]
-                .depth(&self.gallery_camera)
-                .partial_cmp(&tiles[a].depth(&self.gallery_camera))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            tiles[b].depth(&camera).partial_cmp(&tiles[a].depth(&camera)).unwrap_or(std::cmp::Ordering::Equal)
         });
         let painter = ui.painter().with_clip_rect(rect);
         for index in order {
-            let Some(quad) = tiles[index].screen_quad(&self.gallery_camera, rect) else {
-                continue;
-            };
-            let selected = index == self.gallery_selected;
-            // 没纹理时画一个占位四边形，让布局可见。
+            let Some(quad) = tiles[index].screen_quad(&camera, rect) else { continue; };
+            let focused = self.gallery_carousel.focus == Some(index) && self.gallery_carousel.zoom > 0.5;
             match self.gallery_items.get(index).and_then(|e| e.texture.clone()) {
                 Some(texture) => {
                     painter.add(egui::Shape::mesh(quad_mesh(texture.id(), quad)));
                 }
                 None => {
-                    painter.add(egui::Shape::mesh(quad_mesh_solid(quad, Color32::from_rgba_unmultiplied(30, 36, 48, 230))));
+                    painter.add(egui::Shape::mesh(quad_mesh_solid(
+                        quad,
+                        Color32::from_rgba_unmultiplied(30, 36, 48, 230),
+                    )));
                 }
             }
-            // 边框
+            let (width, color) = if focused {
+                (2.0, Color32::from_rgb(63, 130, 240))
+            } else {
+                (1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30))
+            };
             for pair in [(0usize, 1usize), (1, 3), (3, 2), (2, 0)] {
-                painter.line_segment(
-                    [quad[pair.0], quad[pair.1]],
-                    Stroke::new(
-                        if selected { 2.0 } else { 1.0 },
-                        if selected {
-                            Color32::from_rgb(63, 130, 240)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-                        },
-                    ),
-                );
+                painter.line_segment([quad[pair.0], quad[pair.1]], Stroke::new(width, color));
+            }
+            if focused {
+                if let Some(entry) = self.gallery_items.get(index) {
+                    let caption = entry.item.model.clone().unwrap_or_else(|| "作品".to_owned());
+                    painter.text(
+                        egui::pos2(quad[2].x, quad[2].y + 16.0),
+                        egui::Align2::LEFT_TOP,
+                        caption,
+                        egui::FontId::proportional(11.0),
+                        Color32::from_rgba_unmultiplied(180, 195, 215, 230),
+                    );
+                }
             }
         }
+
+        // 聚焦时给详情与编辑入口 —— 「看清之后能动手」。
+        if let Some(index) = self.gallery_carousel.focus {
+            if self.gallery_carousel.zoom > 0.6 {
+                if let Some(entry) = self.gallery_items.get(index) {
+                    let name = entry.item.prompt.clone().unwrap_or_else(|| "（没有提示词）".to_owned());
+                    let short: String = name.chars().take(48).collect();
+                    let bar = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 18.0, rect.bottom() - 44.0),
+                        egui::vec2(rect.width() - 36.0, 30.0),
+                    );
+                    painter.rect_filled(bar, egui::CornerRadius::same(8), Color32::from_rgba_unmultiplied(14, 18, 26, 225));
+                    painter.text(
+                        egui::pos2(bar.left() + 12.0, bar.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{short}   ·   点空白退回浏览"),
+                        egui::FontId::proportional(10.5),
+                        Color32::from_rgba_unmultiplied(160, 175, 195, 235),
+                    );
+                }
+            }
+        }
+
         ui.painter().text(
             egui::pos2(rect.left() + 16.0, rect.top() + 14.0),
             egui::Align2::LEFT_TOP,
-            format!("拖拽绕行 · 滚轮推拉 · {} 件", count),
+            format!("拖动翻页 · 点图放大 · 滚轮快翻 · {} 件", count),
             egui::FontId::proportional(10.5),
             Color32::from_rgba_unmultiplied(150, 160, 175, 200),
         );
@@ -5444,6 +5510,13 @@ fn canvas_content_rect(doc: &crate::canvas::CanvasDoc) -> Option<egui::Rect> {
 }
 
 /// 把纹理贴到任意四边形（三维投影后的四个角）。
+///
+/// `q` 的顺序固定为 左上、右上、左下、右下（屏幕坐标）。
+/// UV 也按这个顺序写：左上/右上取 v=0，左下/右下取 v=1。
+///
+/// ★ 这个顺序不能想当然：投影为了把「世界 y 向上」翻成「屏幕 y 向下」取过负号，
+///   而纹理 v 是「0 在上」。两者各自都对，合起来就会上下颠倒 ——
+///   第一版三维图库整面墙的图都是倒的，就是这个原因。
 fn quad_mesh(texture: egui::TextureId, q: [egui::Pos2; 4]) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
     mesh.texture_id = texture;
