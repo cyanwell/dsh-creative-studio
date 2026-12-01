@@ -403,6 +403,13 @@ pub struct StudioApp {
     preview_pan: egui::Vec2,
     /// 大图全屏浮层是否打开
     gallery_fullscreen: bool,
+    /// 多模型对比：同一提示词同时交给多个模型，结果并列。
+    ///
+    /// 这是参考实现里最重的一块功能，也是「工作台」与「单发生图器」的分界 ——
+    /// 单模型只能看「这张好不好」，对比才能看「哪个模型更懂这句话」。
+    compare_mode: bool,
+    /// 参与对比的 (profile_id, model) 组合。
+    compare_targets: Vec<(String, String)>,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -567,6 +574,8 @@ impl StudioApp {
         preview_zoom: 1.0,
         preview_pan: egui::Vec2::ZERO,
         gallery_fullscreen: false,
+        compare_mode: false,
+        compare_targets: Vec::new(),
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -2497,6 +2506,63 @@ impl StudioApp {
         });
     }
 
+    /// 可用于对比的 (profile_id, 显示名) 列表。
+    ///
+    /// 一个渠道配了多个模型时，每个模型单独算一项 —— 对比的意义正是「同一渠道的不同模型」
+    /// 或「不同渠道的同名模型」谁更懂这句话。
+    fn compare_candidates(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for profile in &self.profiles {
+            if profile.models.is_empty() {
+                out.push((profile.id.clone(), format!("{} · (未配模型)", profile.label)));
+                continue;
+            }
+            for model in profile.models.keys() {
+                out.push((format!("{}|{}", profile.id, model), format!("{} · {}", profile.label, model)));
+            }
+        }
+        out
+    }
+
+    /// 发一次多模型对比：同一提示词并行交给每个选中模型。
+    ///
+    /// 不做成一个「批量接口」是刻意的：每个模型本来就是一次独立的生成请求，
+    /// 失败互不影响，结果也各自进各自的 job。合成一个接口反而要把失败语义重新定义一遍。
+    fn launch_compare(&mut self) {
+        if self.compare_targets.len() < 2 {
+            return;
+        }
+        let prompt = self.image_prompt.clone();
+        if prompt.trim().is_empty() {
+            return;
+        }
+        for (key, _) in self.compare_targets.clone() {
+            let (profile_id, model) = match key.split_once('|') {
+                Some(pair) => (pair.0.to_owned(), pair.1.to_owned()),
+                None => (key.clone(), String::new()),
+            };
+            let size = if model.is_empty() {
+                "auto".to_owned()
+            } else {
+                self.model_sizes.get(&model).cloned().unwrap_or_else(|| "auto".to_owned())
+            };
+            let request = ImageGenerationRequest {
+                profile_id,
+                model,
+                prompt: prompt.clone(),
+                size,
+                quality: None,
+                output_format: None,
+                frame_count: None,
+                frame_duration_ms: None,
+                extra_body: None,
+                // 对比时每个模型只要一张：多张会和「多模型」的含义混在一起。
+                count: None,
+            };
+            self.queue(Section::CloudImage, "image_generate", ApiCall::GenerateImage(request));
+        }
+    }
+
     fn draw_cloud_image(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         if width < 900.0 {
@@ -2768,6 +2834,56 @@ impl StudioApp {
                 }
             });
         }
+        // 单模型 / 多模型对比。
+        //
+        // ★ 对比不是「一个模型出 4 张」，而是「同一句话交给 4 个模型」——
+        //   前者比的是运气，后者比的是模型对这句话的理解。所以对比模式下「数量」无意义。
+        if self.image_mode == ImageMode::Generate {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let full = ui.available_width();
+                let btn = ((full - 6.0) * 0.5).max(60.0);
+                for (mode, label) in [(false, "单模型"), (true, "多模型对比")] {
+                    let active = self.compare_mode == mode;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(btn, 30.0), egui::Sense::click());
+                    let radius = egui::CornerRadius::same(7);
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, radius, if active { Color32::from_rgba_unmultiplied(46, 92, 190, 80) } else { theme::GLASS_LO });
+                    painter.rect_stroke(rect, radius, Stroke::new(1.0, if active { ACCENT } else { theme::EDGE }), egui::StrokeKind::Inside);
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.5), if active { TEXT } else { MUTED });
+                    if response.clicked() && !active {
+                        self.compare_mode = mode;
+                    }
+                }
+            });
+            if self.compare_mode {
+                ui.add_space(8.0);
+                ui.label(RichText::new("对比模型（至少两个）").size(11.0).color(FAINT));
+                let candidates = self.compare_candidates();
+                if candidates.is_empty() {
+                    ui.label(RichText::new("还没有可用渠道 —— 先去「渠道设置」配一个。").size(11.0).color(WARN));
+                } else {
+                    egui::ScrollArea::vertical().id_salt("compare_models").max_height(120.0).show(ui, |ui| {
+                        for (profile_id, label_text) in &candidates {
+                            let picked = self.compare_targets.iter().any(|(p, _)| p == profile_id);
+                            if ui.selectable_label(picked, RichText::new(label_text).size(11.0)).clicked() {
+                                if picked {
+                                    self.compare_targets.retain(|(p, _)| p != profile_id);
+                                } else {
+                                    self.compare_targets.push((profile_id.clone(), String::new()));
+                                }
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("已选 {} 个", self.compare_targets.len()))
+                            .size(10.5)
+                            .color(FAINT),
+                    );
+                }
+            }
+        }
         ui.add_space(12.0);
         ui.label(RichText::new("提示词").strong());
         // 同上：套深色玻璃框，输入框自身透明 —— 否则这一大片白色会是整页最扎眼的地方。
@@ -2795,7 +2911,15 @@ impl StudioApp {
                             .step_by(10.0),
                     );
                 }
+                if self.compare_mode && self.compare_targets.len() < 2 {
+                    ui.label(RichText::new("对比至少要选两个模型").size(10.5).color(WARN));
+                }
                 if ui.button("生成图片").clicked() {
+                    // 对比模式下点的是同一个按钮，但发的是「多个模型各一次」。
+                    if self.compare_mode && self.compare_targets.len() >= 2 {
+                        self.launch_compare();
+                        return;
+                    }
                     let size = self.current_size(&profile, &model);
                     let request = ImageGenerationRequest {
                         profile_id: self.selected_profile_id.clone(),
