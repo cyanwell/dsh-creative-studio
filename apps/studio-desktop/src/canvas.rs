@@ -247,3 +247,176 @@ mod tests {
         assert!(b > a, "后加的要更大: a={a} b={b}");
     }
 }
+/// 画布交互结果：调用方据此决定要不要把状态推给 Core。
+#[derive(Default)]
+pub struct CanvasResponse {
+    /// 视口变了（平移/缩放/适应）。
+    pub view_changed: bool,
+    /// 节点被拖动过。
+    pub moved: Option<String>,
+    /// 选中项变了。
+    pub selection_changed: bool,
+}
+
+/// 把整块画布画出来并处理交互。
+///
+/// 交互约定（与参考实现的 tldraw 一致到能用为止）：
+/// - 滚轮缩放（以光标为锚点）
+/// - 空白处拖拽 = 平移画布
+/// - 节点上拖拽 = 移动节点
+/// - 点节点 = 选中；点空白 = 取消选中
+pub fn draw_canvas(
+    ui: &mut egui::Ui,
+    doc: &mut CanvasDoc,
+    view: &mut Viewport,
+    rect: Rect,
+) -> CanvasResponse {
+    let mut out = CanvasResponse::default();
+    // 背景板
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(12), egui::Color32::from_rgba_unmultiplied(10, 12, 18, 170));
+    draw_grid(ui, rect, view);
+
+    let response = ui.interact(rect, ui.id().with("canvas_surface"), egui::Sense::click_and_drag());
+    let origin = rect.min;
+
+    // ---- 缩放 ----
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.01 {
+            let anchor = ui.ctx().pointer_hover_pos().unwrap_or(rect.center());
+            let factor = (1.0 + scroll * 0.0018).clamp(0.9, 1.1);
+            view.zoom_at(origin, anchor, factor);
+            out.view_changed = true;
+        }
+    }
+
+    // ---- 命中测试（世界坐标，缩放后也准）----
+    let pointer = ui.ctx().pointer_hover_pos();
+    let hovered_id = pointer.and_then(|p| {
+        if !rect.contains(p) { return None; }
+        let world = view.to_world(origin, p);
+        doc.items
+            .iter()
+            .filter(|item| item.rect().contains(world.to_pos2()))
+            // 最上面那个优先。
+            .max_by_key(|item| item.z)
+            .map(|item| item.id.clone())
+    });
+
+    // ---- 拖拽 ----
+    if response.dragged() {
+        let delta = response.drag_delta() / view.zoom;
+        match hovered_id.as_deref() {
+            // 有节点：拖节点。
+            Some(id) => {
+                if let Some(item) = doc.items.iter_mut().find(|i| i.id == id) {
+                    item.pos += delta;
+                    out.moved = Some(id.to_owned());
+                }
+            }
+            // 空白：平移画布。
+            None => {
+                view.offset -= delta;
+                out.view_changed = true;
+            }
+        }
+    }
+
+    // ---- 点击选中 ----
+    if response.clicked() {
+        let target = pointer.and_then(|p| {
+            let world = view.to_world(origin, p);
+            doc.items
+                .iter()
+                .filter(|item| item.rect().contains(world.to_pos2()))
+                .max_by_key(|item| item.z)
+                .map(|item| item.id.clone())
+        });
+        for item in doc.items.iter_mut() {
+            let want = target.as_deref() == Some(item.id.as_str());
+            if item.selected != want {
+                item.selected = want;
+                out.selection_changed = true;
+            }
+        }
+    }
+
+    // ---- 绘制节点（按 z 升序，大的画在上面）----
+    let mut order: Vec<usize> = (0..doc.items.len()).collect();
+    order.sort_by_key(|&i| doc.items[i].z);
+    for index in order {
+        let item = &doc.items[index];
+        let screen_min = view.to_screen(origin, item.pos);
+        let screen_rect = Rect::from_min_size(screen_min, item.size * view.zoom);
+        // 完全在视野外的节点直接跳过：画布可能有几千个节点。
+        if !rect.intersects(screen_rect) {
+            continue;
+        }
+        let hovered = hovered_id.as_deref() == Some(item.id.as_str());
+        let painter = ui.painter().with_clip_rect(rect);
+        match item.kind {
+            CanvasKind::Image => {
+                painter.rect_filled(screen_rect, egui::CornerRadius::same(8), egui::Color32::from_rgba_unmultiplied(20, 24, 34, 230));
+                if let Some(texture) = item.texture.as_ref() {
+                    painter.image(
+                        texture.id(),
+                        screen_rect,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    painter.text(screen_rect.center(), egui::Align2::CENTER_CENTER, "图片", egui::FontId::proportional(11.0), egui::Color32::from_rgba_unmultiplied(150, 160, 175, 200));
+                }
+            }
+            CanvasKind::Text | CanvasKind::Note => {
+                painter.rect_filled(screen_rect, egui::CornerRadius::same(6), egui::Color32::from_rgba_unmultiplied(32, 38, 50, 235));
+                painter.text(
+                    screen_rect.min + egui::vec2(8.0, 8.0),
+                    egui::Align2::LEFT_TOP,
+                    &item.label,
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_rgb(210, 218, 230),
+                );
+            }
+            _ => {
+                painter.rect_filled(screen_rect, egui::CornerRadius::same(6), egui::Color32::from_rgba_unmultiplied(28, 32, 42, 220));
+            }
+        }
+        let stroke = if item.selected {
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(63, 130, 240))
+        } else if hovered {
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(63, 130, 240, 140))
+        } else {
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26))
+        };
+        painter.rect_stroke(screen_rect, egui::CornerRadius::same(8), stroke, egui::StrokeKind::Inside);
+    }
+    out
+}
+
+/// 点阵背景：跟着视口走，暗示「这张画布是无限的」。
+fn draw_grid(ui: &egui::Ui, rect: Rect, view: &Viewport) {
+    let step = 40.0 * view.zoom;
+    // 缩得太小时不画点，否则背景糊成一片。
+    if step < 10.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = egui::Color32::from_rgba_unmultiplied(120, 135, 160, 26);
+    let origin = rect.min;
+    // 只画视野内的点。
+    let start_x = (view.offset.x % 40.0) * view.zoom;
+    let start_y = (view.offset.y % 40.0) * view.zoom;
+    let mut y = rect.top() - start_y;
+    while y < rect.bottom() {
+        let mut x = rect.left() - start_x;
+        while x < rect.right() {
+            if y >= rect.top() && x >= rect.left() {
+                painter.circle_filled(egui::pos2(x, y), 1.0, color);
+            }
+            x += step;
+        }
+        y += step;
+    }
+    let _ = origin;
+}

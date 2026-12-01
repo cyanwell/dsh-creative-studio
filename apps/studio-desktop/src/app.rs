@@ -419,6 +419,12 @@ pub struct StudioApp {
     compare_mode: bool,
     /// 参与对比的 (profile_id, model) 组合。
     compare_targets: Vec<(String, String)>,
+    /// 原生无限画布。
+    ///
+    /// 参考实现里画布是浏览器里的 tldraw，我们这里**自己就是源头** ——
+    /// 节点在这儿摆放、拖动，然后推给 Core 的 /canvas 接口。
+    canvas_doc: crate::canvas::CanvasDoc,
+    canvas_view: crate::canvas::Viewport,
     /// 图库页：下一页游标；None 表示到底
     gallery_next_cursor: Option<String>,
     /// 图库页：上一页请求使用的游标（用于「加载更多」）
@@ -585,6 +591,8 @@ impl StudioApp {
         gallery_fullscreen: false,
         compare_mode: false,
         compare_targets: Vec::new(),
+        canvas_doc: crate::canvas::CanvasDoc::default(),
+        canvas_view: crate::canvas::Viewport::default(),
             image_count: 1,
             gallery_next_cursor: None,
             gallery_page_cursor: None,
@@ -2572,6 +2580,41 @@ impl StudioApp {
         }
     }
 
+    /// 把当前画廊里最近的几张作品摆到画布上。
+    ///
+    /// 这是「画布」与「图库」之间最关键的一条通路：没有它，画布永远是空的。
+    fn place_recent_on_canvas(&mut self) {
+        let picks: Vec<(String, String)> = self
+            .gallery_items
+            .iter()
+            .take(12)
+            .map(|entry| (entry.item.asset_id.clone(), entry.item.prompt.clone().unwrap_or_default()))
+            .collect();
+        let mut placed = 0usize;
+        for (asset_id, prompt) in picks {
+            // 已经在画布上的不重复放。
+            if self.canvas_doc.items.iter().any(|item| item.gallery_id.as_deref() == Some(asset_id.as_str())) {
+                continue;
+            }
+            // 简单栅格摆放：每行 4 个，间距 260×300。
+            let index = placed;
+            let col = (index % 4) as f32;
+            let row = (index / 4) as f32;
+            self.canvas_doc.add(crate::canvas::CanvasItem {
+                id: format!("gallery-{asset_id}"),
+                kind: crate::canvas::CanvasKind::Image,
+                pos: egui::vec2(col * 260.0, row * 300.0),
+                size: egui::vec2(240.0, 240.0),
+                z: 0,
+                texture: None,
+                gallery_id: Some(asset_id),
+                label: prompt,
+                selected: false,
+            });
+            placed += 1;
+        }
+    }
+
     fn draw_cloud_image(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         if width < 900.0 {
@@ -3683,8 +3726,29 @@ impl StudioApp {
                     self.draw_result(ui, "comfy_history"); self.draw_result(ui, "comfy_import");
                 });
                 theme::glass_card().show(&mut c[1], |ui| {
-                    rail_header(ui, "任务结果", Some("ComfyUI 返回内容"));
-                    theme::glass_sunken().show(ui, |ui| { ui.set_min_height(190.0); ui.vertical_centered(|ui| { ui.add_space(48.0); ui.label(RichText::new("生成结果预览").size(20.0).strong().color(TEXT)); ui.label(RichText::new("ComfyUI 返回的任务内容显示在下方").color(MUTED)); ui.add_space(48.0); }); });
+                    rail_header(ui, "画布", Some("滚轮缩放 · 拖空白平移 · 拖节点移动"));
+                    // 工具栏
+                    ui.horizontal(|ui| {
+                        if ui.small_button("适应内容").clicked() {
+                            let content = canvas_content_rect(&self.canvas_doc);
+                            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 520.0));
+                            self.canvas_view.fit(screen, content);
+                        }
+                        ui.label(RichText::new(format!("{} 个节点 · {}%", self.canvas_doc.items.len(), (self.canvas_view.zoom * 100.0).round() as i32)).size(10.5).color(FAINT));
+                        if !self.comfy_prompt.trim().is_empty() || !self.gallery_items.is_empty() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("把最近作品放上画布").clicked() {
+                                    self.place_recent_on_canvas();
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let available = ui.available_size();
+                    let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+                    crate::canvas::draw_canvas(ui, &mut self.canvas_doc, &mut self.canvas_view, rect);
+                });
+                theme::glass_card().show(&mut c[1], |ui| {
                     self.draw_result(ui, "comfy_generate");
                 });
                 theme::glass_card().show(&mut c[2], |ui| {
@@ -4908,6 +4972,13 @@ struct InspirationCase {
     prompt: String,
     category: String,
     styles: Vec<String>,
+}
+
+/// 所有节点围成的世界坐标矩形；空画布时返回 None。
+fn canvas_content_rect(doc: &crate::canvas::CanvasDoc) -> Option<egui::Rect> {
+    let mut iter = doc.items.iter();
+    let first = iter.next()?.rect();
+    Some(iter.fold(first, |acc, item| acc.union(item.rect())))
 }
 
 fn media_type_label(media_type: &str) -> &'static str {
