@@ -1810,8 +1810,11 @@ impl StudioApp {
         // ★ 高度从 0.42/520 收到 0.28/380：原来封面吃掉首屏一半，
         //   底下那排缩略图只剩一条缝 —— 而缩略图恰恰是「还能看到别的作品」的唯一入口。
         //   封面是橱窗，不是全部；留出呼吸和浏览的余地。
+        // ★ 再收一档：0.28/380 在 1127 高的窗口里占 34%，
+        //   加上下面那排缩略图和工作区入口，整页被塞满、几乎不能呼吸。
+        //   封面是橱窗，看两眼就够了；把它压到 26%，让下面三块都有位置。
         let hero_height = if has_works {
-            (width * 0.28).clamp(260.0, 380.0)
+            (width * 0.26).clamp(240.0, 330.0)
         } else {
             132.0
         };
@@ -1877,7 +1880,31 @@ impl StudioApp {
             );
             let clipped = painter.with_clip_rect(info_rect.intersect(painter.clip_rect()));
             self.backdrop.paint(&clipped, info_rect, hero_rect);
-            painter.rect_filled(info_rect, 0.0, Color32::from_rgba_unmultiplied(7, 9, 8, 96));
+            // ★ 底栏要够实，文字才读得清。
+            //   原来 alpha=96（37% 不透明），任务号/尺寸/按钮全压在一张彩图上，
+            //   对比度低到「看着脏」。底栏的作用是**把信息从图里托出来**，
+            //   所以它宁可挡掉一点图，也不能让字糊。
+            painter.rect_filled(info_rect, 0.0, Color32::from_rgba_unmultiplied(7, 9, 8, 214));
+            // 上沿一条渐隐，避免底栏和图片之间出现生硬的横切线。
+            let fade_h = 26.0f32.min(info_rect.height());
+            let fade_top = info_rect.top() - fade_h;
+            if fade_top > hero_rect.top() {
+                let steps = 8;
+                for index in 0..steps {
+                    let t = (index + 1) as f32 / steps as f32;
+                    let top = fade_top + fade_h * index as f32 / steps as f32;
+                    let bottom = fade_top + fade_h * (index + 1) as f32 / steps as f32;
+                    let alpha = (t * 214.0) as u8;
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(hero_rect.left(), top),
+                            egui::pos2(hero_rect.right(), bottom),
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(7, 9, 8, alpha),
+                    );
+                }
+            }
         } else {
             // 引导条左侧一条强调色：把"这里原本是封面位"讲清楚，不靠装饰填充。
             let bar = egui::Rect::from_min_size(
