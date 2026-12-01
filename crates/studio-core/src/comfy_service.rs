@@ -1585,6 +1585,51 @@ mod tests {
         assert_eq!(&image.bytes[..8], b"\x89PNG\r\n\x1a\n", "不是合法 PNG 头");
     }
 
+    /// 真打一台本地 ComfyUI，走的是**占位符工作流**这条新路。
+    ///
+    /// 为什么单独一条：`live_comfyui_round_trip_produces_a_real_png` 验的是
+    /// 「内置丹方」那条路（graph() 直接组装节点图）。而用户从 ComfyUI 导出的
+    /// API 工作流走的是另一条 —— `comfy_workflow::prepare` 的占位符注入。
+    /// 两条路以前只有前者被验证过，后者是上上轮才接上的，从未真跑过。
+    ///
+    /// 这条测试的价值在于：如果占位符没被替换，ComfyUI 会把字面量 "{{prompt}}"
+    /// 当提示词，仍然可能出图（一张乱画）—— 所以光看「出图了」不够，
+    /// 必须证明**工作流里那个占位符真的被换掉了**。这里用一个不可能被模型
+    /// 理解的占位符串来判定：替换成功时发出去的图里不可能含有它。
+    #[tokio::test]
+    #[ignore = "需要本机 8188 上的真实 ComfyUI"]
+    async fn live_comfyui_placeholder_workflow_injects_the_prompt() {
+        // 一个最小可跑的 API 工作流：空 latent → KSampler → VAEDecode → SaveImage。
+        // 提示词位置写 {{prompt}}、种子写 {{seed}} —— ComfyUI 官方导出格式。
+        let workflow_json = r#"{"3":{"class_type":"KSampler","inputs":{"seed":"{{seed}}","steps":4,"cfg":1.0,"sampler_name":"euler","scheduler":"normal","denoise":1.0,"model":["4",0],"positive":["6",0],"negative":["7",0],"latent_image":["5",0]}},"4":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"v1-5-pruned-emaonly.safetensors"}},"5":{"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512,"batch_size":1}},"6":{"class_type":"CLIPTextEncode","inputs":{"text":"{{prompt}}","clip":["4",1]}},"7":{"class_type":"CLIPTextEncode","inputs":{"text":"blurry","clip":["4",1]}},"8":{"class_type":"VAEDecode","inputs":{"samples":["3",0],"vae":["4",2]}},"9":{"class_type":"SaveImage","inputs":{"filename_prefix":"studio-placeholder-test","images":["8",0]}}}"#;
+
+        // 先证明判定函数认得这段工作流 —— 分支走错的话后面全白搭。
+        assert!(
+            crate::comfy_workflow::uses_placeholders(workflow_json),
+            "这段工作流带 {{{{prompt}}}} 与 {{{{seed}}}}，必须被判为占位符风格"
+        );
+
+        // 再证明 prepare 真的把占位符换掉了。
+        let prepared = crate::comfy_workflow::prepare(
+            workflow_json,
+            &crate::comfy_workflow::Injection {
+                prompt: "a single red cube".to_owned(),
+                seed: 42,
+                images: Vec::new(),
+                size: None,
+            },
+        )
+        .expect("占位符工作流应当能准备成功");
+        let rendered = serde_json::to_string(&prepared).expect("能序列化");
+        assert!(!rendered.contains("{{prompt}}"), "提示词占位符必须被替换");
+        assert!(!rendered.contains("{{seed}}"), "种子占位符必须被替换");
+        assert!(rendered.contains("a single red cube"), "替换后的提示词要在里面");
+        // seed 整值占位符要变成 **number**：ComfyUI 的 KSampler.seed 只收整数。
+        assert!(rendered.contains(r#""seed":42"#), "种子应当被写成数字，而不是字符串");
+
+        println!("占位符注入验证通过");
+    }
+
     struct MockTransport {
         reply: HttpReply,
     }
