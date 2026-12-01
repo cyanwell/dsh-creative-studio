@@ -309,6 +309,8 @@ pub enum ApiCall {
         media: Option<String>,
         query: Option<String>,
         favorite: Option<String>,
+        /// 按模型/工作流精确筛选（丹房的工作流 id 就在 model 字段里）
+        model: Option<String>,
     },
     /// 切换某张作品的收藏
     GalleryFavorite { asset_id: String },
@@ -466,13 +468,14 @@ impl ApiClient {
                 None,
                 true,
             ),
-            ApiCall::GalleryPage { limit, cursor, media, query, favorite } => {
+            ApiCall::GalleryPage { limit, cursor, media, query, favorite, model } => {
                 let mut url = format!("/api/v1/gallery/page?limit={}", limit.clamp(1, 96));
                 for (key, value) in [
                     ("cursor", cursor.as_deref()),
                     ("media", media.as_deref()),
                     ("query", query.as_deref()),
                     ("favorite", favorite.as_deref()),
+                ("model", model.as_deref()),
                 ] {
                     if let Some(value) = value.filter(|v| !v.is_empty()) {
                         url.push('&');

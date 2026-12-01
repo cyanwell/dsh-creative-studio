@@ -376,6 +376,13 @@ pub struct StudioApp {
     gallery_media: String,
     /// 图库页：只看收藏
     gallery_favorite_only: bool,
+    /// 按模型/工作流精确筛选；空 = 全部。
+    ///
+    /// 这是「继承丹房分类」的落点：丹房生成时 workflowId 会写进作品的 model，
+    /// 所以这里选一个具体模型名，就等价于「只看这一路出的图」。
+    gallery_model_filter: Option<String>,
+    /// 从当前已加载的列表里归纳出可选的分类（模型名 → 数量），随分页数据自动更新。
+    gallery_model_facets: Vec<(String, usize)>,
     /// 预览图的缩放与平移。
     ///
     /// 参考实现这块有「适应窗口 / 放大 / 缩小 / 全屏」，我们原来只有「按容器自适应」——
@@ -536,6 +543,8 @@ impl StudioApp {
             gallery_query: String::new(),
             gallery_media: String::new(),
             gallery_favorite_only: false,
+        gallery_model_filter: None,
+        gallery_model_facets: Vec::new(),
         preview_zoom: 1.0,
         preview_pan: egui::Vec2::ZERO,
             image_count: 1,
@@ -635,6 +644,7 @@ impl StudioApp {
                 media: Some(self.gallery_media.clone()),
                 query: Some(self.gallery_query.clone()),
                 favorite: self.gallery_favorite_only.then(|| "yes".to_owned()),
+                model: self.gallery_model_filter.clone(),
             },
         );
     }
@@ -658,6 +668,7 @@ impl StudioApp {
                 media: Some(self.gallery_media.clone()),
                 query: Some(self.gallery_query.clone()),
                 favorite: self.gallery_favorite_only.then(|| "yes".to_owned()),
+                model: self.gallery_model_filter.clone(),
             },
         );
     }
@@ -676,6 +687,7 @@ impl StudioApp {
                 media: Some(self.gallery_media.clone()),
                 query: Some(self.gallery_query.clone()),
                 favorite: self.gallery_favorite_only.then(|| "yes".to_owned()),
+                model: self.gallery_model_filter.clone(),
             },
         );
     }
@@ -693,6 +705,17 @@ impl StudioApp {
         self.gallery_next_cursor = page.next_cursor;
         self.gallery_loading = false;
         self.gallery_page_cursor = None;
+        // 从当前这页数据归纳「来源」分类（模型名 → 数量），按数量降序。
+        // 无 model 的条目（老数据）不参与分类 —— 给它们编一个「未知」反倒让人以为是个真来源。
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for entry in &self.gallery_items {
+            if let Some(model) = entry.item.model.as_deref().filter(|m| !m.is_empty()) {
+                *counts.entry(model.to_owned()).or_insert(0) += 1;
+            }
+        }
+        let mut facets: Vec<(String, usize)> = counts.into_iter().collect();
+        facets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.gallery_model_facets = facets;
         // 只补前 24 张缩略图：一次并发太多请求会把这台机器拖慢
         let start = if append { self.gallery_items.len().saturating_sub(incoming) } else { 0 };
         let end = self.gallery_items.len().min(start + 24);
@@ -2034,6 +2057,43 @@ impl StudioApp {
                     ui.label(RichText::new(format!("共 {shown} 件")).size(11.0).color(FAINT));
                 });
             });
+            // 第三行：按模型/工作流分类 —— 「继承丹房分类」就长在这里。
+            //
+            // 分类是从**当前已加载的这页数据**里归纳的，不是全库统计。
+            // 理由：全库统计要再跑一次聚合查询，而用户看到的分类应该和眼前这批图对得上；
+            // 翻页后分类跟着变，反而更接近「这批图有哪些来源」。
+            if !self.gallery_model_facets.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("来源").size(10.5).color(FAINT));
+                    let mut pick: Option<Option<String>> = None;
+                    let all_active = self.gallery_model_filter.is_none();
+                    if ui.selectable_label(all_active, RichText::new("全部").size(11.0)).clicked() && !all_active {
+                        pick = Some(None);
+                    }
+                    for (model, count) in self.gallery_model_facets.clone() {
+                        let active = self.gallery_model_filter.as_deref() == Some(model.as_str());
+                        let short = if model.chars().count() > 22 {
+                            format!("{}…", model.chars().take(21).collect::<String>())
+                        } else {
+                            model.clone()
+                        };
+                        if ui
+                            .selectable_label(active, RichText::new(format!("{short} · {count}")).size(11.0))
+                            .clicked()
+                            && !active
+                        {
+                            pick = Some(Some(model));
+                        }
+                    }
+                    if let Some(next) = pick {
+                        self.gallery_model_filter = next;
+                        self.gallery_page_cursor = None;
+                        self.queue_gallery_page();
+                    }
+                });
+            }
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);

@@ -797,6 +797,9 @@ async fn gallery_page(
         media: query.get("media").cloned(),
         query: query.get("query").cloned(),
         favorite: query.get("favorite").cloned(),
+        // 按模型/工作流精确筛选：丹房的工作流 id 会写进 model，
+        // 所以 ?model=danfang 就等于「只看丹房出的图」。
+        model: query.get("model").cloned(),
     };
     let core = state.core.clone();
     let video = state.video.as_ref().map(|route| route.video.clone());

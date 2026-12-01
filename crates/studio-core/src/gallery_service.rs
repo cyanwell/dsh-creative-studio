@@ -176,6 +176,13 @@ impl StudioCore {
             });
         }
 
+        // 按模型/工作流**精确**筛选 —— 「继承丹房分类」就落在这里。
+        // 丹房生成时 workflowId 会被 gallery_model_of 收进 model 字段，
+        // 所以选「danfang」就等于「只看丹房出的图」，与云端模型天然分开。
+        if let Some(model) = query.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            items.retain(|item| item.model.as_deref() == Some(model));
+        }
+
         // 收藏筛选
         match query.favorite.as_deref().map(str::trim) {
             Some("yes") => items.retain(|item| item.favorite),

@@ -97,6 +97,16 @@ pub struct GalleryQuery {
     /// yes / no / 空（= 全部）
     #[serde(default)]
     pub favorite: Option<String>,
+    /// 精确限定某个模型/工作流（如 gpt-image-2.6-sunburst、danfang）。
+    ///
+    /// ★ 为什么单独开一个字段，而不是塞进 `query`：
+    ///   `query` 是**模糊**匹配（提示词或模型名包含即可），用来搜索；
+    ///   而「按来源分类」需要的是**精确**等于 —— 搜 "danfang" 会把提示词里带这个词的
+    ///   云端图也捞出来，分类就错了。
+    ///   丹房的工作流 id 本来就会写进 payload 的 model/workflowId，所以这个字段
+    ///   天然继承了丹房的分类。
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// 批量操作的请求体。
