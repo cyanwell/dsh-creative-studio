@@ -667,15 +667,27 @@ impl StudioApp {
             self.core_recheck_left = 0;
             return;
         }
-        if self.core_recheck_left == 0 {
-            self.core_recheck_at = None;
-            self.core_state = "Core 未连接（自动启动后 12 秒内仍无应答）".to_owned();
-            self.core_tone = ERR;
-            return;
+        // ★ 重试**永不放弃**，只是越试越慢。
+        //
+        //   原来这里是「12 秒内没应答就彻底停手」—— 实测踩到了：
+        //   GUI 先起、Core 10 秒后才就绪，界面上就一直挂着「Core 未连接」，
+        //   而 Core 明明在跑（curl 打 / 是 200）。用户只能去点右上角「刷新」，
+        //   但他不知道要点。
+        //
+        //   现在的节奏：前 6 次 2 秒一档（12 秒，覆盖正常冷启动），
+        //   之后转 15 秒一档慢慢试。连上之后 recheck_at 会被清空（见上面 664 行），
+        //   所以不会白转。
+        if self.core_recheck_left > 0 {
+            self.core_recheck_left -= 1;
+            self.core_recheck_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        } else {
+            // 慢档：还在等，但不催了。文案要说清「还在试」，不是「放弃了」。
+            self.core_state = "Core 未连接（仍在重试…）".to_owned();
+            self.core_tone = WARN;
+            self.core_recheck_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
         }
-        self.core_recheck_left -= 1;
-        // 排下一次：即便这次还没起来，2 秒后还会再试。
-        self.core_recheck_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         self.queue(Section::Home, "health", ApiCall::Health);
     }
 
@@ -3690,13 +3702,29 @@ impl StudioApp {
                     if !tiers.contains_key(&self.image_tier) {
                         self.image_tier = tiers.keys().next().cloned().unwrap_or_default();
                     }
+                    // ★ 下拉里要**同时给出档位名和像素**。
+                    //
+                    //   只写 "2K" 用户不知道那是多少像素；只写 "2048x2048" 又丢掉了
+                    //   「这是第几档」的语义（而且档位名是回落逻辑的判据，不能替换）。
+                    //   两样都给，一条选项就把事情说清。
+                    let tier_label = |tier: &str, table: &std::collections::BTreeMap<String, String>| -> String {
+                        match table.get(tier) {
+                            Some(pixels) => format!("{tier} · {pixels}"),
+                            None => tier.to_owned(),
+                        }
+                    };
                     let mut chosen_tier = None;
                     egui::ComboBox::from_id_salt("image_tier")
                         .width(half - 8.0)
-                        .selected_text(if self.image_tier.is_empty() { "无规格".to_owned() } else { self.image_tier.clone() })
+                        .selected_text(if self.image_tier.is_empty() {
+                            "无规格".to_owned()
+                        } else {
+                            tier_label(&self.image_tier, &tiers)
+                        })
                         .show_ui(ui, |ui| {
-                            for tier in tiers.keys() {
-                                if ui.selectable_label(self.image_tier == *tier, tier).clicked() {
+                            for (tier, pixels) in tiers.iter() {
+                                let label = format!("{tier} · {pixels}");
+                                if ui.selectable_label(self.image_tier == *tier, label).clicked() {
                                     chosen_tier = Some(tier.clone());
                                 }
                             }
@@ -3709,7 +3737,10 @@ impl StudioApp {
             if let Some(size) = table.get(&self.image_ratio).and_then(|tiers| tiers.get(&self.image_tier)) {
                 self.image_size = size.clone();
             }
-            ui.label(RichText::new(format!("实际尺寸 {}", self.image_size)).size(10.5).monospace().color(ACCENT));
+            // ★ 这一行要如实说明「请求的可能不等于拿到的」。
+            //   实测这家中转站会把 1024x1024 变成 1254x1254、把 2048x1152 变成 2048x1153，
+            //   而 512x512 更是被完全无视。不写这一句，用户会以为程序坏了。
+            ui.label(RichText::new(format!("实际尺寸 {}（上游可能微调）", self.image_size)).size(10.5).monospace().color(ACCENT));
         } else if !caps.sizes.is_empty() {
             ui.label(RichText::new("尺寸").size(11.0).color(FAINT));
             egui::ComboBox::from_id_salt("image_size")
