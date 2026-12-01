@@ -2078,7 +2078,21 @@ fn validate_size(capability: &ModelCapability, size: &str) -> Result<(), ApiErro
     if table_size || capability.sizes.iter().any(|choice| choice == size) {
         return Ok(());
     }
-    if size == "auto" && capability.sizes.is_empty() && capability.size_table.is_empty() {
+    // ★ 能力表**全空**时，任何尺寸都放过 —— 让上游去判。
+    //
+    //   能力表全空意味着什么：用户刚在界面点「新建渠道」，填了地址和模型名，
+    //   还没点「拉取模型列表」。我们对这家上游能出什么尺寸一无所知。
+    //
+    //   原来这里只放过 `auto`，于是用户在界面上选 1024x1024（表里默认就有的那个），
+    //   点生成，Core 在**本地**就回 400「Selected size is not in the model capability table」。
+    //   请求一次都没发出去，用户看到的是一个自己无法理解的拒绝。
+    //
+    //   这是 2026-12-01 真机测试抓到的：mock 里我都传了完整能力表，
+    //   所以 409 条测试全绿也照样漏了它。
+    //
+    //   放过的边界仍然守着：真配了表却不匹配时照样拒（下面那条），
+    //   超出 8192 / 32MP 的也照样拒（再下面那条）。
+    if capability.sizes.is_empty() && capability.size_table.is_empty() {
         return Ok(());
     }
     // ★ 比例串（"3:2"）与档位串（"1K"）也要放过。
@@ -3036,6 +3050,101 @@ mod tests {
             completed.error
         );
         std::fs::remove_dir_all(data_dir).ok();
+    }
+
+    /// ★ 真机测试：**应用自己的代码路径**能不能出一张真图。
+    ///
+    /// # 为什么这条非写不可
+    ///
+    /// 2026-12-01 我用 Python 直接打 api2.ssll.asia 验证过「中转站能出图」，
+    /// 但那是**绕过应用**的：请求是我拼的、响应是我解的。
+    /// 应用里的 `generate_openai_image_with` 一次都没被执行过 ——
+    /// 它编译通过、有 mock 测试，却从没在真上游跑过。
+    ///
+    /// 差别在于：mock 只证明「我按我以为的格式发了请求」，
+    /// 不证明「上游接受这个格式、并且我能解析它真实返回的东西」。
+    /// 字段名对不对、给 b64 还是 url、宽高字段叫什么、错误体长什么样 ——
+    /// 这些只有真跑一次才知道。
+    ///
+    /// # 怎么跑
+    ///
+    /// ```text
+    /// set STUDIO_LIVE_KEY=sk-...
+    /// cargo test -p studio-core --lib live_openai_compat_generates_a_real_image -- --ignored --nocapture
+    /// ```
+    ///
+    /// **密钥只从环境变量读，不写进代码、不写进仓库。**
+    /// 没有这个变量时打印跳过原因并返回 —— 不判失败，
+    /// 因为「没给密钥」不是代码的错。
+    #[tokio::test]
+    #[ignore = "真机：需要 STUDIO_LIVE_KEY，会真的花一次额度"]
+    async fn live_openai_compat_generates_a_real_image() {
+        let Some(secret) = std::env::var("STUDIO_LIVE_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            eprintln!("跳过：没有设置 STUDIO_LIVE_KEY");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("studio-core-live-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        // 真实中转站 + 真实模型名（2026-12-01 从 /models 拉到的那 7 个之一）
+        let profile = ProfileUpsertRequest {
+            label: "SSLL 中转站".into(),
+            provider: "openai-compat".into(),
+            base_url: "https://api2.ssll.asia/v1".into(),
+            model: "gpt-image-2.6-sunburst".into(),
+            text_model: None,
+            models: BTreeMap::new(),
+        };
+        core.upsert_profile("live-ssll", profile).expect("渠道该能保存");
+        core.store_provider_credential("live-ssll", &secret)
+            .expect("密钥该能写入");
+
+        let mut generate = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        generate.profile_id = "live-ssll".into();
+        generate.model = Some("gpt-image-2.6-sunburst".into());
+        generate.prompt = "a single small red circle centered on a plain white background".into();
+        generate.size = "1024x1024".into();
+        generate.quality = None;
+
+        let (queued, _) = core
+            .enqueue_image_job(Uuid::new_v4(), &generate)
+            .expect("不该在入队阶段被拒");
+        let completed = core
+            .run_image_job(queued.job_id)
+            .await
+            .expect("执行本身不该出错");
+
+        assert_eq!(
+            completed.state,
+            JobState::Succeeded,
+            "真上游出图失败，错误：{:?}",
+            completed.error
+        );
+        assert_eq!(completed.artifacts.len(), 1, "该有且只有一张产物");
+        let artifact = &completed.artifacts[0];
+        // 不只看状态码：字节数要像一张真图，不是空壳、不是错误页。
+        assert!(
+            artifact.bytes > 10_000,
+            "产物太小，不像一张真图：{} 字节",
+            artifact.bytes
+        );
+        assert!(
+            artifact.width.unwrap_or(0) > 0 && artifact.height.unwrap_or(0) > 0,
+            "产物缺宽高，说明没解出真实尺寸：{:?}x{:?}",
+            artifact.width,
+            artifact.height
+        );
+        eprintln!(
+            "真机出图 OK：{}x{}，{} KB，media={}",
+            artifact.width.unwrap_or(0),
+            artifact.height.unwrap_or(0),
+            artifact.bytes / 1024,
+            artifact.media_type
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 多张生成：**一张失败不该让其余成功的一起作废**。
