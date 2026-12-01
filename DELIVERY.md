@@ -1,6 +1,6 @@
 # dsh-creative-studio · 交付说明
 
-> 生成于 2026-12-01 · 基线提交 `fafea989e485`
+> 生成于 2026-12-01 · 基线提交 `abca6435ba11`
 
 ## 这是什么
 
@@ -11,9 +11,9 @@
 
 ```
 发布包：D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\release-artifacts\
-　　　　dsh-creative-studio-windows-x64-fafea989e485.zip   17.3 MB
-　　　　dsh-creative-studio-source-fafea989e485.zip        1.0 MB（72 个源文件）
-　　　　dsh-creative-studio-SHA256SUMS-fafea989e485.txt
+　　　　dsh-creative-studio-windows-x64-abca6435ba11.zip   17.3 MB
+　　　　dsh-creative-studio-source-abca6435ba11.zip        1.0 MB（72 个源文件）
+　　　　dsh-creative-studio-SHA256SUMS-abca6435ba11.txt
 
 源码：  D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\
 仓库：  git@github.com:cyanwell/dsh-creative-studio.git
@@ -114,3 +114,52 @@ Sunburst、DashScope、Google、Seedream、智谱这几家的**适配器字段**
 | ④ 3D 动效 | 封面视差+变焦、图库环形轮播、卡片透视倾斜 |
 | ⑤ 真实链路 | ComfyUI ✅ / 云端 ⚠️ 缺 key |
 | ⑥ 交付 | 打包✅ 验证✅ GitHub 同步✅ |
+
+---
+
+## 2026-12-01 补记（第 46 轮）
+
+### 这一版新增的验证
+
+**云端出图，走应用自己的代码路径。**
+
+之前我用 Python 直接打中转站，证明的是「服务能出图」，不是「这个程序能出图」。
+新加的 `live_openai_compat_generates_a_real_image` 走 `enqueue_image_job` → `run_image_job`
+→ 适配器 → 真实上游 → 解析 → 落盘，实测结果：
+
+```
+真机出图 OK：1254x1254，856 KB，media=image/png
+```
+
+**它当场抓到一个 mock 测试全绿也漏掉的 bug：**
+能力表全空时（用户刚建渠道、还没拉模型列表），连默认的 1024x1024 都会被本地拒掉，
+回 `Selected size is not in the model capability table` —— 请求一次都没发出去。已修。
+
+### 与参考实现的逐项对照（数出来的，不是估的）
+
+16 个核心模块：12 个等价实现、2 个我们不需要、2 个真缺（一个用不上、一个没 key）。
+**主干已对齐。** 之前写的「约 72%」是低估 —— 那是我拿模块数当分母，没算清哪些根本不该有。
+
+### 目录变了
+
+源码从 `_work\` 迁到 `51-形象\形象工程\`（家目录）。
+构建产物仍在 `_work\studio-target\` —— 因为 `51-形象` 关了 ACL 继承，
+rustc 的子进程写不进去。**没有改目录权限**，而是把 target 挪出去。
+
+### 验证清单（这一版实测过的）
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 495 条测试 | `cargo test --workspace` | 全绿，410+4 ignored / 40 / 14 / 9 / 21 |
+| 云端真机出图 | 走应用 enqueue→run 路径 | 1254x1254 / 856 KB |
+| 包内服务端 | 解压后直接跑 | HTTP 200 |
+| 包内桌面端 | 用户双击确认 | 窗口、logo、背景均正常 |
+| 包可解压 | `ZipFile.ExtractToDirectory` | 10 文件 / 50.2 MB，无重复条目 |
+| ComfyUI | 真机本机 8188 | 943 KB PNG |
+
+### 仍然没验证的
+
+- **GIF 动图**：代码路径有、有单元测试，但没用真 key 跑过一次动图。
+- **编辑（参考图）**：同上。
+- **视频剪辑**：没有视频素材，没跑过真实的「上传→切片→导出」。
+- **拆图层 / 灵感素材代理**：参考实现里有，我们没做（前者要 Seedream key，后者桌面端用不上）。
