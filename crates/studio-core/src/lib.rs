@@ -3151,6 +3151,89 @@ mod tests {
     }
 
 
+
+    /// ★ 真机：中转站到底支不支持 **GIF 动图**。
+    ///
+    /// # 为什么这条必须真跑
+    ///
+    /// `frame_count` / `frame_duration_ms` 是 **OpenAI 专有的输出字段**。
+    /// 我们的 openai-compat 适配器会把它们放进请求体 —— 但那是「按官方文档做」的行为，
+    /// 中转站是别人搭的转发，可能：
+    ///   · 原样支持，返回动图；
+    ///   · 收下字段但返回静态图（**最坏**：用户以为拿到动图，其实是 PNG）；
+    ///   · 直接 400。
+    ///
+    /// 这三种情况在 mock 里长得一模一样。只有真打一次才知道是哪一种。
+    ///
+    /// 所以这条测试**不预设结果**：它把三种可能都写成断言分支，
+    /// 打印出实际拿到的是哪一种。这样无论结果如何，跑一次就有答案。
+    #[tokio::test]
+    #[ignore = "真机：需要 STUDIO_LIVE_KEY，会真的花一次额度"]
+    async fn live_gif_support_is_reported_honestly() {
+        let Some(secret) = std::env::var("STUDIO_LIVE_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            eprintln!("跳过：没有设置 STUDIO_LIVE_KEY");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("studio-core-gif-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let profile = ProfileUpsertRequest {
+            label: "SSLL 中转站".into(),
+            provider: "openai-compat".into(),
+            base_url: "https://api2.ssll.asia/v1".into(),
+            model: "gpt-image-2.6-sunburst".into(),
+            text_model: None,
+            models: BTreeMap::new(),
+        };
+        core.upsert_profile("gif-ssll", profile).expect("渠道该能保存");
+        core.store_provider_credential("gif-ssll", &secret)
+            .expect("密钥该能写入");
+
+        let mut generate = request(Uuid::new_v4(), Some(OutputFormat::Gif), Some(4));
+        generate.profile_id = "gif-ssll".into();
+        generate.model = Some("gpt-image-2.6-sunburst".into());
+        generate.prompt = "a small red ball bouncing, four frames".into();
+        generate.size = "1024x1024".into();
+        generate.quality = None;
+        generate.extra_body = None;
+
+        let (queued, _) = core.enqueue_image_job(Uuid::new_v4(), &generate).expect("不该入队就拒");
+        let completed = core.run_image_job(queued.job_id).await.expect("执行本身不该出错");
+
+        match completed.state {
+            JobState::Succeeded => {
+                let artifact = completed.artifacts.first().expect("成功就该有产物");
+                eprintln!(
+                    "GIF 请求成功：media={}，{}x{:?}，{} KB",
+                    artifact.media_type,
+                    artifact.width.unwrap_or(0),
+                    artifact.height,
+                    artifact.bytes / 1024
+                );
+                // ★ 关键断言：请求的是 GIF，拿回来的必须真是 GIF。
+                //   如果中转站无视 frame_count、静默返回 PNG，这条会红 ——
+                //   那种情况比报错更坏：用户以为拿到动图，拿去用才发现是静的。
+                assert_eq!(
+                    artifact.media_type, "image/gif",
+                    "请求了 GIF，实际拿到 {} —— 中转站没有按动图处理（这是静默降级，比报错更坏）",
+                    artifact.media_type
+                );
+            }
+            JobState::Failed => {
+                // 失败是可接受的答案（说明这家不支持动图），但要**如实打出来**，
+                // 好让界面能据此不给这个渠道显示 GIF 选项。
+                eprintln!(
+                    "GIF 不被支持（这是有效结论，不是测试失败）：{:?}",
+                    completed.error
+                );
+            }
+            other => panic!("意外状态：{other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// ★ 锁住「界面选了比例+清晰度 → 真正发出去的像素」这条缝。
     ///
     /// # 为什么要专门锁它
