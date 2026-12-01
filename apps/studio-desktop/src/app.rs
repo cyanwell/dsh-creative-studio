@@ -289,6 +289,8 @@ pub struct StudioApp {
     core_connected: bool,
     /// 顶栏 logo 的纹理句柄。懒加载一次，之后每帧复用。
     brand_logo: Option<egui::TextureHandle>,
+    /// 首页空态背景。同上，只在还没有作品时用到。
+    brand_hero: Option<egui::TextureHandle>,
     /// Core 从「没连上」变成「就绪」的那一刻要不要补拉首屏数据。
     ///
     /// 踩过：`refresh_all` 在启动时一口气发出 7 个请求，而那时 Core 可能还没起来 ——
@@ -519,6 +521,7 @@ impl StudioApp {
             core_recheck_left: 0,
             core_connected: false,
             brand_logo: None,
+            brand_hero: None,
             pending_first_paint: false,
             api_origin: api_origin_for_port(std::env::var("CREATIVE_STUDIO_PORT").ok().as_deref()),
             pairing_token: String::new(),
@@ -1362,6 +1365,21 @@ impl StudioApp {
                 if reply.http_status < 400 && tone != ERR {
                     match label.as_str() {
                         "profile_save" | "provider_credential_save" | "provider_credential_clear" => {
+                            // ★ 这三件事**必须有回执**。
+                            //
+                            //   原来保存完只默默刷新列表 —— 用户点了「保存密钥」，
+                            //   界面什么都不说，他不知道自己存成没存成，只能去猜。
+                            //   而密钥这种东西「猜」的代价很高：猜存上了，真去出图，
+                            //   报 401；猜没存上，又去存一遍。
+                            //
+                            //   一句话说清「存了 / 清了」，比任何动画都有用。
+                            self.save_status = match label.as_str() {
+                                "profile_save" => "渠道信息已保存".to_owned(),
+                                "provider_credential_save" => {
+                                    "密钥已写入 Core（存入系统凭据管理器，界面不回显）".to_owned()
+                                }
+                                _ => "密钥已清除".to_owned(),
+                            };
                             self.queue(Section::Profiles, "profiles", ApiCall::Profiles);
                         }
                         "video_create" | "video_edit" | "video_clip_attach" => {
@@ -1878,9 +1896,48 @@ impl StudioApp {
                 Color32::from_rgba_unmultiplied(4, 8, 20, alpha),
             );
         }
-        painter.rect_filled(hero_rect, hero_radius, if selected.and_then(|e| e.texture.as_ref()).is_some() { Color32::from_rgb(12, 16, 24) } else { theme::GLASS });
-        if selected.and_then(|e| e.texture.as_ref()).is_none() {
+        // ★ 空态铺背景图，有作品时不铺。
+        //
+        //   爀曦的判断：背景太花会抢图的戏。他是对的 —— 这条引导条在有作品时
+        //   显示的是封面大图，底下垫一层极光只会把画面搅浑。
+        //   所以它只在「还没有第一件作品」那一刻出现，像空房间里的一束光。
+        let showing_cover = selected.and_then(|e| e.texture.as_ref()).is_some();
+        if !showing_cover && !has_works {
+            if self.brand_hero.is_none() {
+                self.brand_hero = brand::hero().map(|image| {
+                    ui.ctx().load_texture(
+                        "brand_hero",
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [image.width, image.height],
+                            &image.rgba,
+                        ),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+            }
+            if let Some(tex) = &self.brand_hero {
+                // 按「铺满」取 UV：图是 3:2、框更宽，横向铺满、纵向居中裁。
+                let tex_ratio = tex.size()[0] as f32 / tex.size()[1] as f32;
+                let box_ratio = hero_rect.width() / hero_rect.height().max(1.0);
+                let uv = if box_ratio > tex_ratio {
+                    let visible = tex_ratio / box_ratio;
+                    let pad = (1.0 - visible) * 0.5;
+                    egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+                } else {
+                    let visible = box_ratio / tex_ratio;
+                    let pad = (1.0 - visible) * 0.5;
+                    egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+                };
+                painter.image(tex.id(), hero_rect, uv, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+            } else {
+                painter.rect_filled(hero_rect, hero_radius, theme::GLASS);
+            }
             // 空态也给一点光，玻璃才有质感
+            theme::paint_glass_sheen(&painter, hero_rect, theme::RADIUS_PANEL);
+        } else if showing_cover {
+            painter.rect_filled(hero_rect, hero_radius, Color32::from_rgb(12, 16, 24));
+        } else {
+            painter.rect_filled(hero_rect, hero_radius, theme::GLASS);
             theme::paint_glass_sheen(&painter, hero_rect, theme::RADIUS_PANEL);
         }
         painter.rect_stroke(hero_rect, hero_radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)), egui::StrokeKind::Inside);
@@ -4575,6 +4632,21 @@ impl StudioApp {
     fn draw_profiles(&mut self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("渠道与连接设置").strong().color(TEXT));
         ui.label(RichText::new("连接配对、服务渠道和模型能力分区管理。密钥仅写入 Core，不在界面回显。").color(MUTED));
+        // ★ 保存回执必须显示在**这一页**。
+        //
+        //   原来 `save_status` 只在首页和生成资产区渲染 —— 而「保存密钥」这个动作
+        //   发生在渠道页。结果是：提示写得好好的，用户一个字也看不见，
+        //   点完「保存」界面毫无反应，只能靠猜。
+        //   这类问题不报错、不掉帧，只是把人晾在那儿。
+        if !self.save_status.is_empty() {
+            ui.add_space(4.0);
+            let tone = if self.save_status.contains("失败") || self.save_status.contains("无法") {
+                WARN
+            } else {
+                OK
+            };
+            ui.label(RichText::new(&self.save_status).size(theme::text::CAPTION).color(tone));
+        }
         ui.add_space(6.0);
         self.draw_dsh_pairing(ui);
         self.draw_image_gen_import(ui);
