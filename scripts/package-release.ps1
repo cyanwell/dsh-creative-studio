@@ -322,7 +322,16 @@ try {
                     $studioLauncherBytes = [byte[]]([byte[]](0xef, 0xbb, 0xbf) + $studioLauncherBytes)
                 }
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/start-studio.ps1') -Bytes $studioLauncherBytes -Timestamp $timestamp
-                $studioStartCmd = '@echo off' + $nl + 'setlocal' + $nl + 'chcp 65001 >nul' + $nl + 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0start-studio.ps1" -Port ' + $ServerPort + $nl + 'if errorlevel 1 pause' + $nl
+                # ★ 必须是 Bypass，不能是 RemoteSigned。
+                #
+                #   本机实测：五个 scope 的 ExecutionPolicy 全是 Undefined，
+                #   此时 RemoteSigned 会直接拒绝加载 start-studio.ps1（脚本未签名），
+                #   而 cmd 里那一行失败**不显示任何东西** ——
+                #   用户双击 start-studio.cmd，看到的就是「什么都没发生」。
+                #   这是交付包里最难查的一类缺陷：不是崩溃，是静默。
+                #
+                #   Bypass 只影响这一次 powershell 调用，不改系统策略。
+                $studioStartCmd = '@echo off' + $nl + 'setlocal' + $nl + 'chcp 65001 >nul' + $nl + 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-studio.ps1" -Port ' + $ServerPort + $nl + 'if errorlevel 1 (' + $nl + '  echo.' + $nl + '  echo 启动失败。若提示脚本被禁止运行，请手动执行：' + $nl + '  echo   powershell -ExecutionPolicy Bypass -File "%~dp0start-studio.ps1"' + $nl + '  pause' + $nl + ')' + $nl
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/start-studio.cmd') -Bytes ([System.Text.Encoding]::ASCII.GetBytes($studioStartCmd)) -Timestamp $timestamp
                 $manifest = [ordered]@{
                     architecture = 'windows-amd64'
