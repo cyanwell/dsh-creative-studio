@@ -331,7 +331,7 @@ try {
                 #   这是交付包里最难查的一类缺陷：不是崩溃，是静默。
                 #
                 #   Bypass 只影响这一次 powershell 调用，不改系统策略。
-                $studioStartCmd = '@echo off' + $nl + 'setlocal' + $nl + 'chcp 65001 >nul' + $nl + 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-studio.ps1" -Port ' + $ServerPort + $nl + 'if errorlevel 1 (' + $nl + '  echo.' + $nl + '  echo 启动失败。若提示脚本被禁止运行，请手动执行：' + $nl + '  echo   powershell -ExecutionPolicy Bypass -File "%~dp0start-studio.ps1"' + $nl + '  pause' + $nl + ')' + $nl
+                $studioStartCmd = '@echo off' + $nl + 'setlocal' + $nl + 'chcp 65001 >nul' + $nl + 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-studio.ps1" -Port ' + $ServerPort + $nl + 'if errorlevel 1 echo Startup failed. Try: powershell -ExecutionPolicy Bypass -File start-studio.ps1' + $nl + 'if errorlevel 1 pause' + $nl
                 Add-ZipBytes -Archive $archive -Name ($binaryPrefix + '/start-studio.cmd') -Bytes ([System.Text.Encoding]::ASCII.GetBytes($studioStartCmd)) -Timestamp $timestamp
                 $manifest = [ordered]@{
                     architecture = 'windows-amd64'
