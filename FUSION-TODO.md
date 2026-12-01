@@ -989,3 +989,35 @@ panicked at app.rs:6193: no entry found for key
 
 但 **`start-studio.cmd` 双击这条路径本身**，最终没能在干净环境下确认 ——
 被 360 拦了。这条要如实写进交付说明。
+
+## 三十二、目录迁移（2026-12-01）
+
+爀曦指出：我把整个工程塞在灵魂目录根下的 `_work/` 里，那是家，不该当工位。
+
+### 迁到哪
+
+```
+源码  D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native
+产物  D:\AI\yanqing-soul\_work\studio-target（target 不能放家目录，见下）
+```
+
+### 迁移时踩的四个坑
+
+1. **`Get-ChildItem -Include` 不递归不生效** —— 批量改 49 个脚本时第一次跑改到 0 个，换成 `-Filter`（逐扩展名）才对。
+
+2. **PowerShell 5.1 读 `.ps1` 默认按 ANSI(GBK)** —— 我把脚本用无 BOM 的 UTF-8 重写，
+   里面的中文路径「形象工程」被解成乱码，`Set-Location` 全部失败。
+   **修法：含中文的 .ps1 必须带 UTF-8 BOM。** 37 个脚本加了 BOM。
+
+3. **`51-形象` 关了 ACL 继承（`AreAccessRulesProtected=True`）** ——
+   我本人能往那写，但 **rustc 的子进程不继承权限**，构建报 `拒绝访问 (os error 5)`。
+   ★ **没有去改爀曦的目录权限**，而是把 `CARGO_TARGET_DIR` 指到 `_work/studio-target`。
+   源码留在家目录，构建产物放工位 —— 两边各得其所。
+
+4. **清理 `_work` 释放 17 GB**：删了旧工程（含 10.4 GB `target`）和 16 个 `b*` 临时构建目录（约 6.8 GB）。
+   `_work` 从 18.7 GB → 1.4 GB。
+
+### 迁移的判据
+
+不是「文件搬过去了」，是**「搬完之后还能构建出两个 exe」**。
+实测：`studio-server.exe` 26 MB + `dsh-creative-studio.exe` 22 MB，`Finished release in 24m 33s`。

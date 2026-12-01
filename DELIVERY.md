@@ -10,12 +10,12 @@
 ## 目录
 
 ```
-发布包：D:\AI\yanqing-soul\_work\dsh-creative-studio-native\release-artifacts\
+发布包：D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\release-artifacts\
 　　　　dsh-creative-studio-windows-x64-fafea989e485.zip   17.3 MB
 　　　　dsh-creative-studio-source-fafea989e485.zip        1.0 MB（72 个源文件）
 　　　　dsh-creative-studio-SHA256SUMS-fafea989e485.txt
 
-源码：  D:\AI\yanqing-soul\_work\dsh-creative-studio-native\
+源码：  D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\
 仓库：  git@github.com:cyanwell/dsh-creative-studio.git
 ```
 
