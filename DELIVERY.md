@@ -1,6 +1,6 @@
 # dsh-creative-studio · 交付说明
 
-> 生成于 2026-12-01 · 基线提交 `abca6435ba11`
+> 生成于 2026-12-01 · 基线提交 `c492025b8948`
 
 ## 这是什么
 
@@ -11,9 +11,9 @@
 
 ```
 发布包：D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\release-artifacts\
-　　　　dsh-creative-studio-windows-x64-abca6435ba11.zip   17.3 MB
-　　　　dsh-creative-studio-source-abca6435ba11.zip        1.0 MB（72 个源文件）
-　　　　dsh-creative-studio-SHA256SUMS-abca6435ba11.txt
+　　　　dsh-creative-studio-windows-x64-c492025b8948.zip   17.3 MB
+　　　　dsh-creative-studio-source-c492025b8948.zip        1.0 MB（72 个源文件）
+　　　　dsh-creative-studio-SHA256SUMS-c492025b8948.txt
 
 源码：  D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\
 仓库：  git@github.com:cyanwell/dsh-creative-studio.git
@@ -163,3 +163,23 @@ rustc 的子进程写不进去。**没有改目录权限**，而是把 target �
 - **编辑（参考图）**：同上。
 - **视频剪辑**：没有视频素材，没跑过真实的「上传→切片→导出」。
 - **拆图层 / 灵感素材代理**：参考实现里有，我们没做（前者要 Seedream key，后者桌面端用不上）。
+
+### 最终验证（第 48 轮，版本 c492025b8948）
+
+| 项 | 证据 |
+|---|---|
+| 包可解压 | `ZipFile.ExtractToDirectory` → 10 文件 / 50.2 MB，无重复条目 |
+| 包内服务端 | 解压后直接跑 → `HTTP 200 dsh-creative-studio Core API v1` |
+| 测试 | 495 条全绿（410 + 5 ignored / 40 / 14 / 9 / 21） |
+| 云端真机出图 | 走应用 enqueue→run 路径 → 1254x1254 / 856 KB |
+| 桌面端 | 用户双击确认：窗口、logo、空态背景均正常 |
+
+### 这一版最后修的一个
+
+DSH 配对的失败提示原来是**一句话盖三种原因**：
+读不到凭据 → `unwrap_or_default()` → 空串 → 格式校验失败 → 显示「请先用当前 Windows 账户启动 Studio Core」。
+
+问题是 Core **可能正在跑**，只是凭据读不出来（换了 Windows 账户 / 凭据被清理）。
+那句提示把人支去重开 Core，他开了还是不行，而真正的原因一个字都没说。
+
+现在分三种说法：读不到 / 是空的 / 格式不符。
