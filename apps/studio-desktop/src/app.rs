@@ -2354,7 +2354,30 @@ impl StudioApp {
                                     let crop = actual / target;
                                     egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - crop) * 0.5), egui::pos2(1.0, (1.0 + crop) * 0.5))
                                 };
-                                painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                                // ★ 3D 倾斜：指针在卡片里的位置决定它朝哪边转。
+                                //
+                                //   用四角变形而不是真 3D 矩阵 —— 卡片是平面，
+                                //   只要让**近侧边变长、远侧边变短**，人眼就读出「它转向我了」。
+                                //   hover=0 时 tilt 也是 0，所以静止状态下完全不歪。
+                                let (tilt_x, tilt_y) = if hover > 0.01 {
+                                    match ui.ctx().pointer_hover_pos() {
+                                        Some(pointer) => {
+                                            let nx = ((pointer.x - image_rect.center().x) / (image_rect.width() * 0.5)).clamp(-1.0, 1.0);
+                                            let ny = ((pointer.y - image_rect.center().y) / (image_rect.height() * 0.5)).clamp(-1.0, 1.0);
+                                            (nx * hover, ny * hover)
+                                        }
+                                        None => (0.0, 0.0),
+                                    }
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                if tilt_x.abs() > 0.01 || tilt_y.abs() > 0.01 {
+                                    // depth 给 0.10：再大就成「纸片翻折」，不是卡片了。
+                                    let corners = theme::card_corners(image_rect, tilt_x, tilt_y, 0.10);
+                                    theme::paint_quad_textured(painter, texture.id(), corners, uv, Color32::WHITE);
+                                } else {
+                                    painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                                }
                             } else {
                                 painter.rect_filled(image_rect, egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, theme::GLASS_LO);
                                 painter.text(image_rect.center(), egui::Align2::CENTER_CENTER, "载入中", egui::FontId::proportional(12.0), FAINT);
@@ -6162,7 +6185,16 @@ mod tests {
 
     #[test]
     fn gpt_image_two_defaults_resolve_ratio_to_literal_pixels() {
+        // ★ 必须给 id —— 这正是一条被「只跑 studio-core」掩盖了很久的回归。
+        //
+        //   我给 effective_size_table 加了一条「没配渠道时给通用档位」的兜底分支，
+        //   判据是 `profile.id.is_empty()`。而 Profile::default() 的 id 恰好是空串，
+        //   于是这个测试走进了兜底分支，拿到的 tier 叫 "1K" 而不是 "standard"。
+        //
+        //   回归一直存在，只是 desktop crate 的测试从来没被跑过 ——
+        //   runtest.cmd 写的是 `-p studio-core --lib`。
         let profile = Profile {
+            id: "test-profile".into(),
             provider: "openai-compatible".into(),
             ..Profile::default()
         };

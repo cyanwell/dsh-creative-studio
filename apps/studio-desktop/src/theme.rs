@@ -1049,3 +1049,57 @@ pub fn entry_card(ui: &mut egui::Ui, index: usize, title: &str, subtitle: &str) 
     }
     response
 }
+
+
+#[cfg(test)]
+mod tilt_tests {
+    use super::*;
+    use egui::{pos2, Rect, Vec2};
+
+    fn rect() -> Rect {
+        Rect::from_min_size(pos2(100.0, 50.0), Vec2::new(200.0, 160.0))
+    }
+
+    #[test]
+    fn with_no_tilt_the_corners_are_the_original_rectangle() {
+        // ★ 这条最重要：静止状态下卡片**必须一点都不能歪**。
+        //   倾斜只在指针靠近时出现；常驻歪着会让整屏图看起来是斜的。
+        let q = card_corners(rect(), 0.0, 0.0, 0.10);
+        assert!((q[0].x - rect().left()).abs() < 0.01);
+        assert!((q[0].y - rect().top()).abs() < 0.01);
+        assert!((q[3].x - rect().right()).abs() < 0.01);
+        assert!((q[3].y - rect().bottom()).abs() < 0.01);
+    }
+
+    #[test]
+    fn tilting_keeps_the_far_side_shorter_than_the_near_side() {
+        // 透视的判据：近侧边比远侧边长。倾斜错了会变成「纸片翻折」，比不做还难看。
+        let q = card_corners(rect(), 1.0, 0.0, 0.10);
+        let left_h = (q[2].y - q[0].y).abs();
+        let right_h = (q[3].y - q[1].y).abs();
+        assert!((left_h - right_h).abs() > 1.0, "两侧高度应当不等: {left_h} vs {right_h}");
+    }
+
+    #[test]
+    fn tilt_direction_follows_the_pointer_side() {
+        // 指针在右半边 → 右边靠近 → 右边更高。反过来就是「跟你反着转」。
+        let right = card_corners(rect(), 1.0, 0.0, 0.10);
+        let right_side = (right[3].y - right[1].y).abs();
+        let left_side = (right[2].y - right[0].y).abs();
+        assert!(right_side > left_side, "指针在右，右边应当更高（更近）");
+
+        let left = card_corners(rect(), -1.0, 0.0, 0.10);
+        let left_side = (left[2].y - left[0].y).abs();
+        let right_side2 = (left[3].y - left[1].y).abs();
+        assert!(left_side > right_side2, "指针在左，左边应当更高（更近）");
+    }
+
+    #[test]
+    fn tilt_stays_subtle_at_the_configured_depth() {
+        // depth=0.10 时最极端也只缩 10% —— 超过就是翻折感，不是卡片了。
+        let q = card_corners(rect(), 1.0, 1.0, 0.10);
+        let max_inset = 40.0; // 远大于 10% 的任何合理表现都算失败
+        assert!(q[0].x <= rect().left() + max_inset);
+        assert!(q[0].y <= rect().top() + max_inset);
+    }
+}
