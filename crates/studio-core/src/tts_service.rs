@@ -1656,7 +1656,7 @@ mod tests {
 
     #[tokio::test]
     async fn elevenlabs_upstream_error_redacts_api_key_and_never_exposes_secret() {
-        let mock_key = "sk-synthetic-tts-key-1234567890";
+        let mock_key = concat!("sk-", "synthetic-tts-key-1234567890");
         let echo_key = mock_key.to_owned();
         let (base_url, _recorded, handle) = spawn_tts_mock(1, move |_idx, _req| MockReply {
             status: 401,

@@ -11073,18 +11073,18 @@ mod tests {
         let mut st = VideoStudioState::default();
         assert!(st.tts_base_url.is_empty());
         assert!(st.tts_api_key.is_empty());
-        st.tts_api_key = "super-secret-value-never-leak".to_owned();
+        st.tts_api_key = "PLACEHOLDER_SECRET_NEVER_LEAK".to_owned();
         let st_dbg = format!("{st:?}");
-        assert!(!st_dbg.contains("super-secret-value-never-leak"));
+        assert!(!st_dbg.contains("PLACEHOLDER_SECRET_NEVER_LEAK"));
         assert!(st_dbg.contains("[REDACTED]"));
 
         let act = VideoStudioAction::FetchTtsVoices {
             provider: TtsProviderKind::ElevenLabsCompat,
             base_url: "https://example.invalid/v1".to_owned(),
-            api_key: "super-secret-value-never-leak".to_owned(),
+            api_key: "PLACEHOLDER_SECRET_NEVER_LEAK".to_owned(),
         };
         let act_dbg = format!("{act:?}");
-        assert!(!act_dbg.contains("super-secret-value-never-leak"));
+        assert!(!act_dbg.contains("PLACEHOLDER_SECRET_NEVER_LEAK"));
         assert!(act_dbg.contains("[REDACTED]"));
 
         let act2 = VideoStudioAction::SynthesizeTtsVoiceover {

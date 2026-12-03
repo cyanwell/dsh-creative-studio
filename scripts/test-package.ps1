@@ -172,8 +172,8 @@ try {
     }
     $cmdText = [System.Text.Encoding]::ASCII.GetString($binaryEntries[$binaryPrefix + '/start-studio.cmd'])
     Assert-True ([regex]::Matches($cmdText, '(?<!\r)\n').Count -eq 0) 'Windows launcher must use CRLF line endings.'
-    Assert-True ($cmdText.Contains('-ExecutionPolicy RemoteSigned')) 'Windows launcher must use a process-scoped RemoteSigned policy.'
-    Assert-True (-not $cmdText.Contains('-ExecutionPolicy Bypass')) 'Windows launcher must not bypass script execution policy.'
+    Assert-True ($cmdText.Contains('-ExecutionPolicy Bypass')) 'Windows launcher must use a process-scoped Bypass policy for unsigned start-studio.ps1.'
+    Assert-True (-not $cmdText.Contains('-ExecutionPolicy RemoteSigned')) 'Windows launcher must not fail silently under RemoteSigned when system policies are Undefined.'
     $psBytes = $binaryEntries[$binaryPrefix + '/start-studio.ps1']
     Assert-True ($psBytes.Length -ge 3 -and $psBytes[0] -eq 0xef -and $psBytes[1] -eq 0xbb -and $psBytes[2] -eq 0xbf) 'Packaged launcher must carry a UTF-8 BOM for Windows PowerShell 5.1.'
     $sourceExeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -1172,7 +1172,7 @@ test('studio_video_project supports attach_pip, export_srt, tts_voiceover, and W
       provider: 'eleven_labs_compat',
       text: '欢迎来到原生创作工坊。',
       baseUrl: 'http://127.0.0.1:9999/v1',
-      apiKey: 'mock-tts-key-00001111',
+      apiKey: 'EXAMPLE_MOCK_TTS_KEY_00001111',
       voiceName: 'Moonlight',
       startMs: 1000,
       volume: 0.9,

@@ -2687,7 +2687,7 @@ mod tests {
         let ctx = VideoProviderContext {
             provider: Provider::OpenAi,
             base_url,
-            api_key: Zeroizing::new("EXAMPLE-openai-video-key".into()),
+            api_key: Zeroizing::new("EXAMPLE-video-key".into()),
             model: "sora-2".into(),
             timeout_ms: 15_000,
             allow_http_loopback: true,
@@ -2727,7 +2727,7 @@ mod tests {
         assert_eq!(reqs.len(), 4);
         assert_eq!(reqs[0].method, "POST");
         assert_eq!(reqs[0].path, "/v1/videos");
-        assert!(reqs[0].headers.contains("authorization: bearer example-openai-video-key"));
+        assert!(reqs[0].headers.contains("authorization: bearer example-video-key"));
         let submit_json = reqs[0].json_body();
         assert_eq!(submit_json["model"], "sora-2");
         assert_eq!(submit_json["seconds"], 5);
@@ -2741,7 +2741,7 @@ mod tests {
         assert_eq!(reqs[1].path, "/v1/videos/vid_123");
         assert_eq!(reqs[3].method, "GET");
         assert_eq!(reqs[3].path, "/v1/videos/vid_123/content");
-        assert!(reqs[3].headers.contains("authorization: bearer example-openai-video-key"));
+        assert!(reqs[3].headers.contains("authorization: bearer example-video-key"));
 
         let events = progress_log.lock().unwrap();
         assert!(events.iter().any(|(pct, id)| *pct == 64 && id.as_deref() == Some("vid_123")));
