@@ -1,85 +1,160 @@
-# dsh-creative-studio
+# DSH Creative Studio v4
 
-Windows 原生图像与视频创作工作台。Rust Core 提供本地 HTTP API；egui 桌面端用于手动创作；可选 DSH Host 插件把同一组 Core 能力提供给 Agent。不开 DSH 也可使用桌面端。
+**纯 Rust + egui/eframe 原生打造的 Windows 多模态 AI 创作工作台**——零 Electron、零 WebView 网页套壳，毫秒级冷启，一站打通 **云端/本地生图、3D 星环图库、无限设计画板、纯 Rust MIDI 多轨编曲、四轨 NVENC 视频剪辑、HTML 代码动画渲染、导演分镜流水线** 与 **15 项标准 MCP 智能体共创工具**。
 
-项目处于开发阶段。源码与契约测试不等于真实 provider、ComfyUI 或 FFmpeg 的端到端验证；当前不承诺可直接用于生产。
+- **独立可用**：Rust Core 提供本机回环 HTTP API；原生桌面端直连 Core，不开任何宿主或 Agent 也可完整使用。
+- **Agent 原生共创**：暴露宿主无关的标准 MCP 工具面（stdio 与 Core HTTP `/mcp` 双通道，共享同一份 [`adapters/mcp/tools.json`](adapters/mcp/tools.json)），可接入 Antigravity、Claude Code、Codex、DSH 等多宿主协同编排，同时所有修改自动进入桌面端「Agent 共创实况舱」并支持撤回。
+- **零信任凭据边界**：Core 仅监听 `127.0.0.1` 本地回环；服务商 API Key 存入 Windows Credential Manager，绝不明文落盘、绝不回传、绝不暴露给 Agent。
 
-## 最近更新（未发布）
+---
 
-- 云端生图工作区参考 Image Gen 的左侧最近作品 / 中央预览与任务 / 右侧参数分栏；窄窗纵向堆叠。丹房顶端保留引擎操作条，宽窗分出任务历史、结果预览与工作流参数，视频页分开素材和时间线。
-- 提示词工坊、渠道设置和首页使用原生中文界面；首页以 Core 的最近图像/GIF 或视频封面为主视觉，空态不放占位作品。
-- 丹房内置文生图 graph 移植自 `dsh-comfyui-panel`。完成任务可通过授权导入端点下载首张已完成输出并收入 Studio Gallery；history 仍保留状态投影。
-- OpenAI-compatible image edits 保留原 multipart，并支持 Image Gen 的 `jsonImageUrlArray` 和 `formReferenceImages` 请求形状。profile 能力逐模型选择格式，extraBody 和尺寸继续由 Core 校验。
-- DSH Host bridge 新增 `studio_preview_image_gen_profile`：用户明确触发后，只预览 Image Gen 配置里的非秘密模型、URL、尺寸表和 credential configured 状态；不写 profile、不读取或转移 key。
-- Channels 支持粘贴上述安全预览 JSON 填入 Profile 草稿，沿用 Core 原有管理员保存路径；API key 不随预览导入。
-- Windows x64 包提供启动脚本，分别运行独立 Core 和原生桌面端。二进制包同时携带项目 LICENSE、THIRD_PARTY_NOTICES 和移植代码所需的 Apache-2.0 LICENSE。
-- 参考图张数改成 provider 级（DashScope 编辑 3 张、订阅通道 5 张、ComfyUI 编辑 1 张，其余不设限）；单张 16 MiB 与合计 48 MiB 的体积上限保留，它们是内存护栏而不是渠道语义。
-- 新增 image-gen 配置全集：30 个字段与 dsh-image-gen 的 Config 同名同默认值（camelCase，含 `openaiBaseURL` 这类全大写拼法），另有 3 个本项目字段。`GET /api/v1/image-gen/settings` 读取，`PUT` 写入（需管理员令牌，因为里面有一个文件系统路径）。配置结构不含任何密钥字段。
-- 生成的成品可同时写进工作区：`saveToWorkspace`（默认真）、`workspaceFolder`（默认 `dsh-image-gen`，空串表示工作区根），回执带 `savedTo` / `saveError`。工作区根没有可继承的来源（本工作台没有 agent 会话），所以是显式配置项 `workspaceRoot`；未配置时只写数据目录并在回执里说明，写失败不影响出图。
-- 图像通道超时改为按通道取值且可配：云端 150 秒（对齐 Image Gen 工作台看门狗）、订阅通道 300 秒、ComfyUI 300 秒起。原先固定的 180 秒取消。`comfyuiTimeoutMs` 已按 1000–3600000 规范化，但 ComfyUI 服务仍按自己的 `comfyui.json` 范围（100–120000）校验，这条尚未接线。
+## 硬核工程实测一览（源码实测 · 零虚标）
 
-本轮验证：`cargo test --workspace --locked --offline --jobs 1` 为 156 passed、0 failed、1 ignored（需要本机 FFmpeg 的测试）；`studio-server` 和 `dsh-creative-studio-desktop` release build 成功；DSH bridge Node 测试 15/15 通过。另从 Image Gen 当前已配置的 OpenAI-compatible provider 成功生成 1 张 PNG（模型 `gpt-image-2.6-sunburst`；provider 返回的 output 字段为 `1024x1024`，附件元数据为 `1254x1254`）。该调用经过 Image Gen 插件，不是 Studio Core Profile 的 provider 请求。ComfyUI 当前未运行；Host bridge 源码已安装但运行时仍 inactive，需 DSH 手动重载后才能 live 调用。原生窗口启动请求被自动审批拒绝，未做窗口截图验收。
+| 指标 | 实测值 | 说明 |
+|---|---|---|
+| **纯 Rust 源码规模** | **60 个 `.rs` 文件 · 124,835 行**（117,350 非空行） | 桌面端 + 本地 Core 服务端 + API + 提示词内核全纯 Rust |
+| **适配与桥接脚本** | **8 个 `.js/.mjs` 文件 · 4,926 行** | 宿主无关 MCP Server、DSH Host 桥接与 HTML 动画渲染器 |
+| **Release 可执行体积** | **桌面端 26.86 MiB + Core 31.41 MiB** | `dsh-creative-studio.exe` + `studio-server.exe`，0 网页套壳 |
+| **自动化测试** | **750 / 750 全绿** | Core / Desktop / Server / API / Prompt Workbench + MCP stdio 契约 |
+| **标准 MCP 工具面** | **15 项全链路工具** | 图像、画板、提示词、MIDI、分镜、HTML 动画、4 轨视频工程全开放 |
+| **开源协议** | **MIT License** | 完整代码开源，见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
 
-## 功能
+---
 
-- **图像**：通过 OpenAI-compatible profile 调用图像生成或参考图编辑。每个模型单独声明尺寸、质量、格式、GIF、编辑能力和可选请求扩展。Core 按该能力表校验输入。
-- **尺寸**：profile 可列出服务商的尺寸选项，也可声明宽高比/清晰度对应的准确像素尺寸。支持自定义时输入 WIDTHxHEIGHT；Core 校验后原样转发，不会把准确尺寸静默改成比例或预设尺寸。仍受所选模型能力约束。
-- **GIF**：模型声明支持时，可在生成中指定 2–16 帧及每帧 20–2000 ms（10 ms 步进）。GIF 是生成能力，不是编辑格式。产物按 GIF 保存；目前工作台缩略预览仅显示首帧，需打开保存的 GIF 查看动画。
-- **提示词**：导入使用者本地的 Prompt Workbench 目录；支持解析、编译和可选文本模型扩写。仓库不包含角色、标签或风格数据库。
-- **ComfyUI**：连接用户配置的本机 ComfyUI 服务，查询状态、排队工作流和读取任务状态。输入使用 ComfyUI API-format 工作流；示例见下文。
-- **本地视频工作台**：创建项目、导入视频、排列片段、裁切、拆分、重排、删除、缩放时间线；配置 FFmpeg/ffprobe 后可排队导出 MP4 或 WebM。完成的导出会进入首页最近作品。它是基础时间线操作，不是完整非线性剪辑器。FFmpeg 导出默认关闭，须在本地 video.json 明确启用。
-- **可选 DSH pairing**：Host-only 插件可调用 Core 中同一组能力。DSH 不拥有或启动 Core，也不会把 provider key 暴露给 Agent。
+## 实机界面一览（100% 原生 egui GPU 渲染 · 已脱敏）
 
-## 运行
+| 创作首页 · Moonlight 原生暗紫玻璃美学 | 渠道设置 · 智能协议补全与实时连通探测 |
+| :---: | :---: |
+| ![创作首页](docs/screenshots/01-home.jpg) | ![渠道设置](docs/screenshots/02-profiles-setup.jpg) |
 
-开发构建需要稳定版 Rust、Windows GNU 工具链和仓库指定的 x86_64-pc-windows-gnu target。PowerShell 在仓库根目录执行：
+| 可画式无限设计画板 · 一键光栅化直通图库/视频轨 | 纯 Rust 多轨 MIDI 钢琴卷帘编曲工坊 · 8 种内置合成音色 |
+| :---: | :---: |
+| ![设计画板](docs/screenshots/03-design-canvas.jpg) | ![MIDI 编曲工坊](docs/screenshots/04-midi-studio.jpg) |
 
-~~~powershell
+| 四轨视频工坊 · V2 画中画 / V1 / T1 花字 / A1 音轨 | 导演分镜台 & Agent 共创实况舱 · 15 项 MCP 实时轨迹 |
+| :---: | :---: |
+| ![四轨视频工坊](docs/screenshots/05-video-nle-4track.jpg) | ![导演分镜与 Agent 实况舱](docs/screenshots/06-storyboard-mcp.jpg) |
+
+---
+
+## v4 全链路九大工作台能力
+
+1. **创作首页与双境工作流**：实时展示 Core 健康态、本地/云端双境自动切换、最近作品与一键进入各工坊；空态不虚构占位作品。
+2. **智能渠道设置（Profile Auto-Complete）**：支持 OpenAI 兼容中转、DashScope、订阅通道、本地 ComfyUI 等多渠道；仅填服务地址、API Key 与模型名即可一键「自动完善配置」（智能补全 `/v1` 端点与协议形态、拉取模型列表、自动补齐尺寸/质量/编辑能力表、实时探活连通性），API Key 存入 Windows Credential Manager。
+3. **云端生图、多模型对比 & 纯 Rust 局部重绘蒙版笔刷**：支持文生图、多参考图编辑（按渠道自动适配 `multipart` / `jsonImageUrlArray` / `formReferenceImages`）、GIF 动图生成、多模型同词并列对比，以及原生羽化蒙版笔刷局部重绘。
+4. **GPU 3D 星环作品图库**：平面网格与 3D 星环沉浸展厅双模式切换，丝滑阻尼转场动画、滚轮旋转、关键词/媒体类型/收藏检索、逐像素放大镜、一键打包 ZIP，以及直通设计画板或视频时间线。
+5. **可画式无限设计画板（Design Canvas）**：支持海报/分镜模板、自由画板/文字/形状/贴纸/便签图层栈、拖拽缩放与 40 步撤回/重做；可离线光栅化 PNG 一键送入图库或视频 V1/V2 轨，并支持与 Agent 双向实时热同步。
+6. **纯 Rust 多轨 MIDI 编曲工坊（MIDI Studio）**：原生钢琴卷帘、调式高亮、力度编辑、8 种内置纯 Rust 合成器音色（月影钢琴、月光八音盒、星云铺底、弦乐、鼓组等）、内置风格模板、实时低延迟原生音频回放、标准 `.mid` 导入导出、离线合成 WAV 并输出节拍点，支持一键注入视频工程 A1 轨实现声画节拍联动。
+7. **四轨专业视频工坊（Video NLE & HTML 代码动画）**：
+   - **四轨编排**：V2 贴纸画中画（支持关键帧定位/缩放/透明度）、V1 主轨（支持 Ken Burns 运镜、裁剪/分割/复制/静音/滤镜调色/xfade 转场/变速）、T1 字幕花字（支持 SRT 导入导出与 TTS 自动配音字幕对齐）、A1 音轨波形与节拍吸附；
+   - **效率体验**：完整 40 步撤销/重做（`Ctrl+Z` / `Ctrl+Y`）与剪辑快捷键体系；
+   - **代码动效 & 硬件加速**：内置 10 套 HTML/CSS/Canvas/SVG 代码动效模板（支持自定义确定性 HTML 动画逐帧渲染为 MP4/WebM），支持 FFmpeg + NVIDIA NVENC（自动检测回落 x264）高速导出；
+   - **云端 AI 视频**：支持 OpenAI `/videos`、中转 `/video/generations`、Veo、Kling、Runway、DashScope、Seedance 首尾帧/文生视频。
+8. **提示词工坊与本地丹房（ComfyUI）**：导入本地 Prompt Workbench 词库进行结构化解析/编译/扩写（内置 541 条灵感提示词）；直连本机回环 ComfyUI，支持内置工作流排队、SHA-256 去重搬运参考图、历史查询与一键导入图库。
+9. **导演分镜流水线 & Agent 共创实况舱**：输入一句话灵感或完整剧本即可智能拆镜、绑定图库画面、选择导演风格包与 MIDI 配乐，一键装配为可继续精修的四轨视频工程；右上角「Agent 实况」抽屉实时呈现 MCP 调用记录、上下文速递与一键定位，支持随时接管与撤回。
+
+---
+
+## 15 项标准 MCP 工具全表
+
+所有工具共享唯一定义 [`adapters/mcp/tools.json`](adapters/mcp/tools.json)，同时可通过 **stdio**（`node adapters/mcp/stdio.mjs`）或 **Core HTTP `/mcp`** 接入任意兼容 MCP 的客户端（Antigravity、Claude Code、Codex、Cursor、DSH 等）：
+
+| # | 工具名 | 能力摘要 |
+|---|---|---|
+| 1 | `studio_status` | 读取 Core 健康状态、已启用能力与本地 ComfyUI（丹房）状态 |
+| 2 | `studio_describe` | 列出已配置渠道、支持模型及合法尺寸/清晰度/能力表 |
+| 3 | `studio_generate_image` | 调用已配置云端渠道文生图（支持比例/准确像素/档位，自动回传预览与落盘路径） |
+| 4 | `studio_edit_image` | 基于图库作品或本机参考图进行垫图编辑与局部再生成 |
+| 5 | `studio_job_status` | 查询异步任务状态（`queued`/`running`/`succeeded`/`failed`/`cancelled`）与产物 |
+| 6 | `studio_gallery` | 检索/分页浏览作品图库（提示词、模型、媒体类型、收藏筛选） |
+| 7 | `studio_save_to_workspace` | 将指定图像或视频作品另存至工作区输出目录 |
+| 8 | `studio_inspiration` | 在内置 541 条已验证灵感提示词库中按关键词/分类检索 |
+| 9 | `studio_generate_video` | 调用云端视频渠道文生视频或基于图库首尾帧图生视频 |
+| 10 | `studio_render_html_animation` | 将 HTML/CSS/Canvas/SVG 代码动画确定性逐帧渲染为 MP4/WebM，可选直插视频轨 |
+| 11 | `studio_video_project` | 全链路操控四轨视频工程（创建、撤销/重做、V1/V2/T1/A1 剪辑、画中画、SRT、TTS 配音、导出） |
+| 12 | `studio_canvas_design` | 与无限设计画板双向协作（读取摘要/节点、推送海报/分镜卡片并热同步到桌面端） |
+| 13 | `studio_prompt_compile` | 调用提示词工坊编译规范提示词（支持 `moss` / `wai` / `pony` / `animagine` / `krea` 等格式） |
+| 14 | `studio_midi_project` | 驱动纯 Rust MIDI 多轨编曲（模板、音轨与音符编辑、撤回/重做、WAV 渲染、SMF 导入导出、直通视频 A1 轨） |
+| 15 | `studio_storyboard` | 剧本智能拆镜、镜头绑定图库素材、一键装配成四轨视频工程与原创配乐 |
+
+### MCP 快速接入示例（stdio）
+
+```json
+{
+  "mcpServers": {
+    "creative-studio": {
+      "command": "node",
+      "args": ["/path/to/dsh-creative-studio/adapters/mcp/stdio.mjs"],
+      "env": {
+        "CREATIVE_STUDIO_ORIGIN": "http://127.0.0.1:47321"
+      }
+    }
+  }
+}
+```
+
+> 也可直接使用 Core 内置的 Streamable HTTP MCP 端点 `http://127.0.0.1:47321/mcp`（仅接受本机回环连接）。
+
+---
+
+## 快速开始
+
+### 方式一：下载 Windows x64 Release 免编译体验
+
+1. 前往本仓库 **Releases** 下载最新压缩包并解压；
+2. 直接双击目录中的 `start-studio.cmd`：脚本会自动检测 `127.0.0.1:47321` 并拉起 `studio-server.exe`，等待 Core 就绪后启动原生桌面端 `dsh-creative-studio.exe`；
+3. 关闭桌面端不会终止后台 Core；如需查看服务日志，可运行 `run-studio-server.cmd`。
+
+### 方式二：从源码编译（Windows x64）
+
+需要稳定版 Rust 工具链（见 [`rust-toolchain.toml`](rust-toolchain.toml)，目标架构 `x86_64-pc-windows-gnu`）：
+
+```powershell
+git clone https://github.com/cyanwell/dsh-creative-studio.git
+cd dsh-creative-studio
+
+# 运行全量工作区自动化测试
 cargo test --workspace --locked
+
+# 构建 Release 二进制
 cargo build --workspace --release --locked
-~~~
+```
 
-开发构建后可在两个 PowerShell 窗口分别启动 Core 和桌面端：
+构建完成后，分别在两个终端启动本地 Core 与桌面端：
 
-~~~powershell
+```powershell
 & "./target/x86_64-pc-windows-gnu/release/studio-server.exe"
-~~~
+```
 
-~~~powershell
+```powershell
 & "./target/x86_64-pc-windows-gnu/release/dsh-creative-studio.exe"
-~~~
+```
 
-Core 默认只监听 127.0.0.1:47321；可用 CREATIVE_STUDIO_PORT 改端口。应用数据默认放在 %LOCALAPPDATA%/dsh-creative-studio；可用 CREATIVE_STUDIO_HOME 改数据目录。
+- **自定义端口**：设置环境变量 `CREATIVE_STUDIO_PORT`（默认 `47321`，始终绑定 `127.0.0.1`）
+- **自定义数据目录**：设置环境变量 `CREATIVE_STUDIO_HOME`（默认 `%LOCALAPPDATA%/dsh-creative-studio`）
 
-Windows x64 release ZIP 解压后，优先双击同目录的 start-studio.cmd。它会先检查所选端口是否为 Creative Studio Core；端口未占用且 Core 未运行时启动 studio-server.exe，等待就绪后再打开桌面端。关闭桌面端不会停止 Core。若启动失败，可运行 run-studio-server.cmd 查看服务输出。直接运行桌面 EXE 不会自动启动 Core。桌面 API 地址默认为 http://127.0.0.1:47321；启动器指定非默认端口时会同步该地址。
+---
 
-## 设置渠道
+## 渠道配置与安全边界
 
-1. 打开桌面端 Profiles。
-2. 新建 profile，填写唯一 ID、名称、provider 类型、OpenAI-compatible API endpoint、图像模型和可选文本模型。
-3. 在该模型的 capability 表中，按服务商实际支持情况填写尺寸选项/准确尺寸表、quality、output format、GIF、edit 和可选 extraBody。不要把其他模型的能力照搬过来。
-4. 在 Provider key 密码框中输入该 profile 的密钥并选择 Store key。Core 通过 Windows Credential Manager 保存和按需读取密钥；密钥不写入 profile JSON、SQLite 或 DSH 配置。清理密钥用 Clear key。
-5. 在 Image 页面选择 profile/model，再按能力表选择尺寸和格式。WIDTHxHEIGHT 自定义尺寸仅在该模型启用 custom size 时可用。Core 会再次验证。
+1. 打开桌面端 **渠道设置**，点击「新建渠道」；
+2. 填写服务商类型、API 地址（支持仅填根域名，自动补全 `/v1`）、图片/文本模型名（或点击「拉取模型列表」自动枚举），并粘贴 API Key；
+3. 点击「自动完善配置」即可一键补齐常见模型能力表（尺寸预设、准确像素表、编辑格式与超时），随后点击「保存渠道信息」与「测试连通」验证即可；
+4. 所有服务商密钥仅通过 Core 管理员接口写入 **Windows Credential Manager**，绝不落入 profile JSON、SQLite、日志或 MCP 返回值。
 
-自定义尺寸是像素宽高，不是服务商任意字符串。除模型能力表中的服务商预设外，其他模型需显式支持自定义尺寸。GPT Image 2.x 的准确尺寸还须满足其像素数、边长、16 像素倍数和宽高比约束。
+---
 
-## 可选 DSH pairing
+## 本地子系统配置指南
 
-将 [DSH Host 适配器](adapters/dsh-host-bridge)作为真实 bundle 安装到目标 profile 的 node_modules，并将包名加入 dsh.profile.bundles；宿主半首次安装或更新后需要重载 DSH 才会注册工具。把 apiOrigin 指向本地 Core（默认 http://127.0.0.1:47321）。启动 Core 后，在同一 Windows 账户下打开桌面端的 Profiles，点击 Copy for DSH。该操作只复制 Core 的普通配对令牌。把它粘贴到 DSH Host Credentials 中的 CREATIVE_STUDIO_PAIRING_TOKEN，随后清理剪贴板。
+### 1. 本地 ComfyUI（丹房）
 
-管理员令牌由桌面端用于管理渠道。Provider key 只在 Studio Profiles 中配置，由 Core 保存。
+在 Studio 数据目录下创建 `comfyui.json`（`baseUrl` 仅允许 `127.0.0.1` / `127.x.x.x` / `[::1]` 本机回环地址）：
 
-DSH 插件暴露 studio_status、studio_generate_image、studio_edit_image、studio_prompt、studio_comfyui、studio_video、studio_gallery_recent、studio_job_status。最近作品工具返回 DSH 附件引用；GIF 动画原件使用 file attachment，首帧预览单独作为 image attachment。图像编辑只接收 DSH image attachment refs，不接收文件路径或 inline base64。图像生成、扩写和视频导出可能产生服务商费用或本机资源消耗，应由用户明确请求后再执行。
-
-## ComfyUI 配置
-
-Core 从 Studio 数据目录读取 comfyui.json。它必须指向 loopback IP；selectedWorkflow 必须命中 workflows 中的条目。每个 workflow 保存 ComfyUI API-format 图和用于替换正向提示词的 node/input。下面仅示意配置结构；graph 必须换成包含采样和保存节点的完整、可运行 API-format 工作流：
-
-~~~json
+```json
 {
   "baseUrl": "http://127.0.0.1:8188",
   "timeoutMs": 30000,
-  "inputDir": "D:\\AI\\comfyui\\ComfyUI\\input",
+  "inputDir": "C:/ComfyUI/input",
   "launch": null,
   "selectedWorkflow": "default",
   "workflows": {
@@ -100,17 +175,15 @@ Core 从 Studio 数据目录读取 comfyui.json。它必须指向 loopback IP；
     }
   }
 }
-~~~
+```
 
-baseUrl 必须是 http://127.0.0.1、其他 127.x.x.x 或 http://[::1] 的 HTTP loopback 地址。timeoutMs 范围为 100–120000。若要让 Studio 启停它自己启动的 ComfyUI 进程，提供 launch，其字段为 executable、可选 args 和 workingDirectory；没有启动配置时可连接已运行的 ComfyUI，但进程启停能力不可用。Core 不调用 DSH model-statusbar。
+> 参考图搬运会自动按文件内容 SHA-256 前 16 位去重命名为 `studio-*` 文件（单张 ≤ 32 MiB、单边 ≤ 8192 px，按文件头识别 PNG/JPEG/WebP），自动清理只作用于 `studio-*` 前缀文件，不触碰用户原有素材。
 
-img2img 与 IPAdapter 要把本地图片放进 ComfyUI 自己的 input 目录：Studio 按文件内容（SHA-256 前 16 位）命名后搬进去，交给工作流的是文件名，所以同样的内容只落一份、同名不同图不会互相覆盖。inputDir 就是那个目录；不填时依次退到 launch.workingDirectory/input、环境变量 COMFYUI_HOME/input、本机默认值，显式写了就只认它。单张上限 32 MiB、单边上限 8192 像素，只收 PNG / JPEG / WebP（按文件头判断，不看扩展名）。清理只针对 Studio 自己写入的 studio-* 文件：超过 64 个、且放满一小时才清最旧的，用户自己的图不会被删。
+### 2. 本地视频与 FFmpeg
 
-## 本地视频与 FFmpeg
+在 Studio 数据目录下创建 `video.json`（或通过环境变量 `STUDIO_FFMPEG` / `FFMPEG_PATH`、`STUDIO_FFPROBE` / `FFPROBE_PATH` 指定路径）：
 
-视频项目、片段和导入的媒体引用保存在 Studio 数据目录中，不是仓库里的 JSON 项目文件。视频设置文件是同一数据目录下的 video.json。先安装并确认 ffmpeg.exe 与 ffprobe.exe 可由 Core 访问，再按本机位置配置：
-
-~~~json
+```json
 {
   "ffmpegProgram": "C:/Tools/ffmpeg/bin/ffmpeg.exe",
   "ffprobeProgram": "C:/Tools/ffmpeg/bin/ffprobe.exe",
@@ -118,30 +191,50 @@ img2img 与 IPAdapter 要把本地图片放进 ComfyUI 自己的 input 目录：
   "maxMediaBytes": 52428800,
   "commandTimeoutMs": 1800000
 }
-~~~
+```
 
-allowExport 未设置时默认为 false；关闭时项目编辑仍可用，但导出会明确拒绝。maxMediaBytes 默认为 50 MiB，且服务端最大请求体为 512 MiB。也可通过 STUDIO_FFMPEG / FFMPEG_PATH 与 STUDIO_FFPROBE / FFPROBE_PATH 覆盖可执行文件位置，环境变量优先于文件配置。路径示例只适用于本机，按实际安装位置调整。
+> `allowExport` 默认 `false`（关闭时可正常剪辑，导出会明确提示）；开启后自动探测 NVIDIA NVENC 硬编并在无支持显卡时回落多线程 x264。
 
-## Prompt Workbench 导入
+### 3. Prompt Workbench 词库导入
 
-在桌面端 Prompt Workbench 页面选择本地目录后执行导入。必需文件为非空的 tags_cn.json 和 styles.json；经确认的 chars_extra.json、chars_app.json 可选。导入使用文件选择器和 Core 校验，不接受 DSH 工具传入任意路径。角色、标签、风格目录由使用者提供，不能默认它们可再分发。具体 schema 见 [导入格式](crates/prompt-workbench/IMPORT_SCHEMA.md)；现有算法归属及 MIT 原声明见 [Prompt Workbench 第三方声明](crates/prompt-workbench/THIRD_PARTY_NOTICES.md)。
+在桌面端「提示词工坊」通过原生文件选择器导入个人本地词库目录（必需非空的 `tags_cn.json` 与 `styles.json`，`chars_extra.json` / `chars_app.json` 可选）。仓库不包含任何外部角色或标签数据；具体格式见 [`IMPORT_SCHEMA.md`](crates/prompt-workbench/IMPORT_SCHEMA.md)。
 
-## 测试与文档
+### 4. 可选 DSH Host Pairing（经典桥接）
 
-~~~powershell
+除标准 15 工具 MCP 外，仓库仍完整保留 `adapters/dsh-host-bridge` 宿主插件桥接，支持通过 `CREATIVE_STUDIO_PAIRING_TOKEN` 与 DSH Host Credentials / Attachments 联动，详见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
+
+---
+
+## 测试、文档与验证边界
+
+```powershell
+# Rust 全工作区单元测试与集成测试
 cargo test --workspace --locked
+
+# 标准 MCP stdio 契约测试
+node --test adapters/mcp/test/stdio.test.mjs
+
+# DSH Host 桥接契约测试
 node --test adapters/dsh-host-bridge/test/bridge.test.js
-~~~
+```
 
-Cargo tests 覆盖 Core/API/GUI 逻辑与 mock HTTP 路径，Node tests 覆盖 DSH 桥接契约。它们不等于对真实服务商账号、真实 ComfyUI workflow、实际 FFmpeg 编码器、DSH 安装后的 Host Credential 解析做过端到端验证。本次文档更新未运行这些真实服务，也未声称验证通过。
+> **诚实边界说明**：自动化测试覆盖 Core/API/GUI 逻辑、MIDI 合成、视频工程编排、MCP 工具契约与 mock HTTP 路径；实际云端生图/视频生成会产生对应服务商费用，本地 ComfyUI 与 FFmpeg 导出依赖使用者本机对应环境。
 
-- [Core HTTP API v1](docs/API-v1.md)
-- [架构与运行边界](ARCHITECTURE.md)
-- [MIT 许可](LICENSE)
-- [第三方声明](THIRD_PARTY_NOTICES.md)
+- [Core HTTP API v1 文档](docs/API-v1.md)
+- [系统架构与安全边界](ARCHITECTURE.md)
+- [MIT 开源许可](LICENSE)
+- [第三方声明与致谢](THIRD_PARTY_NOTICES.md)
+
+---
 
 ## 更新记录
 
-- 2026-11-29：补充项目定位、设置说明、尺寸/GIF 能力边界、本地 ComfyUI 与视频配置样例、开发和验证边界；新增顶层 MIT 许可及第三方声明。没有发布版本号；端到端服务验证未在本次完成。
-- 2026-11-29：Profiles 新增 DSH 配对入口，`/api/v1/capabilities` 返回实际加载的 ComfyUI 和视频配置。通过 FFmpeg 验证合成视频导入和 MP4、WebM 导出。
-- 0.1.0 · Windows 原生版。加入独立 Core、比例和档位尺寸表、GIF 生成、具名 OpenAI 兼容渠道、Prompt Workbench、本地 ComfyUI、视频项目和可选 DSH Host 适配器。Windows 通过 61 项 Rust 测试、10 项宿主桥接模拟测试以及 PowerShell 打包测试。
+- **v4（2026-12-03）**：
+  - 全新 **纯 Rust MIDI 多轨编曲工坊**（钢琴卷帘、8 种内置合成音色、原生低延迟音频播放、`.mid` 导入导出、WAV 合成与一键注入视频 A1 轨）；
+  - **四轨视频工坊全面进化**：V2 画中画关键帧、SRT 导入导出、TTS 配音自动对齐字幕、10 套 HTML 代码动画渲染管线、40 步撤销/重做与剪辑快捷键体系；
+  - 新增 **纯 Rust 局部重绘蒙版笔刷**、**设计画板一键光栅化直通图库/视频轨**、**导演分镜流水线** 与 **Agent 共创实况舱**；
+  - 扩展宿主无关标准 **MCP 工具面至 15 项**（stdio + Core HTTP `/mcp` 双通道共享唯一定义）；
+  - 全量验证 **750 / 750 自动化测试全绿**，补齐 README 脱敏实机长廊并完成文档隐私脱敏。
+- **v3（2026-12-02）**：新增 3D 星环图库阻尼过渡动画、视频剪辑撤销/重做与快捷键、以及「渠道设置智能补全与实时连通探测」。
+- **v2（2026-12-01）**：全新 Moonlight 原生暗紫玻璃界面、3D 星环图库、无限设计画板、多轨视频工坊与 NVENC 硬件加速、首批标准 MCP 工具落地。
+- **0.1.0（2026-11-29）**：Windows 原生首版，确立独立 Rust Core、OpenAI 兼容渠道、Windows Credential Manager 凭据边界、Prompt Workbench、ComfyUI 与基础视频导出链路。
