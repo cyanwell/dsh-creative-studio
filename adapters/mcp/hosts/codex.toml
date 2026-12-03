@@ -1,0 +1,28 @@
+# OpenAI Codex CLI · Creative Studio MCP 配置模板（13 工具）
+# 放置位置：~/.codex/config.toml（全局）或 <项目根目录>/.codex/config.toml（项目级）
+#
+# 说明：
+# 1. 请先启动 Creative Studio Core（studio-server.exe，默认监听 http://127.0.0.1:47321）。
+# 2. 若系统 PATH 中没有 Node >= 20，请将 command 改为 node.exe 的绝对路径（推荐使用正斜杠）。
+# 3. 视频生成 / HTML 动画渲染 / FFmpeg 导出可能持续数分钟，已将 tool_timeout_sec 设为 600。
+
+[mcp_servers.creative-studio]
+command = "node"
+args = [
+  "<PATH_TO_CREATIVE_STUDIO>/adapters/mcp/stdio.mjs",
+]
+startup_timeout_sec = 15
+tool_timeout_sec = 600
+enabled = true
+
+[mcp_servers.creative-studio.env]
+CREATIVE_STUDIO_PORT = "47321"
+# 如需指定完整回环源（优先于 CREATIVE_STUDIO_PORT）：
+# CREATIVE_STUDIO_ORIGIN = "http://127.0.0.1:47321"
+
+# ── 备选：Streamable HTTP 腿（直连 Core 内置 /mcp，无需 Node；但参考图编辑仅收图库资产，不读本机路径）──
+# [mcp_servers.creative-studio]
+# url = "http://127.0.0.1:47321/mcp"
+# startup_timeout_sec = 15
+# tool_timeout_sec = 600
+# enabled = true

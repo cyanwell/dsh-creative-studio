@@ -681,6 +681,18 @@ pub enum JobState {
     Cancelled,
 }
 
+impl JobState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactRef {
@@ -822,6 +834,543 @@ pub struct DanfangOverrides {
 pub enum RequestValidationError {
     #[error(transparent)]
     Api(#[from] ApiError),
+}
+
+// ───────────────────── 视频生成 · HTML 动画 · 多轨特效共享协议 ─────────────────────
+
+/// 云端 API 视频生成协议类型。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoProtocol {
+    /// 按渠道 provider 与 model 名称自动推导协议。
+    #[default]
+    Auto,
+    /// OpenAI `/videos` 异步视频生成接口（Sora 系列及标准兼容站）。
+    OpenAiVideos,
+    /// 通用中转站 `/video/generations` 异步提交 + 轮询接口。
+    CompatVideoGenerations,
+    /// Google Veo（Gemini `predictLongRunning` / operations 轮询）。
+    GoogleVeo,
+    /// 可灵 Kling 异步任务接口。
+    Kling,
+    /// Runway 异步视频接口。
+    Runway,
+    /// 阿里云百炼 DashScope 异步视频合成接口。
+    DashScopeVideo,
+    /// 火山引擎方舟 Seedance 异步视频接口。
+    SeedanceArk,
+}
+
+impl VideoProtocol {
+    pub const ALL: [Self; 8] = [
+        Self::Auto,
+        Self::OpenAiVideos,
+        Self::CompatVideoGenerations,
+        Self::GoogleVeo,
+        Self::Kling,
+        Self::Runway,
+        Self::DashScopeVideo,
+        Self::SeedanceArk,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OpenAiVideos => "open-ai-videos",
+            Self::CompatVideoGenerations => "compat-video-generations",
+            Self::GoogleVeo => "google-veo",
+            Self::Kling => "kling",
+            Self::Runway => "runway",
+            Self::DashScopeVideo => "dash-scope-video",
+            Self::SeedanceArk => "seedance-ark",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动识别",
+            Self::OpenAiVideos => "OpenAI /videos",
+            Self::CompatVideoGenerations => "兼容 /video/generations",
+            Self::GoogleVeo => "Google Veo",
+            Self::Kling => "可灵 Kling",
+            Self::Runway => "Runway",
+            Self::DashScopeVideo => "百炼 DashScope",
+            Self::SeedanceArk => "方舟 Seedance",
+        }
+    }
+}
+
+/// 云端 API 视频生成请求（文生视频 / 首尾帧图生视频）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoGenerateRequest {
+    pub profile_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<u32>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    /// 图库中的首帧参考图（jobId + assetId）。
+    #[serde(default)]
+    pub first_frame_job_id: Option<String>,
+    #[serde(default)]
+    pub first_frame_asset_id: Option<String>,
+    /// 图库中的尾帧参考图（jobId + assetId）。
+    #[serde(default)]
+    pub last_frame_job_id: Option<String>,
+    #[serde(default)]
+    pub last_frame_asset_id: Option<String>,
+    #[serde(default)]
+    pub generate_audio: Option<bool>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub protocol: Option<VideoProtocol>,
+    #[serde(default)]
+    pub extra_body: Option<Value>,
+    /// 生成完成后可选自动挂入指定视频工程时间线。
+    #[serde(default)]
+    pub attach_to_project_id: Option<String>,
+}
+
+impl VideoGenerateRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.profile_id.trim().is_empty() || self.profile_id.len() > 128 {
+            return Err(ApiError::invalid("profileId is required and must be <= 128 bytes"));
+        }
+        let prompt = self.prompt.trim();
+        if prompt.is_empty() || prompt.chars().count() > 4000 {
+            return Err(ApiError::invalid("prompt is required and must be <= 4000 characters"));
+        }
+        if let Some(d) = self.duration_seconds {
+            if !(1..=30).contains(&d) {
+                return Err(ApiError::invalid("durationSeconds must be between 1 and 30"));
+            }
+        }
+        if let Some(fps) = self.fps {
+            if !(8..=60).contains(&fps) {
+                return Err(ApiError::invalid("fps must be between 8 and 60"));
+            }
+        }
+        if self.first_frame_job_id.is_some() != self.first_frame_asset_id.is_some() {
+            return Err(ApiError::invalid("firstFrameJobId and firstFrameAssetId must be provided together"));
+        }
+        if self.last_frame_job_id.is_some() != self.last_frame_asset_id.is_some() {
+            return Err(ApiError::invalid("lastFrameJobId and lastFrameAssetId must be provided together"));
+        }
+        if let Some(extra) = &self.extra_body {
+            if !extra.is_object() {
+                return Err(ApiError::invalid("extraBody must be a JSON object"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// HTML/CSS/Canvas/SVG 代码动画确定性逐帧渲染请求。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HtmlAnimationRenderRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub html: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// 导出封装格式："mp4"（默认）或 "webm"。
+    #[serde(default)]
+    pub format: Option<String>,
+    /// WebM 透明通道模式（便于叠作片头/字幕叠加层）。
+    #[serde(default)]
+    pub transparent: bool,
+    /// 渲染完成后可选自动挂入指定视频工程时间线。
+    #[serde(default)]
+    pub attach_to_project_id: Option<String>,
+}
+
+impl HtmlAnimationRenderRequest {
+    pub fn resolved_width(&self) -> u32 {
+        self.width.unwrap_or(1280)
+    }
+    pub fn resolved_height(&self) -> u32 {
+        self.height.unwrap_or(720)
+    }
+    pub fn resolved_fps(&self) -> u32 {
+        self.fps.unwrap_or(30)
+    }
+    pub fn resolved_duration_ms(&self) -> u64 {
+        self.duration_ms.unwrap_or(4000)
+    }
+    pub fn resolved_format(&self) -> &str {
+        self.format.as_deref().unwrap_or("mp4")
+    }
+
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.html.trim().is_empty() || self.html.len() > 512 * 1024 {
+            return Err(ApiError::invalid("html must be non-empty and <= 512 KiB"));
+        }
+        let w = self.resolved_width();
+        let h = self.resolved_height();
+        if !(64..=1920).contains(&w) || !(64..=1920).contains(&h) || w % 2 != 0 || h % 2 != 0 {
+            return Err(ApiError::invalid("width and height must be even numbers between 64 and 1920"));
+        }
+        let fps = self.resolved_fps();
+        if !(10..=60).contains(&fps) {
+            return Err(ApiError::invalid("fps must be between 10 and 60"));
+        }
+        let duration_ms = self.resolved_duration_ms();
+        if !(500..=30_000).contains(&duration_ms) {
+            return Err(ApiError::invalid("durationMs must be between 500 and 30000"));
+        }
+        let total_frames = ((duration_ms as f64 / 1000.0) * fps as f64).ceil() as u64;
+        if total_frames > 900 {
+            return Err(ApiError::invalid("total frame count (duration * fps) must be <= 900"));
+        }
+        match self.resolved_format() {
+            "mp4" | "webm" => {}
+            _ => {
+                return Err(ApiError::invalid("format must be 'mp4' or 'webm'"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 内置 HTML 代码动画模板描述。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlAnimationTemplate {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_ms: u64,
+    pub html: String,
+}
+
+/// 视频滤镜调色预设风味。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoFilterPreset {
+    #[default]
+    None,
+    /// 月光清冷青紫调色。
+    Moonlight,
+    /// 电影青橙高反差调色。
+    Cinematic,
+    /// 复古暖胶片色调。
+    Vintage,
+    /// 赛博霓虹高饱和冷光。
+    Cyber,
+    /// 艺术高对比黑白银盐。
+    Bw,
+}
+
+impl VideoFilterPreset {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Moonlight,
+        Self::Cinematic,
+        Self::Vintage,
+        Self::Cyber,
+        Self::Bw,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "原色",
+            Self::Moonlight => "月影青紫",
+            Self::Cinematic => "电影青橙",
+            Self::Vintage => "复古胶片",
+            Self::Cyber => "赛博霓虹",
+            Self::Bw => "黑白银盐",
+        }
+    }
+}
+
+/// 片段级调色与视觉特效参数（可被 FFmpeg 滤镜编译器直接安全编译）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoEffect {
+    #[serde(default)]
+    pub preset: VideoFilterPreset,
+    /// 亮度偏移：-1.0 ..= 1.0（0.0 不变）
+    #[serde(default)]
+    pub brightness: f32,
+    /// 对比度倍率：0.2 ..= 2.5（1.0 不变）
+    #[serde(default = "default_one")]
+    pub contrast: f32,
+    /// 饱和度倍率：0.0 ..= 3.0（1.0 不变）
+    #[serde(default = "default_one")]
+    pub saturation: f32,
+    /// 高斯模糊半径：0.0 ..= 12.0（0.0 关闭）
+    #[serde(default)]
+    pub blur: f32,
+    /// 暗角强度：0.0 ..= 1.0（0.0 关闭）
+    #[serde(default)]
+    pub vignette: f32,
+    /// 锐化强度：0.0 ..= 2.0（0.0 关闭）
+    #[serde(default)]
+    pub sharpen: f32,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+impl Default for VideoEffect {
+    fn default() -> Self {
+        Self {
+            preset: VideoFilterPreset::None,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            blur: 0.0,
+            vignette: 0.0,
+            sharpen: 0.0,
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+}
+
+impl VideoEffect {
+    pub fn clamped(&self) -> Self {
+        Self {
+            preset: self.preset,
+            brightness: self.brightness.clamp(-1.0, 1.0),
+            contrast: self.contrast.clamp(0.2, 2.5),
+            saturation: self.saturation.clamp(0.0, 3.0),
+            blur: self.blur.clamp(0.0, 12.0),
+            vignette: self.vignette.clamp(0.0, 1.0),
+            sharpen: self.sharpen.clamp(0.0, 2.0),
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.preset == VideoFilterPreset::None
+            && self.brightness.abs() < 0.005
+            && (self.contrast - 1.0).abs() < 0.005
+            && (self.saturation - 1.0).abs() < 0.005
+            && self.blur < 0.05
+            && self.vignette < 0.01
+            && self.sharpen < 0.01
+            && !self.flip_h
+            && !self.flip_v
+    }
+}
+
+/// 片段间 FFmpeg `xfade` 转场类型。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoTransitionKind {
+    #[default]
+    None,
+    Fade,
+    Dissolve,
+    WipeLeft,
+    WipeRight,
+    SlideUp,
+    CircleOpen,
+    ZoomIn,
+}
+
+impl VideoTransitionKind {
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Fade,
+        Self::Dissolve,
+        Self::WipeLeft,
+        Self::WipeRight,
+        Self::SlideUp,
+        Self::CircleOpen,
+        Self::ZoomIn,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "硬切",
+            Self::Fade => "黑场淡化",
+            Self::Dissolve => "柔光叠化",
+            Self::WipeLeft => "向左擦除",
+            Self::WipeRight => "向右擦除",
+            Self::SlideUp => "上推切换",
+            Self::CircleOpen => "光圈展开",
+            Self::ZoomIn => "推镜切换",
+        }
+    }
+
+    /// 映射到 FFmpeg `xfade` 滤镜支持的 `transition` 名称。
+    pub const fn xfade_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Fade => Some("fadeblack"),
+            Self::Dissolve => Some("dissolve"),
+            Self::WipeLeft => Some("wipeleft"),
+            Self::WipeRight => Some("wiperight"),
+            Self::SlideUp => Some("slideup"),
+            Self::CircleOpen => Some("circleopen"),
+            Self::ZoomIn => Some("zoomin"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTransition {
+    pub kind: VideoTransitionKind,
+    #[serde(default = "default_transition_ms")]
+    pub duration_ms: u64,
+}
+
+fn default_transition_ms() -> u64 {
+    500
+}
+
+impl Default for VideoTransition {
+    fn default() -> Self {
+        Self {
+            kind: VideoTransitionKind::None,
+            duration_ms: 500,
+        }
+    }
+}
+
+/// 静态图转视频片段时的 Ken Burns 运镜预设。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum KenBurnsMotion {
+    #[default]
+    None,
+    ZoomIn,
+    ZoomOut,
+    PanLeft,
+    PanRight,
+}
+
+impl KenBurnsMotion {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::PanLeft,
+        Self::PanRight,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "静止",
+            Self::ZoomIn => "缓慢推近",
+            Self::ZoomOut => "缓慢拉远",
+            Self::PanLeft => "向左横摇",
+            Self::PanRight => "向右横摇",
+        }
+    }
+}
+
+/// 字幕 / 标题花字覆盖层（T1 字幕轨）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTextOverlay {
+    pub id: String,
+    pub text: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// 归一化中心横坐标 0.0..=1.0（默认 0.5 居中）
+    #[serde(default = "default_half")]
+    pub x_ratio: f32,
+    /// 归一化中心纵坐标 0.0..=1.0（默认 0.84 下方字幕位）
+    #[serde(default = "default_subtitle_y")]
+    pub y_ratio: f32,
+    #[serde(default = "default_font_size")]
+    pub font_size: u32,
+    /// 十六进制颜色，例如 "#F4F2FF"
+    #[serde(default = "default_text_color")]
+    pub color: String,
+    #[serde(default)]
+    pub bg_color: Option<String>,
+    /// 风格："title" | "subtitle" | "badge" | "kinetic"
+    #[serde(default = "default_overlay_style")]
+    pub style: String,
+}
+
+fn default_half() -> f32 {
+    0.5
+}
+fn default_subtitle_y() -> f32 {
+    0.84
+}
+fn default_font_size() -> u32 {
+    44
+}
+fn default_text_color() -> String {
+    "#F4F2FF".to_owned()
+}
+fn default_overlay_style() -> String {
+    "subtitle".to_owned()
+}
+
+/// 独立音频 / BGM 轨道片段（A1 音轨）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoAudioClip {
+    pub id: String,
+    pub media_id: String,
+    pub name: String,
+    pub source_duration_ms: u64,
+    /// 在时间线上的起始位置（毫秒）
+    #[serde(default)]
+    pub start_ms: u64,
+    #[serde(default)]
+    pub in_ms: u64,
+    pub out_ms: u64,
+    #[serde(default = "default_one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub fade_in_ms: u64,
+    #[serde(default)]
+    pub fade_out_ms: u64,
+}
+
+/// 工程画幅与帧率规格（支持 16:9 横屏 / 9:16 竖屏 / 1:1 方形）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCanvasSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Default for VideoCanvasSpec {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 30,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1063,6 +1612,89 @@ mod tests {
         // 字面命中优先，没命中就取该比例唯一那档，绝不跨比例借值
         assert_eq!(capability.size_for("16:9", "standard").as_deref(), Some("1728x960"));
         assert_eq!(capability.size_for("9:16", "hd"), None);
+    }
+
+    #[test]
+    fn video_generate_request_validates_bounds_and_frame_pairs() {
+        let ok: VideoGenerateRequest = serde_json::from_value(json!({
+            "profileId": "default",
+            "prompt": "月光下的星海长镜头缓慢推近",
+            "durationSeconds": 5,
+            "aspectRatio": "16:9",
+            "fps": 24
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
+
+        let half_frame: VideoGenerateRequest = serde_json::from_value(json!({
+            "profileId": "default",
+            "prompt": "test",
+            "firstFrameJobId": "j1"
+        }))
+        .unwrap();
+        assert!(half_frame.validate().is_err());
+
+        let bad_dur: VideoGenerateRequest = serde_json::from_value(json!({
+            "profileId": "default",
+            "prompt": "test",
+            "durationSeconds": 60
+        }))
+        .unwrap();
+        assert!(bad_dur.validate().is_err());
+    }
+
+    #[test]
+    fn html_animation_request_enforces_even_dimensions_and_frame_budget() {
+        let ok: HtmlAnimationRenderRequest = serde_json::from_value(json!({
+            "html": "<html><body><h1>Moonlight</h1></body></html>",
+            "width": 1280,
+            "height": 720,
+            "fps": 30,
+            "durationMs": 4000
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
+
+        let odd_width: HtmlAnimationRenderRequest = serde_json::from_value(json!({
+            "html": "<div>x</div>",
+            "width": 1281,
+            "height": 720
+        }))
+        .unwrap();
+        assert!(odd_width.validate().is_err());
+
+        let too_many_frames: HtmlAnimationRenderRequest = serde_json::from_value(json!({
+            "html": "<div>x</div>",
+            "fps": 60,
+            "durationMs": 20000
+        }))
+        .unwrap();
+        assert!(too_many_frames.validate().is_err());
+    }
+
+    #[test]
+    fn video_effect_defaults_to_identity_and_clamps_ranges() {
+        let def = VideoEffect::default();
+        assert!(def.is_identity());
+        let extreme = VideoEffect {
+            preset: VideoFilterPreset::Moonlight,
+            brightness: 5.0,
+            contrast: -2.0,
+            saturation: 9.0,
+            blur: 99.0,
+            vignette: 4.0,
+            sharpen: 8.0,
+            flip_h: true,
+            flip_v: false,
+        }
+        .clamped();
+        assert!(!extreme.is_identity());
+        assert_eq!(extreme.brightness, 1.0);
+        assert_eq!(extreme.contrast, 0.2);
+        assert_eq!(extreme.saturation, 3.0);
+        assert_eq!(extreme.blur, 12.0);
+        assert_eq!(extreme.vignette, 1.0);
+        assert_eq!(extreme.sharpen, 2.0);
     }
 }
 

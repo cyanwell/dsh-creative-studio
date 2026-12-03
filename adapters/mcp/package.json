@@ -1,0 +1,11 @@
+{
+  "name": "creative-studio-mcp",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Creative Studio MCP adapter (stdio). Host-agnostic: Antigravity, Codex, Claude Code, DSH mcp-hub.",
+  "bin": { "creative-studio-mcp": "./stdio.mjs" },
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/" },
+  "license": "MIT"
+}

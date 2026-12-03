@@ -22,6 +22,20 @@ const THUMBNAIL_EDGE: u32 = 320;
 /// 但中央预览要显示到 600–900 逻辑像素，320 放大必然糊。
 const PREVIEW_EDGE_MAX: u32 = 1600;
 pub(crate) const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
+/// 预览大图（edge > 320，如 768 / 1280）PNG 很容易超过 512 KiB，单独放宽上限到 4 MiB。
+const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+/// 视频缩略图 FFmpeg 单次抽帧最长等待时间，超时强杀防止永久锁死 `thumbnail_lock`。
+const VIDEO_THUMBNAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// 视频缩略图 FFmpeg stderr 采集上限。
+const VIDEO_THUMBNAIL_STDERR_LIMIT: usize = 64 * 1024;
+
+fn max_bytes_for_edge(edge: u32) -> usize {
+    if edge <= THUMBNAIL_EDGE {
+        MAX_THUMBNAIL_BYTES
+    } else {
+        MAX_PREVIEW_BYTES
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum GalleryError {
@@ -388,13 +402,19 @@ impl StudioCore {
         }
 
         let _guard = self.thumbnail_lock.lock().map_err(|_| GalleryError::Lock)?;
+        let max_bytes = max_bytes_for_edge(edge);
+        let cache_name = if edge == THUMBNAIL_EDGE {
+            format!("{job_id}-{asset_id}.png")
+        } else {
+            format!("{job_id}-{asset_id}-{edge}.png")
+        };
         let cache_path = self
             .data_dir
             .join("gallery-thumbnails")
             .join("image")
-            .join(format!("{job_id}-{asset_id}.png"));
-        if let Some(bytes) = read_thumbnail_cache(&cache_path)? {
-            if valid_image_thumbnail(&bytes) {
+            .join(cache_name);
+        if let Some(bytes) = read_thumbnail_cache_bounded(&cache_path, max_bytes)? {
+            if valid_image_thumbnail_for(&bytes, edge, max_bytes) {
                 return Ok(Some(GalleryThumbnail {
                     media_type: "image/png",
                     bytes,
@@ -402,9 +422,13 @@ impl StudioCore {
             }
             let _ = fs::remove_file(&cache_path);
         }
-        let source = read_bounded_file(&source_path)?;
-        let bytes = make_image_thumbnail(&source, &artifact.media_type, edge)?;
-        write_thumbnail_cache(&cache_path, &bytes)?;
+        let bytes = if artifact.media_type.starts_with("video/") {
+            extract_video_thumbnail_png(&source_path, edge, max_bytes)?
+        } else {
+            let source = read_bounded_file(&source_path)?;
+            make_image_thumbnail(&source, &artifact.media_type, edge, max_bytes)?
+        };
+        write_thumbnail_cache_bounded(&cache_path, &bytes, max_bytes)?;
         Ok(Some(GalleryThumbnail {
             media_type: "image/png",
             bytes,
@@ -535,14 +559,12 @@ impl StudioCore {
         Ok(true)
     }
 
-    /// 取某张作品的**原图**字节（不是缩略图）。
-    /// ★ `pub(crate)`：`save_asset_to_workspace` 要用它取原图字节。
-    ///   不改成 pub 对外暴露 —— 那是给 HTTP 层开的口子，不该为了内部复用而开。
-    pub(crate) fn original_asset_bytes(
+    /// 定位某件作品的原文件路径与媒体类型（不把大文件一次性读进内存）。
+    pub(crate) fn original_asset_file(
         &self,
         job_id: Uuid,
         asset_id: Uuid,
-    ) -> Result<Option<(Vec<u8>, String)>, GalleryError> {
+    ) -> Result<Option<(PathBuf, String)>, GalleryError> {
         let encoded = {
             let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
             db.query_row(
@@ -573,20 +595,100 @@ impl StudioCore {
         if !file_is_readable(&path) {
             return Ok(None);
         }
-        Ok(Some((
-            read_bounded_file(&path)?,
-            artifact.media_type.clone(),
-        )))
+        Ok(Some((path, artifact.media_type.clone())))
+    }
+
+    /// 兜底定位 `video_export_jobs` 中已完成的视频导出文件路径（与 `jobs` 共用 SQLite 库）。
+    pub(crate) fn original_video_export_file(
+        &self,
+        job_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<Option<(PathBuf, String)>, GalleryError> {
+        let encoded = {
+            let db = self.db.lock().map_err(|_| GalleryError::Lock)?;
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_export_jobs')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            db.query_row(
+                "SELECT receipt_json FROM video_export_jobs WHERE id=?1 AND state='succeeded'",
+                [job_id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let receipt: JobReceipt = serde_json::from_str(&encoded)?;
+        if receipt.job_id != job_id || receipt.state != JobState::Succeeded {
+            return Ok(None);
+        }
+        let Some(artifact) = receipt.artifacts.iter().find(|item| {
+            Uuid::parse_str(&item.asset_id).ok() == Some(asset_id)
+                && matches!(item.media_type.as_str(), "video/mp4" | "video/webm")
+        }) else {
+            return Ok(None);
+        };
+        let Some(extension) = image_extension(&artifact.media_type) else {
+            return Ok(None);
+        };
+        let Ok(data_root) = self.data_dir.canonicalize() else {
+            return Ok(None);
+        };
+        let Ok(expected_root) = data_root.join("video").join("exports").canonicalize() else {
+            return Ok(None);
+        };
+        if !expected_root.starts_with(&data_root) {
+            return Ok(None);
+        }
+        let candidate = expected_root.join(format!("{asset_id}.{extension}"));
+        let Ok(metadata) = fs::symlink_metadata(&candidate) else {
+            return Ok(None);
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Ok(None);
+        }
+        let Ok(canonical) = candidate.canonicalize() else {
+            return Ok(None);
+        };
+        if !canonical.starts_with(&expected_root) || !file_is_readable(&canonical) {
+            return Ok(None);
+        }
+        Ok(Some((canonical, artifact.media_type.clone())))
+    }
+
+    /// 取某张作品的**原图**字节（不是缩略图）。
+    /// ★ `pub(crate)`：`save_asset_to_workspace` 要用它取原图字节。
+    ///   不改成 pub 对外暴露 —— 那是给 HTTP 层开的口子，不该为了内部复用而开。
+    pub(crate) fn original_asset_bytes(
+        &self,
+        job_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<Option<(Vec<u8>, String)>, GalleryError> {
+        let Some((path, media_type)) = self.original_asset_file(job_id, asset_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((read_bounded_file(&path)?, media_type)))
     }
 }
 
 pub(crate) fn read_thumbnail_cache(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_thumbnail_cache_bounded(path, MAX_THUMBNAIL_BYTES)
+}
+
+fn read_thumbnail_cache_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(value)
             if !value.file_type().is_symlink()
                 && value.is_file()
                 && value.len() > 0
-                && value.len() <= MAX_THUMBNAIL_BYTES as u64 =>
+                && value.len() <= max_bytes as u64 =>
         {
             value
         }
@@ -596,16 +698,20 @@ pub(crate) fn read_thumbnail_cache(path: &Path) -> io::Result<Option<Vec<u8>>> {
     };
     let file = File::open(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take((MAX_THUMBNAIL_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return Ok(None);
     }
     Ok(Some(bytes))
 }
 
 pub(crate) fn write_thumbnail_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
+    write_thumbnail_cache_bounded(path, bytes, MAX_THUMBNAIL_BYTES)
+}
+
+fn write_thumbnail_cache_bounded(path: &Path, bytes: &[u8], max_bytes: usize) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "thumbnail output exceeds its limit",
@@ -662,8 +768,136 @@ fn image_extension(media_type: &str) -> Option<&'static str> {
         "image/jpeg" => Some("jpg"),
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
         _ => None,
     }
+}
+
+fn read_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let capture_limit = max_bytes.saturating_add(1);
+    let mut captured = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let remaining = capture_limit.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&buffer[..read.min(remaining)]);
+                }
+            }
+        }
+    }
+    captured
+}
+
+fn extract_video_thumbnail_png(
+    path: &Path,
+    edge: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GalleryError> {
+    let ffmpeg = std::env::var_os("STUDIO_FFMPEG")
+        .or_else(|| std::env::var_os("FFMPEG_PATH"))
+        .unwrap_or_else(|| std::ffi::OsString::from("ffmpeg"));
+    let scale = format!("scale={edge}:{edge}:force_original_aspect_ratio=decrease");
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,crypto,data",
+        "-ss",
+        "0.2",
+        "-i",
+    ])
+    .arg(path)
+    .args([
+        "-frames:v",
+        "1",
+        "-vf",
+        &scale,
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    crate::video_hw::apply_no_window(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            GalleryError::Video(VideoServiceError::ToolUnavailable)
+        } else {
+            GalleryError::Io(err)
+        }
+    })?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GalleryError::Video(VideoServiceError::ToolUnavailable));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GalleryError::Video(VideoServiceError::ToolUnavailable));
+    };
+
+    let stdout_reader = std::thread::spawn(move || read_pipe_bounded(stdout, max_bytes));
+    let stderr_reader =
+        std::thread::spawn(move || read_pipe_bounded(stderr, VIDEO_THUMBNAIL_STDERR_LIMIT));
+
+    let deadline = std::time::Instant::now() + VIDEO_THUMBNAIL_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(GalleryError::Video(VideoServiceError::ToolTimeout));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(GalleryError::Io(err));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let tail = String::from_utf8_lossy(&stderr_bytes)
+            .trim()
+            .replace(['\r', '\n'], " ");
+        let detail = if tail.is_empty() {
+            format!("exit code {code}")
+        } else {
+            format!("exit code {code}: {tail}")
+        };
+        return Err(GalleryError::Video(VideoServiceError::ToolFailed(detail)));
+    }
+    if stdout_bytes.is_empty() {
+        return Err(GalleryError::Video(VideoServiceError::EmptyOutput));
+    }
+    if stdout_bytes.len() > max_bytes {
+        return Err(GalleryError::ImageTooLarge);
+    }
+    Ok(stdout_bytes)
 }
 
 fn image_asset_path(
@@ -711,8 +945,8 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, GalleryError> {
     Ok(bytes)
 }
 
-fn valid_image_thumbnail(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
+fn valid_image_thumbnail_for(bytes: &[u8], edge: u32, max_bytes: usize) -> bool {
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return false;
     }
     let mut reader = match image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
@@ -720,14 +954,19 @@ fn valid_image_thumbnail(bytes: &[u8]) -> bool {
         _ => return false,
     };
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(THUMBNAIL_EDGE);
-    limits.max_image_height = Some(THUMBNAIL_EDGE);
-    limits.max_alloc = Some(2 * 1024 * 1024);
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
+    limits.max_alloc = Some((u64::from(edge) * u64::from(edge) * 8).max(2 * 1024 * 1024));
     reader.limits(limits);
     reader.decode().is_ok()
 }
 
-fn make_image_thumbnail(source: &[u8], media_type: &str, edge: u32) -> Result<Vec<u8>, GalleryError> {
+fn make_image_thumbnail(
+    source: &[u8],
+    media_type: &str,
+    edge: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GalleryError> {
     let expected_format = match media_type {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" => image::ImageFormat::Jpeg,
@@ -757,7 +996,7 @@ fn make_image_thumbnail(source: &[u8], media_type: &str, edge: u32) -> Result<Ve
         .write_to(&mut output, image::ImageFormat::Png)
         .map_err(|_| GalleryError::InvalidImage)?;
     let bytes = output.into_inner();
-    if bytes.len() > MAX_THUMBNAIL_BYTES {
+    if bytes.len() > max_bytes {
         return Err(GalleryError::ImageTooLarge);
     }
     Ok(bytes)
@@ -1128,7 +1367,41 @@ mod tests {
         assert!(decoded.width() <= THUMBNAIL_EDGE && decoded.height() <= THUMBNAIL_EDGE);
         drop(video);
         drop(core);
-        let _ = fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn save_job_persists_unquoted_state_and_open_migrates_legacy_quoted_rows() {
+        let directory = std::env::temp_dir().join(format!("studio-gallery-state-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&directory).unwrap();
+        let job_id = Uuid::new_v4();
+        let asset_id = Uuid::new_v4();
+        let receipt = test_receipt(job_id, asset_id, JobState::Succeeded, "2026-12-02T10:00:00Z", "image/png");
+        {
+            let db = core.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO jobs(id,request_id,state,payload_json,receipt_json,created_at,updated_at) VALUES(?1,?2,'queued','{}',?3,?4,?4)",
+                params![job_id.to_string(), receipt.request_id.to_string(), serde_json::to_string(&receipt).unwrap(), "2026-12-02T10:00:00Z"],
+            ).unwrap();
+        }
+        core.save_job(&receipt).unwrap();
+        let directory_asset = core.data_dir.join("assets").join(job_id.to_string());
+        fs::create_dir_all(&directory_asset).unwrap();
+        fs::write(directory_asset.join(format!("{asset_id}.png")), png()).unwrap();
+
+        assert_eq!(core.gallery_recent(8, None).unwrap().items.len(), 1);
+        assert!(core.image_thumbnail_sized(job_id, asset_id, 768).unwrap().is_some());
+
+        // 模拟旧版写入 '"succeeded"' 脏状态，重开应自动清洗为 'succeeded'
+        {
+            let db = core.db.lock().unwrap();
+            db.execute("UPDATE jobs SET state='\"succeeded\"' WHERE id=?1", [job_id.to_string()]).unwrap();
+        }
+        drop(core);
+        let reopened = StudioCore::open_at_for_test(&directory).unwrap();
+        assert_eq!(reopened.gallery_recent(8, None).unwrap().items.len(), 1);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&directory);
     }
 }
 

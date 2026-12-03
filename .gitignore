@@ -26,6 +26,7 @@ styles.json
 *.sqlite3-shm
 node_modules/
 /dist/
+/dist*/
 /apps/studio-server/apps/
 /apps/studio-desktop/Cargo.lock
 
@@ -34,6 +35,6 @@ node_modules/
 /preview-home/
 *.png
 !docs/**/*.png
-# 打包产物：17 MB 的 zip 不该进仓库。
-# 这条以前漏了，导致 `git add -A` 两次把 release-artifacts 提交进去。
+!assets/brand/**/*.png
+# 打包产物：几十 MB 的 zip 不该进仓库。
 release-artifacts/

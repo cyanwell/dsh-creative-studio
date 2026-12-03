@@ -1,0 +1,676 @@
+[
+  {
+    "name": "studio_status",
+    "description": "读取 Creative Studio Core 的健康状态、已启用能力和本地 ComfyUI（丹房）状态。只读，不会启动或停止 Core。先调这个确认 Core 在线。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "studio_describe",
+    "description": "列出已配置的渠道（profile）以及每家可选的比例 / 清晰度 / 模型和默认值。出图前先调它，拿到 profileId、合法的 size 和 quality，不要猜。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "studio_generate_image",
+    "description": "用 Creative Studio 的渠道出图（云端，可能产生费用——仅在用户明确要求时调用）。size 接受像素 \"1024x1024\"、比例 \"3:2\" 或档位串；默认等待完成并返回预览图与工作区落盘路径。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "来自 studio_describe 的渠道 id"
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "size": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "如 1024x1024、3:2、auto"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "quality": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "output_format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg",
+            "webp",
+            "gif"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "frame_count": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16,
+          "description": "仅 GIF"
+        },
+        "frame_duration_ms": {
+          "type": "integer",
+          "minimum": 20,
+          "maximum": 2000,
+          "description": "仅 GIF"
+        },
+        "extraBody": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "渠道私有 JSON 字段；不得含密钥。"
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "是否等任务结束再返回（默认 true，最长 waitSeconds 秒）。"
+        },
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "最长等待秒数，默认 170（云端看门狗 150s + 余量）。"
+        }
+      },
+      "required": [
+        "profileId",
+        "prompt",
+        "size"
+      ]
+    }
+  },
+  {
+    "name": "studio_edit_image",
+    "description": "以参考图编辑 / 垫图再生成（云端，可能产生费用——仅在用户明确要求时调用）。参考图来自图库作品 {jobId, assetId}，或本机图片绝对路径（PNG/JPEG/WebP，单张 ≤16 MiB，合计 ≤48 MiB；本机路径只有 stdio 腿接受，HTTP 腿只收图库作品）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "size": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "quality": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "output_format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg",
+            "webp"
+          ]
+        },
+        "assets": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "jobId": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "assetId": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "jobId",
+              "assetId"
+            ]
+          },
+          "description": "图库作品引用"
+        },
+        "paths": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "description": "本机图片绝对路径"
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "是否等任务结束再返回（默认 true，最长 waitSeconds 秒）。"
+        },
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "最长等待秒数，默认 170（云端看门狗 150s + 余量）。"
+        }
+      },
+      "required": [
+        "profileId",
+        "prompt"
+      ]
+    }
+  },
+  {
+    "name": "studio_job_status",
+    "description": "查询一个任务的状态（queued/running/succeeded/failed/cancelled）和产物；可选择等待完成。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "是否等任务结束再返回（默认 false，立即返回当前状态；设为 true 时最长等待 waitSeconds 秒）。"
+        },
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "最长等待秒数，默认 170（云端看门狗 150s + 余量）。"
+        },
+        "preview": {
+          "type": "boolean",
+          "description": "完成时附预览图，默认 true"
+        }
+      },
+      "required": [
+        "jobId"
+      ]
+    }
+  },
+  {
+    "name": "studio_gallery",
+    "description": "浏览 / 搜索作品图库（提示词与模型模糊搜索、按媒体类型或收藏筛选、游标分页），可附缩略图预览。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 48,
+          "description": "默认 8"
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "media": {
+          "type": "string",
+          "enum": [
+            "image",
+            "gif",
+            "video"
+          ]
+        },
+        "favorite": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "精确匹配模型或工作流 id（如 danfang）"
+        },
+        "cursor": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "上一页最后一条的 createdAt"
+        },
+        "preview": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "description": "附几张缩略图，默认 4"
+        }
+      }
+    }
+  },
+  {
+    "name": "studio_save_to_workspace",
+    "description": "把一件作品另存到配置好的工作区输出目录（支持图像与视频），返回落盘路径。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "assetId": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "jobId",
+        "assetId"
+      ]
+    }
+  },
+  {
+    "name": "studio_inspiration",
+    "description": "在内置灵感提示词库（541 条已验证的完整提示词）里按关键词 / 分类检索，用来给出图提供起点。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "q": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        }
+      }
+    }
+  },
+  {
+    "name": "studio_generate_video",
+    "description": "云端 API 文生视频或基于图库首尾帧图生视频（支持 OpenAI /videos、中转 /video/generations、Veo、Kling、Runway、DashScope、Seedance）。云端可能产生费用——仅在用户明确要求时调用；省略 profileId 时自动选取首个渠道，默认等待完成并返回产物回执。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "来自 studio_describe 的渠道 id；省略时自动选取首个已配置渠道。"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "可选视频模型名；省略时沿用渠道默认配置。"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "视频画面与运镜描述（必填，≤4000 字）。"
+        },
+        "negativePrompt": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "可选反向提示词。"
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "description": "视频时长（秒，1-30）。"
+        },
+        "aspectRatio": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "画幅比例，如 16:9、9:16、1:1。"
+        },
+        "resolution": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "输出分辨率档位，如 720p、1080p 或 WIDTHxHEIGHT。"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 60,
+          "description": "目标帧率（8-60）。"
+        },
+        "firstFrameJobId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库首帧参考图 jobId（须与 firstFrameAssetId 成对提供）。"
+        },
+        "firstFrameAssetId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库首帧参考图 assetId（须与 firstFrameJobId 成对提供）。"
+        },
+        "lastFrameJobId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库尾帧参考图 jobId（须与 lastFrameAssetId 成对提供）。"
+        },
+        "lastFrameAssetId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库尾帧参考图 assetId（须与 lastFrameJobId 成对提供）。"
+        },
+        "generateAudio": {
+          "type": "boolean",
+          "description": "是否同时生成伴音（若上游模型支持）。"
+        },
+        "seed": {
+          "type": "integer",
+          "description": "可选随机种子。"
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "open-ai-videos",
+            "compat-video-generations",
+            "google-veo",
+            "kling",
+            "runway",
+            "dash-scope-video",
+            "seedance-ark"
+          ],
+          "description": "云端视频协议类型，默认 auto 按渠道与模型自动识别。"
+        },
+        "extraBody": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "渠道私有 JSON 扩展字段；不得含密钥。"
+        },
+        "attachToProjectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "可选：生成完成后自动挂入指定视频工程时间线。"
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "是否等待任务到达终态再返回（默认 true）。"
+        },
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "最长等待秒数，默认 300，最大 600。"
+        }
+      },
+      "required": [
+        "prompt"
+      ]
+    }
+  },
+  {
+    "name": "studio_render_html_animation",
+    "description": "将 HTML/CSS/Canvas/SVG 代码动画（或内置 10 套模板）通过无头 Chromium + FFmpeg 确定性逐帧渲染为真实 MP4/WebM 视频，可选直接插入视频工程时间线。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "render",
+            "list_templates"
+          ],
+          "description": "render（默认，逐帧渲染视频）或 list_templates（列出内置 10 套动画模板）。"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "动画标题，用于产物命名与工程片段显示。"
+        },
+        "html": {
+          "type": "string",
+          "maxLength": 524288,
+          "description": "完整 HTML/CSS/Canvas/SVG 源码（≤512 KiB）；action=render 时必填，或改传 templateId 由代理查模板填充。"
+        },
+        "templateId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "可选：直接选用内置模板 id（可先用 action=list_templates 查询）。"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1920,
+          "description": "视频宽度（64-1920 偶数，默认 1280）。"
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1920,
+          "description": "视频高度（64-1920 偶数，默认 720）。"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 60,
+          "description": "帧率（10-60，默认 30；总帧数 durationMs/1000*fps ≤ 900）。"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 30000,
+          "description": "动画时长（毫秒，500-30000，默认 4000）。"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "mp4",
+            "webm"
+          ],
+          "description": "导出封装格式：mp4（默认）或 webm。"
+        },
+        "transparent": {
+          "type": "boolean",
+          "description": "是否启用 WebM 透明通道（便于叠作片头/字幕层）。"
+        },
+        "attachToProjectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "可选：渲染完成后自动插入指定视频工程时间线。"
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "是否等待渲染任务完成再返回（默认 true）。"
+        },
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "最长等待秒数，默认 180，最大 600。"
+        }
+      }
+    }
+  },
+  {
+    "name": "studio_video_project",
+    "description": "全链路驱动多轨视频剪辑工程（列举/创建/查看/删除工程、从图库导入图片或视频片段并加 Ken Burns 运镜、应用滤镜特效/xfade 转场/变速/字幕花字/画幅规格、触发 FFmpeg 工业导出 MP4/WebM）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "create",
+            "get",
+            "delete",
+            "attach_gallery",
+            "edit",
+            "export"
+          ],
+          "description": "工程操作类型（必填）。"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标视频工程 id（get / delete / attach_gallery / edit / export 必填）。"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "工程名称（create 时可选，省略默认「未命名视频工程」，≤200 字）。"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 3840,
+          "description": "可选画幅宽（create 时指定，64-3840 偶数，如 1280 / 1920 / 1080）。"
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 3840,
+          "description": "可选画幅高（create 时指定，64-3840 偶数，如 720 / 1080 / 1920）。"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 60,
+          "description": "可选工程帧率（create 时指定，10-60，如 24 / 30 / 60）。"
+        },
+        "jobId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库作品 jobId UUID（attach_gallery 必填）。"
+        },
+        "assetId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库作品 assetId UUID（attach_gallery 必填）。"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 600000,
+          "description": "从图库导入静态图时的片段时长（毫秒）。"
+        },
+        "kenBurns": {
+          "type": "string",
+          "enum": [
+            "none",
+            "zoom-in",
+            "zoom-out",
+            "pan-left",
+            "pan-right"
+          ],
+          "description": "静态图转视频片段时的 Ken Burns 运镜预设。"
+        },
+        "edit": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "单条 VideoEdit 对象（action=edit 时必填，含 operation 及对应参数，如 trim / split / reorder / delete / zoom / 滤镜 / 转场 / 变速 / 字幕花字 / 画幅规格）。"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "mp4",
+            "webm"
+          ],
+          "description": "导出格式：mp4（默认）或 webm（action=export 时使用）。"
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "action=export 时是否等待导出任务完成（默认 true）。"
+        },
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "action=export 时最长等待秒数，默认 300，最大 600。"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "studio_canvas_design",
+    "description": "与 Creative Studio「可画式无限设计板 / 分镜故事板」双向协作：读取当前画布摘要（digest）或完整节点（get），或向画布注入海报排版、文字、形状、分镜卡片（push，桌面端实时热同步呈现）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "digest",
+            "get",
+            "push"
+          ],
+          "description": "digest（读摘要）/ get（读完整画布状态）/ push（向画布推送节点与排版）。"
+        },
+        "session": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "画布会话标识，默认 \"default\"。"
+        },
+        "state": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "action=push 时的 CanvasStatePush 对象（含 clientInstance、connected、nodeCount、nodes、可选 selection/sequence/updatedAt；省略 updatedAt 时自动补齐当前毫秒时间戳）。"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "studio_prompt_compile",
+    "description": "调用提示词工坊将自然语言或结构化草稿编译为各生图/视频模型规范提示词（支持 moss / wai / pony / animagine / krea 等格式）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "自然语言描述或标签串（自动走 parse + compile；与 draft 至少提供其一）。"
+        },
+        "draft": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "可选结构化草稿对象（与 text 至少提供其一）。"
+        },
+        "formats": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "description": "目标格式列表，如 [\"moss\", \"wai\", \"pony\", \"animagine\", \"krea\"]，默认 [\"moss\"]。"
+        },
+        "includeNegative": {
+          "type": "boolean",
+          "description": "是否生成对应反向提示词，默认 true。"
+        }
+      }
+    }
+  }
+]

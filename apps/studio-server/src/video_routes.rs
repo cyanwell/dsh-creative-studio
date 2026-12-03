@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, Path, Request, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -12,14 +12,22 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
-use studio_api::{ApiError, ApiErrorCode, CapabilityStatus, ErrorEnvelope, JobReceipt, SuccessEnvelope};
+use studio_api::{
+    ApiError, ApiErrorCode, CapabilityStatus, ErrorEnvelope, HtmlAnimationRenderRequest,
+    HtmlAnimationTemplate, JobReceipt, KenBurnsMotion, SuccessEnvelope, VideoCanvasSpec,
+    VideoGenerateRequest,
+};
 pub use studio_core::video_service::{
-    AddVideoClipRequest, VideoConfig, VideoEdit, VideoExportRequest, VideoMediaRef, VideoProject,
-    VideoProjectCreateRequest, VideoService, VideoServiceError,
+    AddVideoClipRequest, ProjectPreviewStrip, VideoConfig, VideoEdit, VideoExportRequest,
+    VideoHardwareInfo, VideoMediaRef, VideoProject, VideoProjectCreateRequest, VideoService,
+    VideoServiceError,
 };
 use studio_core::{CoreError, StudioCore};
 use tokio::sync::mpsc;
@@ -30,24 +38,63 @@ const MAX_HTTP_BODY_BYTES: usize = 512 * 1024 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_BATCH_EDITS: usize = 256;
 
-/// Route-owned configuration. Export is deliberately disabled unless enabled in video.json.
+/// Route-owned configuration. Export is deliberately disabled unless enabled in video.json or toggled via /api/v1/video/config.
 #[derive(Clone)]
 pub struct VideoRouteState {
     pub core: Arc<StudioCore>,
     pub video: Arc<VideoService>,
     pub export_enabled: bool,
+    /// 0 = 沿用 export_enabled；1 = 强制关闭；2 = 强制开启（支持运行时热切换）
+    export_override: Arc<AtomicU8>,
     pub max_media_bytes: u64,
 }
 
 impl VideoRouteState {
+    pub fn is_export_enabled(&self) -> bool {
+        match self.export_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => self.export_enabled,
+        }
+    }
+
+    pub fn set_export_enabled(&self, enabled: bool) -> Result<(), io::Error> {
+        self.export_override
+            .store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+        let config_path = self.core.data_dir().join("video.json");
+        let mut root: serde_json::Value = match std::fs::read_to_string(&config_path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})),
+            Err(_) => serde_json::json!({}),
+        };
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert("allowExport".to_owned(), serde_json::Value::Bool(enabled));
+        } else {
+            root = serde_json::json!({ "allowExport": enabled });
+        }
+        let encoded = serde_json::to_string_pretty(&root)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        std::fs::write(&config_path, encoded)
+    }
+
     pub fn capability_status(&self) -> CapabilityStatus {
+        let enabled = self.is_export_enabled();
+        let ffmpeg_ok = self.video.capability().available == Some(true);
+        let html_cap = studio_core::html_anim_service::HtmlAnimService::new(
+            self.core.data_dir().to_path_buf(),
+        )
+        .capability_status();
         CapabilityStatus {
             configured: true,
-            available: Some(self.export_enabled),
-            reason: Some(if self.export_enabled {
-                "Video service is ready; export is enabled".into()
-            } else {
+            available: Some(enabled && ffmpeg_ok),
+            reason: Some(if enabled && ffmpeg_ok {
+                format!(
+                    "Video service is ready; export is enabled; HTML animation: {}",
+                    if html_cap.available { "ready" } else { "unavailable" }
+                )
+            } else if !enabled {
                 "Video service is ready; export is disabled by allowExport".into()
+            } else {
+                "FFmpeg or ffprobe is unavailable".into()
             }),
             observed_at: None,
         }
@@ -121,10 +168,10 @@ pub struct VideoBatchPatchResponse {
 }
 
 #[derive(Debug)]
-struct HttpApiError {
+pub(crate) struct HttpApiError {
     status: StatusCode,
     request_id: Uuid,
-    error: ApiError,
+    pub(crate) error: ApiError,
 }
 
 impl HttpApiError {
@@ -293,6 +340,7 @@ pub fn state_from_core(core: Arc<StudioCore>) -> Result<VideoRouteState, VideoRo
         core,
         video: Arc::new(video),
         export_enabled: disk.allow_export.unwrap_or(false),
+        export_override: Arc::new(AtomicU8::new(0)),
         max_media_bytes,
     })
 }
@@ -306,16 +354,38 @@ pub fn router_with_state(state: VideoRouteState) -> Router {
     Router::new()
         .route(
             "/api/v1/video/projects",
-            get(list_projects).post(create_project),
+            get(list_projects).post(create_project_ext),
         )
         .route(
             "/api/v1/video/projects/{id}",
-            get(get_project).patch(batch_patch),
+            get(get_project).patch(batch_patch).delete(delete_project),
         )
         .route("/api/v1/video/projects/{id}/edits", post(typed_edit))
         .route("/api/v1/video/projects/{id}/clips", post(add_clip))
+        .route(
+            "/api/v1/video/projects/{id}/clips/from-gallery",
+            post(attach_gallery_clip),
+        )
+        .route("/api/v1/video/projects/{id}/frame", get(project_frame))
+        .route(
+            "/api/v1/video/projects/{id}/preview/strip",
+            get(project_preview_strip),
+        )
         .route("/api/v1/video/projects/{id}/export", post(export_project))
+        .route("/api/v1/video/hardware", get(video_hardware))
+        .route("/api/v1/video/presets", get(list_director_presets))
         .route("/api/v1/video/media", post(import_media))
+        .route("/api/v1/video/audio", post(import_audio))
+        .route("/api/v1/video/config", post(update_video_config))
+        .route("/api/v1/video/generate", post(generate_video))
+        .route(
+            "/api/v1/video/html-animation/templates",
+            get(list_html_templates),
+        )
+        .route(
+            "/api/v1/video/html-animation/render",
+            post(render_html_animation),
+        )
         .layer(DefaultBodyLimit::max(
             state
                 .max_media_bytes
@@ -323,6 +393,47 @@ pub fn router_with_state(state: VideoRouteState) -> Router {
                 .min(MAX_HTTP_BODY_BYTES as u64) as usize,
         ))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state)
+}
+
+/// 本机 Agent 通道同构视频/动画/剪辑路由（不含 `/config`，由 main.rs 挂载 `authorize_agent` 守卫）。
+pub fn agent_router_with_state(state: VideoRouteState) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/agent/video/projects",
+            get(list_projects).post(create_project_ext),
+        )
+        .route(
+            "/api/v1/agent/video/projects/{id}",
+            get(get_project).patch(batch_patch).delete(delete_project),
+        )
+        .route("/api/v1/agent/video/projects/{id}/edits", post(typed_edit))
+        .route("/api/v1/agent/video/projects/{id}/clips", post(add_clip))
+        .route(
+            "/api/v1/agent/video/projects/{id}/clips/from-gallery",
+            post(attach_gallery_clip),
+        )
+        .route("/api/v1/agent/video/projects/{id}/frame", get(project_frame))
+        .route(
+            "/api/v1/agent/video/projects/{id}/preview/strip",
+            get(project_preview_strip),
+        )
+        .route(
+            "/api/v1/agent/video/projects/{id}/export",
+            post(export_project),
+        )
+        .route("/api/v1/agent/video/hardware", get(video_hardware))
+        .route("/api/v1/agent/video/presets", get(list_director_presets))
+        .route("/api/v1/agent/video/generate", post(generate_video))
+        .route(
+            "/api/v1/agent/video/html-animation/templates",
+            get(list_html_templates),
+        )
+        .route(
+            "/api/v1/agent/video/html-animation/render",
+            post(render_html_animation),
+        )
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -356,11 +467,20 @@ async fn list_projects(
     headers: HeaderMap,
 ) -> Result<Json<SuccessEnvelope<Vec<VideoProject>>>, HttpApiError> {
     let id = request_id(&headers);
-    state
-        .video
-        .list_projects()
-        .map(|value| success(id, value))
-        .map_err(|error| map_video_error(error, id))
+    let video = state.video.clone();
+    let projects = tokio::task::spawn_blocking(move || video.list_projects())
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video project list worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, projects))
 }
 
 async fn get_project(
@@ -369,13 +489,572 @@ async fn get_project(
     Path(project_id): Path<String>,
 ) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
     let id = request_id(&headers);
-    state
-        .video
-        .get_project(&project_id)
-        .map(|value| success(id, value))
-        .map_err(|error| map_video_error(error, id))
+    let video = state.video.clone();
+    let project = tokio::task::spawn_blocking(move || video.get_project(&project_id))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video project query worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, project))
 }
 
+pub(crate) fn validate_canvas_spec(spec: &VideoCanvasSpec) -> Result<(), &'static str> {
+    if !(64..=3840).contains(&spec.width)
+        || !(64..=3840).contains(&spec.height)
+        || spec.width % 2 != 0
+        || spec.height % 2 != 0
+    {
+        return Err("canvas width and height must be even numbers between 64 and 3840");
+    }
+    if !(10..=60).contains(&spec.fps) {
+        return Err("canvas fps must be between 10 and 60");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoProjectCreateExtRequest {
+    pub name: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachGalleryClipRequest {
+    pub job_id: String,
+    pub asset_id: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub ken_burns: Option<KenBurnsMotion>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameQuery {
+    #[serde(default)]
+    at_ms: u64,
+    #[serde(default)]
+    edge: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewStripQuery {
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    edge: Option<u32>,
+    #[serde(default)]
+    max_frames: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateVideoConfigRequest {
+    allow_export: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlTemplateListResponse {
+    pub templates: Vec<HtmlAnimationTemplate>,
+}
+
+async fn create_project_ext(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Json(input): Json<VideoProjectCreateExtRequest>,
+) -> Result<(StatusCode, Json<SuccessEnvelope<VideoProject>>), HttpApiError> {
+    let id = request_id(&headers);
+    let requested_spec = if input.width.is_some() || input.height.is_some() || input.fps.is_some() {
+        let defaults = VideoCanvasSpec::default();
+        let spec = VideoCanvasSpec {
+            width: input.width.unwrap_or(defaults.width),
+            height: input.height.unwrap_or(defaults.height),
+            fps: input.fps.unwrap_or(defaults.fps),
+        };
+        if let Err(message) = validate_canvas_spec(&spec) {
+            return Err(HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                id,
+                ApiErrorCode::InvalidRequest,
+                message,
+                false,
+            ));
+        }
+        Some(spec)
+    } else {
+        None
+    };
+    let video = state.video.clone();
+    let name = input.name;
+    let project = tokio::task::spawn_blocking(move || {
+        let mut project = video.create_project(&name)?;
+        if let Some(spec) = requested_spec {
+            project = video.edit_project(&project.id, VideoEdit::SetCanvasSpec { spec })?;
+        }
+        Ok::<_, VideoServiceError>(project)
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Video project create worker failed",
+            false,
+        )
+    })?
+    .map_err(|error| map_video_error(error, id))?;
+    Ok((StatusCode::CREATED, success(id, project)))
+}
+
+async fn delete_project(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let video = state.video.clone();
+    let deleted = tokio::task::spawn_blocking(move || video.delete_project(&project_id))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video project delete worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, serde_json::json!({ "deleted": deleted })))
+}
+
+pub(crate) async fn attach_gallery_clip_inner(
+    state: &VideoRouteState,
+    project_id: &str,
+    input: AttachGalleryClipRequest,
+    id: Uuid,
+) -> Result<VideoProject, HttpApiError> {
+    let job_id = Uuid::parse_str(input.job_id.trim()).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "jobId must be a valid UUID",
+            false,
+        )
+    })?;
+    let asset_id = Uuid::parse_str(input.asset_id.trim()).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "assetId must be a valid UUID",
+            false,
+        )
+    })?;
+    let located = state
+        .core
+        .image_asset_path(job_id, asset_id)
+        .map_err(|error| map_core_error(error, id))?;
+    let (path, media_type) = match located {
+        Some(found) => found,
+        None => {
+            if let Ok(Some((vpath, vtype))) = video_asset_for_job(&state.video, job_id, asset_id) {
+                (vpath, vtype.to_owned())
+            } else {
+                return Err(HttpApiError::new(
+                    StatusCode::NOT_FOUND,
+                    id,
+                    ApiErrorCode::JobNotFound,
+                    "Gallery asset not found",
+                    false,
+                ));
+            }
+        }
+    };
+    let short_name = format!("作品-{}", &asset_id.to_string()[..8]);
+    let video = state.video.clone();
+    let project_id_owned = project_id.to_owned();
+    let duration_ms = input.duration_ms.unwrap_or(3500).clamp(500, 60_000);
+    let ken_burns = input.ken_burns.unwrap_or(KenBurnsMotion::ZoomIn);
+    tokio::task::spawn_blocking(move || {
+        if media_type.starts_with("video/") {
+            let media = video.register_external_video_file(&path, &short_name)?;
+            video.add_clip(&project_id_owned, &media.media_id)
+        } else {
+            let media = video.register_image_asset(&path, &short_name)?;
+            video.attach_image_clip(&project_id_owned, &media.media_id, duration_ms, ken_burns)
+        }
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Gallery clip attach worker failed",
+            false,
+        )
+    })?
+    .map_err(|error| map_video_error(error, id))
+}
+
+async fn attach_gallery_clip(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(input): Json<AttachGalleryClipRequest>,
+) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
+    let id = request_id(&headers);
+    let project = attach_gallery_clip_inner(&state, &project_id, input, id).await?;
+    Ok(success(id, project))
+}
+
+async fn project_frame(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<FrameQuery>,
+) -> Result<Response, HttpApiError> {
+    let id = request_id(&headers);
+    let edge = query.edge.unwrap_or(720).clamp(160, 1280);
+    let at_ms = query.at_ms;
+    let video = state.video.clone();
+    let bytes = tokio::task::spawn_blocking(move || video.extract_project_frame(&project_id, at_ms, edge))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Frame extraction worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    let mut response = Response::new(Body::from(bytes));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn project_preview_strip(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<PreviewStripQuery>,
+) -> Result<Json<SuccessEnvelope<ProjectPreviewStrip>>, HttpApiError> {
+    let id = request_id(&headers);
+    let fps = query.fps.unwrap_or(12);
+    let edge = query.edge.unwrap_or(480);
+    let max_frames = query.max_frames.unwrap_or(180);
+    let video = state.video.clone();
+    let strip = tokio::task::spawn_blocking(move || {
+        video.extract_project_preview_strip(&project_id, fps, edge, max_frames)
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Preview strip extraction worker failed",
+            false,
+        )
+    })?
+    .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, strip))
+}
+
+async fn video_hardware(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+) -> Result<Json<SuccessEnvelope<VideoHardwareInfo>>, HttpApiError> {
+    let id = request_id(&headers);
+    let video = state.video.clone();
+    let info = tokio::task::spawn_blocking(move || video.hardware_info())
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video hardware probe worker failed",
+                false,
+            )
+        })?;
+    Ok(success(id, info))
+}
+
+async fn list_director_presets(headers: HeaderMap) -> Json<SuccessEnvelope<serde_json::Value>> {
+    let id = request_id(&headers);
+    success(
+        id,
+        serde_json::json!({
+            "presets": studio_core::video_presets::builtin_director_presets(),
+        }),
+    )
+}
+
+async fn import_audio(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<SuccessEnvelope<VideoMediaRef>>), HttpApiError> {
+    let id = request_id(&headers);
+    let mut filename = None;
+    let mut bytes = Vec::new();
+    while let Some(mut field) = multipart.next_field().await.map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "Malformed audio multipart request",
+            false,
+        )
+    })? {
+        let name = field.name().unwrap_or_default();
+        if name != "file" && name != "audio" && name != "media" {
+            continue;
+        }
+        filename = field.file_name().map(str::to_owned);
+        while let Some(chunk) = field.chunk().await.map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "Malformed audio upload stream",
+                false,
+            )
+        })? {
+            if (bytes.len() + chunk.len()) as u64 > state.max_media_bytes {
+                return Err(HttpApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    id,
+                    ApiErrorCode::InvalidRequest,
+                    "Audio file exceeds configured byte limit",
+                    false,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        break;
+    }
+    let Some(filename) = filename else {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "Audio filename is required",
+            false,
+        ));
+    };
+    let video = state.video.clone();
+    let media = tokio::task::spawn_blocking(move || video.import_audio_file(&filename, &bytes))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Audio import worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok((StatusCode::CREATED, success(id, media)))
+}
+
+async fn update_video_config(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateVideoConfigRequest>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    state.set_export_enabled(input.allow_export).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Failed to persist video.json",
+            false,
+        )
+    })?;
+    Ok(success(
+        id,
+        serde_json::json!({
+            "allowExport": state.is_export_enabled(),
+            "capability": state.capability_status(),
+        }),
+    ))
+}
+
+pub(crate) fn enqueue_and_spawn_video_generate(
+    state: &VideoRouteState,
+    input: &VideoGenerateRequest,
+    id: Uuid,
+) -> Result<(JobReceipt, bool), HttpApiError> {
+    let (receipt, created) = state
+        .core
+        .enqueue_video_generate_job(id, input)
+        .map_err(|error| match error {
+            CoreError::InvalidProfile(msg) => HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                id,
+                ApiErrorCode::InvalidRequest,
+                msg,
+                false,
+            ),
+            other => map_core_error(other, id),
+        })?;
+    if created {
+        let core = state.core.clone();
+        let video = state.video.clone();
+        let job_id = receipt.job_id;
+        tokio::spawn(async move {
+            if let Err(error) = core.run_video_generate_job(job_id, Some(&video)).await {
+                tracing::error!(job_id = %job_id, error = %error, "cloud video generate job failed");
+                let _ = core.fail_image_job(job_id, &error);
+            }
+        });
+    }
+    Ok((receipt, created))
+}
+
+async fn generate_video(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Json(input): Json<VideoGenerateRequest>,
+) -> Result<(StatusCode, Json<SuccessEnvelope<JobReceipt>>), HttpApiError> {
+    let id = request_id(&headers);
+    let (receipt, _) = enqueue_and_spawn_video_generate(&state, &input, id)?;
+    Ok((StatusCode::ACCEPTED, success(id, receipt)))
+}
+
+async fn list_html_templates(
+    headers: HeaderMap,
+) -> Json<SuccessEnvelope<HtmlTemplateListResponse>> {
+    let id = request_id(&headers);
+    success(
+        id,
+        HtmlTemplateListResponse {
+            templates: studio_core::html_anim_service::builtin_templates(),
+        },
+    )
+}
+
+pub(crate) fn enqueue_and_spawn_html_anim(
+    state: &VideoRouteState,
+    input: &HtmlAnimationRenderRequest,
+    id: Uuid,
+) -> Result<(JobReceipt, bool), HttpApiError> {
+    let (receipt, created) = state
+        .core
+        .enqueue_html_animation_job(id, input)
+        .map_err(|error| match error {
+            CoreError::InvalidProfile(msg) => HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                id,
+                ApiErrorCode::InvalidRequest,
+                msg,
+                false,
+            ),
+            other => map_core_error(other, id),
+        })?;
+    if created {
+        let core = state.core.clone();
+        let video = state.video.clone();
+        let job_id = receipt.job_id;
+        tokio::spawn(async move {
+            let core_for_err = core.clone();
+            match tokio::task::spawn_blocking(move || {
+                core.run_html_animation_job_blocking(job_id, Some(&video))
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(job_id = %job_id, error = %error, "html anim render job failed");
+                    let _ = core_for_err.fail_image_job(job_id, &error);
+                }
+                Err(error) => {
+                    tracing::error!(job_id = %job_id, error = %error, "html anim render worker panicked");
+                }
+            }
+        });
+    }
+    Ok((receipt, created))
+}
+
+async fn render_html_animation(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Json(input): Json<HtmlAnimationRenderRequest>,
+) -> Result<(StatusCode, Json<SuccessEnvelope<JobReceipt>>), HttpApiError> {
+    let id = request_id(&headers);
+    let (receipt, _) = enqueue_and_spawn_html_anim(&state, &input, id)?;
+    Ok((StatusCode::ACCEPTED, success(id, receipt)))
+}
+
+pub(crate) fn enqueue_and_spawn_export(
+    state: &VideoRouteState,
+    project_id: &str,
+    format: &str,
+    id: Uuid,
+) -> Result<JobReceipt, HttpApiError> {
+    if !state.is_export_enabled() {
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            id,
+            ApiErrorCode::UnsupportedCapability,
+            "Video export is disabled; set allowExport=true in Studio data/video.json or enable via /api/v1/video/config",
+            false,
+        ));
+    }
+    let (receipt, created) = state
+        .video
+        .enqueue_export(id, project_id, format)
+        .map_err(|error| map_video_error(error, id))?;
+    if created {
+        let video = state.video.clone();
+        let job_id = receipt.job_id;
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || video.run_export_job(job_id)).await {
+                Err(error) => {
+                    tracing::error!(job_id = %job_id, error = %error, "video export worker join failed")
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(job_id = %job_id, error = %error, "video export worker failed")
+                }
+                Ok(Ok(_receipt)) => {}
+            }
+        });
+    }
+    Ok(receipt)
+}
+
+#[allow(dead_code)]
 async fn create_project(
     State(state): State<VideoRouteState>,
     headers: HeaderMap,
@@ -406,34 +1085,43 @@ async fn batch_patch(
             false,
         ));
     }
-    let mut project = state
-        .video
-        .get_project(&project_id)
-        .map_err(|error| map_video_error(error, id))?;
-    let mut applied = 0usize;
-    for (index, edit) in input.edits.into_iter().enumerate() {
-        match state.video.edit_project(&project_id, edit) {
-            Ok(value) => {
-                project = value;
-                applied += 1;
-            }
-            Err(error) => {
-                let mut mapped = map_video_error(error, id);
-                mapped.error.message = format!(
-                    "non-atomic batch PATCH failed at edit {index} after {applied} applied edits; refetch the project before retrying"
-                );
-                return Err(mapped);
+    let video = state.video.clone();
+    let edits = input.edits;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut project = video.get_project(&project_id).map_err(|error| map_video_error(error, id))?;
+        let mut applied = 0usize;
+        for (index, edit) in edits.into_iter().enumerate() {
+            match video.edit_project(&project_id, edit) {
+                Ok(value) => {
+                    project = value;
+                    applied += 1;
+                }
+                Err(error) => {
+                    let mut mapped = map_video_error(error, id);
+                    mapped.error.message = format!(
+                        "non-atomic batch PATCH failed at edit {index} after {applied} applied edits; refetch the project before retrying"
+                    );
+                    return Err(mapped);
+                }
             }
         }
-    }
-    Ok(success(
-        id,
-        VideoBatchPatchResponse {
+        Ok(VideoBatchPatchResponse {
             atomic: false,
             applied_edits: applied,
             project,
-        },
-    ))
+        })
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Video batch patch worker failed",
+            false,
+        )
+    })??;
+    Ok(success(id, outcome))
 }
 
 /// Single typed edit endpoint. Clients should serialize edits per project and refetch after any error; the service has no batch transaction or optimistic revision check.
@@ -444,11 +1132,20 @@ async fn typed_edit(
     Json(edit): Json<VideoEdit>,
 ) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
     let id = request_id(&headers);
-    state
-        .video
-        .edit_project(&project_id, edit)
-        .map(|value| success(id, value))
-        .map_err(|error| map_video_error(error, id))
+    let video = state.video.clone();
+    let project = tokio::task::spawn_blocking(move || video.edit_project(&project_id, edit))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video edit worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, project))
 }
 
 async fn add_clip(
@@ -458,11 +1155,21 @@ async fn add_clip(
     Json(input): Json<AddVideoClipRequest>,
 ) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
     let id = request_id(&headers);
-    state
-        .video
-        .add_clip(&project_id, &input.media_id)
-        .map(|value| success(id, value))
-        .map_err(|error| map_video_error(error, id))
+    let video = state.video.clone();
+    let media_id = input.media_id;
+    let project = tokio::task::spawn_blocking(move || video.add_clip(&project_id, &media_id))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video add clip worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, project))
 }
 
 async fn export_project(
@@ -472,34 +1179,7 @@ async fn export_project(
     Json(input): Json<VideoExportRequest>,
 ) -> Result<(StatusCode, Json<SuccessEnvelope<JobReceipt>>), HttpApiError> {
     let id = request_id(&headers);
-    if !state.export_enabled {
-        return Err(HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            id,
-            ApiErrorCode::UnsupportedCapability,
-            "Video export is disabled; set allowExport=true in Studio data/video.json",
-            false,
-        ));
-    }
-    let (receipt, created) = state
-        .video
-        .enqueue_export(id, &project_id, &input.format)
-        .map_err(|error| map_video_error(error, id))?;
-    if created {
-        let video = state.video.clone();
-        let job_id = receipt.job_id;
-        tokio::spawn(async move {
-            match tokio::task::spawn_blocking(move || video.run_export_job(job_id)).await {
-                Err(error) => {
-                    tracing::error!(job_id = %job_id, error = %error, "video export worker join failed")
-                }
-                Ok(Err(error)) => {
-                    tracing::error!(job_id = %job_id, error = %error, "video export worker failed")
-                }
-                Ok(Ok(_receipt)) => {}
-            }
-        });
-    }
+    let receipt = enqueue_and_spawn_export(&state, &project_id, &input.format, id)?;
     Ok((StatusCode::ACCEPTED, success(id, receipt)))
 }
 
@@ -664,11 +1344,79 @@ pub fn video_asset_for_job(
     video.video_asset_path(asset_id)
 }
 
+/// 解析单个 HTTP `Range` 请求头（RFC 9110 §14.1.2）。
+/// 支持 `bytes=start-end`、`bytes=start-`、后缀 `bytes=-suffix`；
+/// 拒绝多段逗号范围、空文件、非 `bytes=` 单位、非数字、倒挂或越界范围。
+pub(crate) fn parse_http_byte_range(raw: &str, total: u64) -> Result<(u64, u64), ()> {
+    if total == 0 {
+        return Err(());
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"bytes=") {
+        return Err(());
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return Err(());
+    }
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if start_s.is_empty() {
+        if !is_digits(end_s) {
+            return Err(());
+        }
+        let suffix: u64 = end_s.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok((start, total - 1));
+    }
+    if !is_digits(start_s) {
+        return Err(());
+    }
+    let start: u64 = start_s.parse().map_err(|_| ())?;
+    if start >= total {
+        return Err(());
+    }
+    if end_s.is_empty() {
+        return Ok((start, total - 1));
+    }
+    if !is_digits(end_s) {
+        return Err(());
+    }
+    let raw_end: u64 = end_s.parse().map_err(|_| ())?;
+    if raw_end < start {
+        return Err(());
+    }
+    let end = raw_end.min(total - 1);
+    Ok((start, end))
+}
+
+enum PreparedAssetStream {
+    Full {
+        file: File,
+        total: u64,
+    },
+    Partial {
+        file: File,
+        start: u64,
+        end: u64,
+        total: u64,
+    },
+    Unsatisfiable {
+        total: u64,
+    },
+}
+
 /// Main's existing asset route can return this response after its Core image lookup misses.
 pub async fn video_asset_download_response(
     video: &VideoService,
     job_id: Uuid,
     asset_id: Uuid,
+    range_header: Option<&str>,
     request_id: Uuid,
 ) -> Response {
     let asset = match video_asset_for_job(video, job_id, asset_id) {
@@ -685,44 +1433,28 @@ pub async fn video_asset_download_response(
         }
         Err(error) => return map_video_error(error, request_id).into_response(),
     };
-    match stream_asset(asset.0, asset.1, request_id).await {
+    stream_file_response(asset.0, asset.1, range_header, request_id).await
+}
+
+/// 统一的流式文件下载响应（支持 HTTP `Range` 206 / 416 分块流式输出，供视频与 Core 资产共用）。
+pub(crate) async fn stream_file_response(
+    path: PathBuf,
+    media_type: String,
+    range_header: Option<&str>,
+    id: Uuid,
+) -> Response {
+    match stream_asset(path, media_type, range_header, id).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-async fn stream_asset(
+pub(crate) async fn stream_asset(
     path: PathBuf,
     media_type: String,
+    range_header: Option<&str>,
     id: Uuid,
 ) -> Result<Response, HttpApiError> {
-    let file = File::open(&path).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::NOT_FOUND,
-            id,
-            ApiErrorCode::JobNotFound,
-            "Asset not found",
-            false,
-        )
-    })?;
-    let metadata = file.metadata().map_err(|_| {
-        HttpApiError::new(
-            StatusCode::NOT_FOUND,
-            id,
-            ApiErrorCode::JobNotFound,
-            "Asset not found",
-            false,
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(HttpApiError::new(
-            StatusCode::NOT_FOUND,
-            id,
-            ApiErrorCode::JobNotFound,
-            "Asset not found",
-            false,
-        ));
-    }
     let content_type = HeaderValue::from_str(&media_type).map_err(|_| {
         HttpApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -732,7 +1464,121 @@ async fn stream_asset(
             false,
         )
     })?;
-    let content_length = HeaderValue::from_str(&metadata.len().to_string()).map_err(|_| {
+    let range_owned = range_header.map(str::to_owned);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let mut file = File::open(&path).map_err(|_| {
+            HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                id,
+                ApiErrorCode::JobNotFound,
+                "Asset not found",
+                false,
+            )
+        })?;
+        let metadata = file.metadata().map_err(|_| {
+            HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                id,
+                ApiErrorCode::JobNotFound,
+                "Asset not found",
+                false,
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                id,
+                ApiErrorCode::JobNotFound,
+                "Asset not found",
+                false,
+            ));
+        }
+        let total = metadata.len();
+        if let Some(raw_range) = range_owned.as_deref() {
+            match parse_http_byte_range(raw_range, total) {
+                Ok((start, end)) => {
+                    if start > 0 {
+                        file.seek(SeekFrom::Start(start)).map_err(|_| {
+                            HttpApiError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                id,
+                                ApiErrorCode::InternalError,
+                                "Asset seek failed",
+                                false,
+                            )
+                        })?;
+                    }
+                    Ok(PreparedAssetStream::Partial {
+                        file,
+                        start,
+                        end,
+                        total,
+                    })
+                }
+                Err(()) => Ok(PreparedAssetStream::Unsatisfiable { total }),
+            }
+        } else {
+            Ok(PreparedAssetStream::Full { file, total })
+        }
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Asset open worker failed",
+            false,
+        )
+    })??;
+
+    let (file, status, len, content_range_header) = match prepared {
+        PreparedAssetStream::Unsatisfiable { total } => {
+            let content_range = HeaderValue::from_str(&format!("bytes */{total}")).map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    id,
+                    ApiErrorCode::InternalError,
+                    "Asset size is invalid",
+                    false,
+                )
+            })?;
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_RANGE, content_range);
+            response
+                .headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(response);
+        }
+        PreparedAssetStream::Full { file, total } => (file, StatusCode::OK, total, None),
+        PreparedAssetStream::Partial {
+            file,
+            start,
+            end,
+            total,
+        } => {
+            let len = end - start + 1;
+            let content_range = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        id,
+                        ApiErrorCode::InternalError,
+                        "Asset range is invalid",
+                        false,
+                    )
+                })?;
+            (file, StatusCode::PARTIAL_CONTENT, len, Some(content_range))
+        }
+    };
+
+    let content_length = HeaderValue::from_str(&len.to_string()).map_err(|_| {
         HttpApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             id,
@@ -743,10 +1589,10 @@ async fn stream_asset(
     })?;
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
     tokio::task::spawn_blocking(move || {
-        let mut file = file;
+        let mut reader = file.take(len);
         let mut buffer = vec![0u8; FILE_STREAM_CHUNK_BYTES];
         loop {
-            match file.read(&mut buffer) {
+            match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
                     if tx
@@ -767,12 +1613,21 @@ async fn stream_asset(
         rx,
         |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
     )));
+    *response.status_mut() = status;
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, content_type);
     response
         .headers_mut()
         .insert(header::CONTENT_LENGTH, content_length);
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(content_range) = content_range_header {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_RANGE, content_range);
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

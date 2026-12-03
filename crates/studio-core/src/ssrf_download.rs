@@ -14,7 +14,10 @@
 //! 判定逻辑尽量做成纯函数（is_public_ip / parse_checked），这样能单测，
 //! 不需要真的发一次网络请求去证明「内网被挡住了」。
 
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +34,15 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// 超时的硬上限：调用方填多大的数都不会超过它 —— 一条坏地址不许长期占着连接。
 const MAX_TIMEOUT_MS: u64 = 120_000;
+
+/// 流式大媒体（视频 / 动图）下载的字节硬上限：256 MiB。
+pub const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+
+/// 流式大媒体下载的超时硬上限：5 分钟（300_000 ms）。
+pub const MAX_MEDIA_TIMEOUT_MS: u64 = 300_000;
+
+/// 媒体下载手动重定向的最多跳数（每一跳都重新执行完整 SSRF 与 DNS 钉扎校验）。
+const MAX_MEDIA_REDIRECTS: usize = 5;
 
 // ─────────────────────────────── 错误 ───────────────────────────────
 
@@ -69,6 +81,9 @@ impl SsrfError {
         }
     }
 }
+
+/// 流式媒体下载错误类型别名，与底层 `SsrfError` 保持同一错误体系。
+pub type DownloadError = SsrfError;
 
 // ─────────────────────────────── 地址黑名单 ───────────────────────────────
 
@@ -156,6 +171,20 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => !is_denied_v4(v4),
         IpAddr::V6(v6) => is_public_v6(v6),
     }
+}
+
+/// Clash / Mihomo / Sing-box 在 TUN Fake-IP 模式下会通过本地 DNS 给所有域名分发 `198.18.0.0/15` 虚拟地址。
+/// 本函数仅用于在显式启用 `allow_fake_ip_domain` 且目标为 HTTPS 域名（非 IP 字面量）时识别该地址段，
+/// 因为后续 HTTPS 仍会严格校验证书与主机名，且真实的 `127/10/172.16/192.168/169.254` 等内网段仍然完全封死。
+fn is_tunnel_fake_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if in_v4(v4, Ipv4Addr::new(198, 18, 0, 0), 15))
+}
+
+fn is_resolved_ip_allowed(ip: IpAddr, host: &TargetHost, allow_fake_ip_https: bool) -> bool {
+    if is_public_ip(ip) {
+        return true;
+    }
+    allow_fake_ip_https && matches!(host, TargetHost::Domain(_)) && is_tunnel_fake_ip(ip)
 }
 
 // ─────────────────────────────── URL 检查 ───────────────────────────────
@@ -327,6 +356,7 @@ async fn resolve_checked(
     host: &TargetHost,
     port: u16,
     budget: Duration,
+    allow_fake_ip_https: bool,
 ) -> Result<Vec<SocketAddr>, SsrfError> {
     let addresses = match host {
         TargetHost::Ip(ip) => vec![*ip],
@@ -334,7 +364,7 @@ async fn resolve_checked(
     };
     let mut pinned = Vec::with_capacity(addresses.len());
     for ip in addresses {
-        if !is_public_ip(ip) {
+        if !is_resolved_ip_allowed(ip, host, allow_fake_ip_https) {
             return Err(SsrfError::BlockedAddress(format!(
                 "{} 解析到内网或保留地址 {ip}",
                 host.label()
@@ -354,6 +384,9 @@ pub struct DownloadOptions {
     pub timeout_ms: u64,
     /// 是否允许 http。默认 false —— 跟随 TS 侧「只收 https」的口径。
     pub allow_http: bool,
+    /// 仅当 `allow_http == false` 且目标为域名时，允许本地代理 TUN Fake-IP（`198.18.0.0/15`）。
+    /// IP 字面量与真实内网段仍完全拦截。默认 `false`。
+    pub allow_fake_ip_domain: bool,
 }
 
 impl Default for DownloadOptions {
@@ -362,6 +395,7 @@ impl Default for DownloadOptions {
             max_bytes: DEFAULT_MAX_BYTES,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             allow_http: false,
+            allow_fake_ip_domain: false,
         }
     }
 }
@@ -378,6 +412,7 @@ pub async fn download_public_image(
         max_bytes,
         timeout_ms,
         allow_http: false,
+        allow_fake_ip_domain: false,
     };
     download_public_image_with(url, &options).await
 }
@@ -392,7 +427,9 @@ pub async fn download_public_image_with(
     }
     let budget = Duration::from_millis(options.timeout_ms.clamp(1, MAX_TIMEOUT_MS));
     let checked = parse_checked(url, options.allow_http)?;
-    let pinned = resolve_checked(&checked.host, checked.port, budget).await?;
+    let allow_fake_ip_https =
+        options.allow_fake_ip_domain && !options.allow_http && checked.url.scheme() == "https";
+    let pinned = resolve_checked(&checked.host, checked.port, budget, allow_fake_ip_https).await?;
 
     let mut builder = reqwest::Client::builder()
         // ① 不跟随重定向。默认策略最多跟 10 跳，一跳就够从公网跳到 127.0.0.1。
@@ -481,6 +518,323 @@ fn describe_reqwest(error: &reqwest::Error) -> String {
     } else {
         error.to_string()
     }
+}
+
+// ─────────────────────────── 流式大媒体落盘下载 ───────────────────────────
+
+/// 流式落盘下载完成后的媒体文件描述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedMediaFile {
+    pub media_type: String,
+    pub bytes: u64,
+}
+
+/// 临时文件自动清理守卫：只要未显式 disarm，在任意提前返回路径上自动删除临时分片文件。
+/// 注意调用点必须先声明守卫、再打开文件句柄，确保在 Windows 上先关闭句柄再删文件。
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// 通过文件前 32 字节魔数识别常见视频与图像容器格式。
+///
+/// 支持：MP4（`ftyp`）、MOV（`ftypqt  `）、WebM（`1A 45 DF A3`）、GIF、PNG、JPEG、WebP。
+pub fn sniff_media_mime(header: &[u8]) -> Option<&'static str> {
+    if header.len() >= 12 && &header[4..8] == b"ftyp" {
+        if &header[8..12] == b"qt  " {
+            return Some("video/quicktime");
+        }
+        return Some("video/mp4");
+    }
+    if header.len() >= 4 && header[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some("video/webm");
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn normalize_content_type(raw: Option<&str>) -> Option<String> {
+    raw.map(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    })
+    .filter(|value| !value.is_empty())
+}
+
+fn verify_media_type(
+    header: &[u8],
+    header_content_type: Option<&str>,
+) -> Result<String, DownloadError> {
+    let ct = normalize_content_type(header_content_type);
+    let sniffed = sniff_media_mime(header).or_else(|| {
+        // 兼容极少数不含 ftyp 头的经典 QuickTime MOV 容器（以 moov/wide/mdat/free atom 开头）
+        if header.len() >= 8
+            && matches!(&header[4..8], b"moov" | b"wide" | b"mdat" | b"free")
+            && ct.as_deref() == Some("video/quicktime")
+        {
+            Some("video/quicktime")
+        } else {
+            None
+        }
+    });
+
+    let Some(detected) = sniffed else {
+        let ct_label = ct.as_deref().unwrap_or("unknown");
+        return Err(DownloadError::Download(format!(
+            "下载内容不是受支持的媒体格式（Content-Type: {ct_label}）"
+        )));
+    };
+
+    if let Some(ref declared) = ct {
+        let is_generic_binary = matches!(
+            declared.as_str(),
+            "application/octet-stream" | "binary/octet-stream" | "application/binary"
+        );
+        if !is_generic_binary {
+            let detected_video = detected.starts_with("video/");
+            let declared_video = declared.starts_with("video/") || declared == "application/mp4";
+            let detected_image = detected.starts_with("image/");
+            let declared_image = declared.starts_with("image/");
+            if !((detected_video && declared_video) || (detected_image && declared_image)) {
+                return Err(DownloadError::Download(format!(
+                    "响应 Content-Type（{declared}）与实际媒体魔数（{detected}）不匹配"
+                )));
+            }
+        }
+    }
+
+    Ok(detected.to_owned())
+}
+
+/// 将已校验的 `reqwest::Response` 流式逐块写入目标路径（绝不整包读入内存）。
+///
+/// 写盘采用「同目录 `.part` 临时文件 + 魔数与 Content-Type 核验 + 原子 `rename`」，
+/// 超限、超时、I/O 错误或格式不合法都会立即中止并彻底清理临时文件。
+pub(crate) async fn stream_response_to_file(
+    mut response: reqwest::Response,
+    dest: &Path,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Result<DownloadedMediaFile, DownloadError> {
+    if max_bytes == 0 {
+        return Err(DownloadError::InvalidUrl("字节上限必须大于 0".into()));
+    }
+
+    if let Some(length) = response.content_length() {
+        if length > max_bytes as u64 {
+            return Err(DownloadError::TooLarge { limit: max_bytes });
+        }
+    }
+
+    let declared_content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|error| DownloadError::Download(format!("创建落盘目录失败（{error}）")))?;
+        }
+    }
+
+    let base_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("media");
+    let tmp_path = dest.with_file_name(format!(
+        ".{base_name}.{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    // 先声明 guard，后打开 writer：逆序 drop 保证 Windows 先关闭句柄再删除临时文件。
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|error| DownloadError::Download(format!("创建临时文件失败（{error}）")))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+
+    let mut header_buf: Vec<u8> = Vec::with_capacity(32);
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let chunk = tokio::time::timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| DownloadError::Download("读取媒体响应超时".into()))?
+            .map_err(|error| DownloadError::Download(format!("读取媒体响应失败（{error}）")))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let next_total = total_bytes.saturating_add(chunk.len() as u64);
+        if next_total > max_bytes as u64 {
+            drop(writer);
+            return Err(DownloadError::TooLarge { limit: max_bytes });
+        }
+        if header_buf.len() < 32 {
+            let need = (32 - header_buf.len()).min(chunk.len());
+            header_buf.extend_from_slice(&chunk[..need]);
+        }
+        writer
+            .write_all(&chunk)
+            .map_err(|error| DownloadError::Download(format!("写入媒体文件失败（{error}）")))?;
+        total_bytes = next_total;
+    }
+
+    if total_bytes == 0 {
+        drop(writer);
+        return Err(DownloadError::Download("响应是空的".into()));
+    }
+
+    writer
+        .flush()
+        .map_err(|error| DownloadError::Download(format!("刷新媒体文件缓冲失败（{error}）")))?;
+    drop(writer);
+
+    let media_type = verify_media_type(&header_buf, declared_content_type.as_deref())?;
+
+    fs::rename(&tmp_path, dest)
+        .map_err(|error| DownloadError::Download(format!("原子落盘失败（{error}）")))?;
+    guard.disarm();
+
+    Ok(DownloadedMediaFile {
+        media_type,
+        bytes: total_bytes,
+    })
+}
+
+/// 安全流式下载公网大媒体（视频 / 动图 / 图像）到磁盘路径 `dest`。
+///
+/// 复用全部既有 SSRF 防护：
+/// - URL 合法性校验（HTTPS 默认强制、禁止凭据/片段/非默认端口）
+/// - DNS 先解析后校验并钉扎 IP（`is_public_ip` + 可选 HTTPS 域名 `allow_fake_ip_domain`）
+/// - 最多 5 跳手动重定向，每一跳均重新执行完整 SSRF 与 DNS 钉扎，且禁止 HTTPS 降级到 HTTP
+/// - 通过 `response.chunk().await` 逐块流式写入临时文件，超限立即中断并清理临时文件
+/// - 嗅探前 32 字节魔数并核验 `Content-Type` 后再原子落盘
+pub async fn download_public_media_to_file(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    timeout_ms: u64,
+    options: DownloadOptions,
+) -> Result<DownloadedMediaFile, DownloadError> {
+    if max_bytes == 0 {
+        return Err(DownloadError::InvalidUrl("字节上限必须大于 0".into()));
+    }
+    let effective_max_bytes = max_bytes.min(MAX_MEDIA_BYTES);
+    let total_budget = Duration::from_millis(timeout_ms.clamp(1, MAX_MEDIA_TIMEOUT_MS));
+    let deadline = tokio::time::Instant::now() + total_budget;
+
+    let mut current_url = url.to_owned();
+    let mut hops = 0usize;
+    let mut prev_was_https = false;
+
+    let response = loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(DownloadError::Download("媒体下载请求超时".into()));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+
+        let checked = parse_checked(&current_url, options.allow_http)?;
+        if prev_was_https && checked.url.scheme() != "https" {
+            return Err(DownloadError::InvalidUrl(
+                "禁止从 https 重定向降级到非 https 地址".into(),
+            ));
+        }
+        let allow_fake_ip_https =
+            options.allow_fake_ip_domain && !options.allow_http && checked.url.scheme() == "https";
+        let pinned =
+            resolve_checked(&checked.host, checked.port, remaining, allow_fake_ip_https).await?;
+
+        let connect_budget = remaining.min(Duration::from_secs(30));
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(remaining)
+            .connect_timeout(connect_budget);
+
+        if let TargetHost::Domain(name) = &checked.host {
+            builder = builder.resolve_to_addrs(name, &pinned);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|error| DownloadError::Download(format!("构造 HTTP 客户端失败（{error}）")))?;
+
+        let response = tokio::time::timeout_at(deadline, client.get(checked.url.clone()).send())
+            .await
+            .map_err(|_| DownloadError::Download("媒体下载请求超时".into()))?
+            .map_err(|error| DownloadError::Download(describe_reqwest(&error)))?;
+
+        let status = response.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hops >= MAX_MEDIA_REDIRECTS {
+                return Err(DownloadError::Download(format!(
+                    "重定向次数超过上限（最多 {MAX_MEDIA_REDIRECTS} 跳）"
+                )));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| DownloadError::Download("重定向响应缺少合法 Location 头".into()))?;
+            let next_url = checked
+                .url
+                .join(location)
+                .map_err(|error| DownloadError::InvalidUrl(format!("重定向地址解析失败（{error}）")))?;
+            prev_was_https = prev_was_https || checked.url.scheme() == "https";
+            current_url = next_url.to_string();
+            hops += 1;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(DownloadError::Download(format!("HTTP {}", status.as_u16())));
+        }
+
+        break response;
+    };
+
+    stream_response_to_file(response, dest, effective_max_bytes, deadline).await
 }
 
 // ─────────────────────────────── 测试 ───────────────────────────────
@@ -742,5 +1096,282 @@ mod tests {
         };
         let outcome = download_public_image_with("https://example.com/a.png", &options).await;
         assert!(matches!(outcome, Err(SsrfError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn fake_ip_domain_exemption_stays_confined_to_https_domain_resolution() {
+        let domain = TargetHost::Domain("cdn.example.com".into());
+        let literal = TargetHost::Ip(ip("198.18.1.14"));
+        // 默认严格模式拒绝 198.18.0.0/15
+        assert!(!is_resolved_ip_allowed(ip("198.18.1.14"), &domain, false));
+        // 显式启用 Fake-IP + HTTPS 域名才放行 198.18.0.0/15
+        assert!(is_resolved_ip_allowed(ip("198.18.1.14"), &domain, true));
+        assert!(is_resolved_ip_allowed(ip("198.19.255.254"), &domain, true));
+        // IP 字面量、内网、回环、元数据地址在任何情况下仍必须拦截
+        assert!(!is_resolved_ip_allowed(ip("198.18.1.14"), &literal, true));
+        assert!(matches!(
+            parse_checked("https://198.18.1.14/a.png", false),
+            Err(SsrfError::BlockedAddress(_))
+        ));
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fc00::1",
+        ] {
+            assert!(
+                !is_resolved_ip_allowed(ip(blocked), &domain, true),
+                "{blocked} 即便在 Fake-IP 模式下也必须拦截"
+            );
+        }
+    }
+
+    #[test]
+    fn sniff_media_mime_detects_all_supported_video_and_image_formats() {
+        // MP4 (ftypisom)
+        assert_eq!(
+            sniff_media_mime(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"),
+            Some("video/mp4")
+        );
+        // MOV (ftypqt  )
+        assert_eq!(
+            sniff_media_mime(b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00"),
+            Some("video/quicktime")
+        );
+        // WebM (EBML header 1A 45 DF A3)
+        assert_eq!(
+            sniff_media_mime(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81]),
+            Some("video/webm")
+        );
+        // GIF
+        assert_eq!(sniff_media_mime(b"GIF89a\x01\x00\x01\x00"), Some("image/gif"));
+        assert_eq!(sniff_media_mime(b"GIF87a\x01\x00\x01\x00"), Some("image/gif"));
+        // PNG
+        assert_eq!(
+            sniff_media_mime(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some("image/png")
+        );
+        // JPEG
+        assert_eq!(
+            sniff_media_mime(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+            Some("image/jpeg")
+        );
+        // WebP
+        assert_eq!(
+            sniff_media_mime(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        // HTML 错误页必须拒认
+        assert_eq!(sniff_media_mime(b"<!DOCTYPE html><html>404</html>"), None);
+    }
+
+    #[test]
+    fn verify_media_type_accepts_octet_stream_and_rejects_mismatched_types() {
+        let mp4_head = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00";
+        assert_eq!(
+            verify_media_type(mp4_head, Some("video/mp4; charset=binary")).unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(
+            verify_media_type(mp4_head, Some("application/octet-stream")).unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(verify_media_type(mp4_head, None).unwrap(), "video/mp4");
+        // HTML 伪装或类型大类冲突必须拦截
+        assert!(verify_media_type(mp4_head, Some("text/html")).is_err());
+        assert!(verify_media_type(mp4_head, Some("image/png")).is_err());
+        assert!(verify_media_type(b"<html>error</html>", Some("video/mp4")).is_err());
+    }
+
+    #[tokio::test]
+    async fn download_public_media_to_file_blocks_private_loopback_and_metadata_targets() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "studio-ssrf-media-blocked-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dest = temp_dir.join("out.mp4");
+
+        for blocked_url in [
+            "https://127.0.0.1/video.mp4",
+            "https://[::1]/video.mp4",
+            "https://10.0.0.8/video.mp4",
+            "https://172.16.0.9/video.mp4",
+            "https://192.168.1.2/video.mp4",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            let err = download_public_media_to_file(
+                blocked_url,
+                &dest,
+                MAX_MEDIA_BYTES,
+                5_000,
+                DownloadOptions {
+                    allow_http: false,
+                    allow_fake_ip_domain: true,
+                    ..DownloadOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, DownloadError::BlockedAddress(_)),
+                "{blocked_url} 必须被 BlockedAddress 拦截，实际：{err:?}"
+            );
+        }
+
+        // 未开启 allow_http 时拒绝 http 协议；非默认端口也必须被拒
+        assert!(matches!(
+            download_public_media_to_file(
+                "http://example.com/video.mp4",
+                &dest,
+                MAX_MEDIA_BYTES,
+                5_000,
+                DownloadOptions::default(),
+            )
+            .await,
+            Err(DownloadError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            download_public_media_to_file(
+                "https://example.com:8443/video.mp4",
+                &dest,
+                MAX_MEDIA_BYTES,
+                5_000,
+                DownloadOptions::default(),
+            )
+            .await,
+            Err(DownloadError::InvalidUrl(_))
+        ));
+        assert!(!dest.exists(), "被拦截的请求不得创建任何落盘文件");
+    }
+
+    #[tokio::test]
+    async fn stream_response_to_file_streams_chunks_and_commits_atomically() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2");
+        payload.extend_from_slice(&vec![0xABu8; 64 * 1024]);
+        let expected = payload.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            // 分成多块发送以验证真正逐块流式落盘
+            for chunk in payload.chunks(4096) {
+                let size_line = format!("{:x}\r\n", chunk.len());
+                socket.write_all(size_line.as_bytes()).await.unwrap();
+                socket.write_all(chunk).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "studio-ssrf-media-ok-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dest = temp_dir.join("clip.mp4");
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/clip.mp4"))
+            .send()
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let outcome = stream_response_to_file(response, &dest, 1024 * 1024, deadline)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(outcome.media_type, "video/mp4");
+        assert_eq!(outcome.bytes, expected.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), expected);
+
+        // 验证同目录没有残留 .part 临时文件
+        let entries: Vec<String> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["clip.mp4".to_string()]);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn stream_response_to_file_aborts_when_exceeding_max_bytes_and_cleans_temp_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 故意不给 Content-Length（chunked），迫使客户端在流式读取中途触发超限阻断
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let first = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+            let _ = socket
+                .write_all(format!("{:x}\r\n", first.len()).as_bytes())
+                .await;
+            let _ = socket.write_all(first).await;
+            let _ = socket.write_all(b"\r\n").await;
+            let big = vec![0x55u8; 8192];
+            let _ = socket
+                .write_all(format!("{:x}\r\n", big.len()).as_bytes())
+                .await;
+            let _ = socket.write_all(&big).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "studio-ssrf-media-toolarge-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dest = temp_dir.join("too-big.mp4");
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/too-big.mp4"))
+            .send()
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let err = stream_response_to_file(response, &dest, 1024, deadline)
+            .await
+            .unwrap_err();
+        let _ = server.await;
+
+        assert!(
+            matches!(err, DownloadError::TooLarge { limit: 1024 }),
+            "超过 max_bytes 必须返回 TooLarge，实际：{err:?}"
+        );
+        assert!(!dest.exists(), "超限中止后目标文件不得存在");
+        if temp_dir.exists() {
+            let leftovers: Vec<String> = fs::read_dir(&temp_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "超限中止后必须彻底清理临时文件，残留：{leftovers:?}"
+            );
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
     }
 }

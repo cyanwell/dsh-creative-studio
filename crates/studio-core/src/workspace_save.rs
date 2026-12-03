@@ -32,6 +32,9 @@ use std::path::{Component, Path, PathBuf};
 /// 生成的图片文件名前缀（`image-<hex>.<ext>`，TS :40 / :161）。
 pub const GENERATED_IMAGE_PREFIX: &str = "image-";
 
+/// 生成的视频文件名前缀（`video-<hex>.<ext>`）。
+pub const GENERATED_VIDEO_PREFIX: &str = "video-";
+
 /// 生成图允许落进的工作区子目录（历史扫描用，TS :356-359）。
 ///
 /// 空串 = 工作区根。TS 里顺序是 folder → dsh-image-gen → image → images → 根；
@@ -44,7 +47,7 @@ pub const LEGACY_IMAGE_FOLDERS: &[&str] = &["dsh-image-gen", "image", "images", 
 /// 照抄不改（改成一致会让行为偏离 DSH，改不改该由 DSH 侧决定）。
 pub const LEGACY_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
-/// 媒体类型 → 扩展名（TS :16-22）。
+/// 媒体类型 → 扩展名（TS :16-22，原生侧扩展支持 mp4/webm 视频落盘）。
 ///
 /// svg 不在附件层存，但生成出来的 svg 仍然值得和位图放在一起（TS :9-12 的原话）。
 fn extension_for_media_type(media_type: &str) -> Option<&'static str> {
@@ -54,7 +57,17 @@ fn extension_for_media_type(media_type: &str) -> Option<&'static str> {
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
         "image/svg+xml" => Some("svg"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
         _ => None,
+    }
+}
+
+fn prefix_for_media_type(media_type: &str) -> &'static str {
+    if media_type.starts_with("video/") {
+        GENERATED_VIDEO_PREFIX
+    } else {
+        GENERATED_IMAGE_PREFIX
     }
 }
 
@@ -215,8 +228,10 @@ pub fn contains_path(parent: &Path, child: &Path) -> bool {
 /// （如 `abc`）会得到 `image-abc00000.png`；而删除路径的正则要求
 /// `[0-9a-f]{8,}`，于是这种文件**生成得出来、删不掉**。建议调用方只传
 /// `sha256:<64hex>`（`delete_image_by_attachment_id` 就要求这个格式）。
-pub fn workspace_image_name(attachment_id: &str, media_type: &str) -> Option<String> {
+/// 生成资产的文件名：图片为 `image-<digest 前 8 位>.<ext>`，视频为 `video-<digest 前 8 位>.<ext>`。
+pub fn workspace_asset_name(attachment_id: &str, media_type: &str) -> Option<String> {
     let extension = extension_for_media_type(media_type)?;
+    let prefix_kind = prefix_for_media_type(media_type);
     let digest = attachment_id
         .strip_prefix("sha256:")
         .unwrap_or(attachment_id);
@@ -224,7 +239,11 @@ pub fn workspace_image_name(attachment_id: &str, media_type: &str) -> Option<Str
     while prefix.chars().count() < 8 {
         prefix.push('0');
     }
-    Some(format!("{GENERATED_IMAGE_PREFIX}{prefix}.{extension}"))
+    Some(format!("{prefix_kind}{prefix}.{extension}"))
+}
+
+pub fn workspace_image_name(attachment_id: &str, media_type: &str) -> Option<String> {
+    workspace_asset_name(attachment_id, media_type)
 }
 
 /// 工作区里的目标目录：root 加 folder，folder 空串即根（TS :56-65）。
@@ -385,6 +404,57 @@ pub fn save_image_to_workspace(
     }
     // Windows 上必须先关句柄再 rename（否则共享冲突）；drop 由上面闭包结束时的析构完成，
     // 所以这里 rename 时文件已经关闭。
+    if let Err(error) = std::fs::rename(&staging, &target) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(io_error(format!("改名到 '{}' 失败", target.display()), error));
+    }
+    Ok(target)
+}
+
+/// 以流式拷贝 + 同目录原子临时文件改名的方式把磁盘源文件（如大体积 `video/mp4` / `video/webm`）
+/// 落到工作区，不受图片 64 MiB 内存读取上限限制。
+pub fn save_file_to_workspace(
+    root: &Path,
+    folder: &str,
+    attachment_id: &str,
+    media_type: &str,
+    source_path: &Path,
+) -> Result<PathBuf, WorkspaceError> {
+    let name = workspace_asset_name(attachment_id, media_type).ok_or_else(|| {
+        WorkspaceError::UnsupportedMediaType {
+            media_type: media_type.to_owned(),
+        }
+    })?;
+    let dir = prepare_workspace_image_dir(root, folder)?;
+    let target = dir.join(&name);
+    let staging = dir.join(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let copy_result = (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(source_path)?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.flush()?;
+        dst.sync_all()
+    })();
+
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_file(&staging);
+        return Err(io_error(
+            format!(
+                "复制源文件 '{}' 到临时文件 '{}' 失败",
+                source_path.display(),
+                staging.display()
+            ),
+            error,
+        ));
+    }
     if let Err(error) = std::fs::rename(&staging, &target) {
         let _ = std::fs::remove_file(&staging);
         return Err(io_error(format!("改名到 '{}' 失败", target.display()), error));
@@ -1139,5 +1209,56 @@ mod tests {
             empty.default_root_with(&[PathBuf::from("E:/discovered")]),
             PathBuf::from("E:/discovered")
         );
+    }
+
+    #[test]
+    fn save_file_streams_mp4_and_webm_atomically_without_tmp_leftovers() {
+        let root = temp_dir("save-video");
+        let source_dir = temp_dir("save-video-src");
+        let id = "sha256:cafebabe00112233445566778899aabbccddeeff00112233445566778899aabb";
+
+        assert_eq!(
+            workspace_asset_name(id, "video/mp4").as_deref(),
+            Some("video-cafebabe.mp4")
+        );
+        assert_eq!(
+            workspace_asset_name(id, "video/webm").as_deref(),
+            Some("video-cafebabe.webm")
+        );
+
+        for (ext, mime, payload) in [
+            ("mp4", "video/mp4", b"streamed-mp4-content".as_slice()),
+            ("webm", "video/webm", b"streamed-webm-content".as_slice()),
+        ] {
+            let src = source_dir.join(format!("src.{ext}"));
+            std::fs::write(&src, payload).unwrap();
+            let saved = save_file_to_workspace(&root, "dsh-image-gen", id, mime, &src)
+                .expect("视频流式保存应成功");
+            assert!(saved.starts_with(std::fs::canonicalize(&root).unwrap()));
+            assert!(
+                saved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == format!("video-cafebabe.{ext}"))
+            );
+            assert_eq!(std::fs::read(&saved).unwrap(), payload);
+
+            let leftovers: Vec<_> = std::fs::read_dir(saved.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "不许留下临时文件");
+        }
+
+        // 目录逃逸仍被拒绝
+        let src = source_dir.join("src.mp4");
+        assert!(matches!(
+            save_file_to_workspace(&root, "../escape", id, "video/mp4", &src),
+            Err(WorkspaceError::FolderEscape { .. })
+        ));
+
+        cleanup(&root);
+        cleanup(&source_dir);
     }
 }

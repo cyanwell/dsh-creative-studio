@@ -706,17 +706,20 @@ async fn download_image(client: &reqwest::Client, location: &str) -> Result<Vec<
     if !is_loopback {
         // 公网：交给带 SSRF 防护的下载器。
         // 它自己会拒绝非 https、非默认端口、私网地址，并且把 DNS 钉在已校验的 IP 上。
-        let (bytes, _content_type) = crate::ssrf_download::download_public_image(
-            location,
-            MAX_IMAGE_BYTES as usize,
-            MAX_IMAGE_DOWNLOAD_TIMEOUT_MS,
-        )
-        .await
-        .map_err(|error| ApiError {
-            code: ApiErrorCode::UpstreamError,
-            message: format!("下载上游成品图失败：{error}"),
-            retryable: false,
-        })?;
+        let options = crate::ssrf_download::DownloadOptions {
+            max_bytes: MAX_IMAGE_BYTES as usize,
+            timeout_ms: MAX_IMAGE_DOWNLOAD_TIMEOUT_MS,
+            allow_http: false,
+            allow_fake_ip_domain: true,
+        };
+        let (bytes, _content_type) =
+            crate::ssrf_download::download_public_image_with(location, &options)
+                .await
+                .map_err(|error| ApiError {
+                    code: ApiErrorCode::UpstreamError,
+                    message: format!("下载上游成品图失败：{error}"),
+                    retryable: false,
+                })?;
         return Ok(bytes);
     }
     if !crate::provider_url_may_receive_key(&url) {

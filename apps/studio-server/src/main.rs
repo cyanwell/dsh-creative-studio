@@ -1,4 +1,5 @@
 mod comfy_routes;
+mod mcp_routes;
 mod prompt_routes;
 mod video_routes;
 
@@ -204,7 +205,7 @@ async fn authorize_admin(
 
 /// 本机 Agent 通道：不要求配对令牌，但也**不是**无条件的。
 ///
-/// 理由（爀曦 2026-11-30 定）：Core 只监听 127.0.0.1，DSH 插件和 studio 是同一台机器上的
+/// 设计理由：Core 只监听 127.0.0.1，宿主插件和 studio 是同一台机器上的
 /// 两个进程在通信，让 Agent 去拿桌面端的配对令牌既麻烦又没意义 —— 令牌本来防的就不是本机程序。
 ///
 /// 但它防的是**浏览器**：任何网页都能往 127.0.0.1:47331 发 POST，而且浏览器真的会发出去。
@@ -709,63 +710,33 @@ async fn asset_download(
     Path((job_id, asset_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, HttpApiError> {
     let request_id = request_id(&headers);
-    let asset = state.core.image_asset_path(job_id, asset_id)
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let asset = state
+        .core
+        .image_asset_path(job_id, asset_id)
         .map_err(|error| map_core_error(error, request_id))?;
     let Some((path, media_type)) = asset else {
         if let Some(video) = &state.video {
-            return Ok(video_routes::video_asset_download_response(&video.video, job_id, asset_id, request_id).await);
+            return Ok(video_routes::video_asset_download_response(
+                &video.video,
+                job_id,
+                asset_id,
+                range_header,
+                request_id,
+            )
+            .await);
         }
-        return Err(HttpApiError::new(StatusCode::NOT_FOUND, request_id, ApiErrorCode::JobNotFound, "Asset not found", false));
+        return Err(HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            request_id,
+            ApiErrorCode::JobNotFound,
+            "Asset not found",
+            false,
+        ));
     };
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
-        .await
-        .map_err(|_| {
-            HttpApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                request_id,
-                ApiErrorCode::InternalError,
-                "Image asset could not be read",
-                false,
-            )
-        })?
-        .map_err(|_| {
-            HttpApiError::new(
-                StatusCode::NOT_FOUND,
-                request_id,
-                ApiErrorCode::JobNotFound,
-                "Image asset not found",
-                false,
-            )
-        })?;
-    let content_type = HeaderValue::from_str(&media_type).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            request_id,
-            ApiErrorCode::InternalError,
-            "Image asset has an invalid media type",
-            false,
-        )
-    })?;
-    let content_length = HeaderValue::from_str(&bytes.len().to_string()).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            request_id,
-            ApiErrorCode::InternalError,
-            "Image asset size is invalid",
-            false,
-        )
-    })?;
-    let mut response = Response::new(Body::from(bytes));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, content_type);
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, content_length);
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    Ok(video_routes::stream_file_response(path, media_type, range_header, request_id).await)
 }
 
 async fn gallery_recent(
@@ -1128,6 +1099,7 @@ async fn canvas_push(
             false,
         )
     })?;
+    state.core.save_canvas_raw_state(&session, value);
     Ok(success(
         id,
         serde_json::json!({
@@ -1136,6 +1108,92 @@ async fn canvas_push(
             "selectionCount": ack.selection_count,
         }),
     ))
+}
+
+/// GET /api/v1/canvas/{session}/state —— 返回最近一次合法画布快照（供桌面端与 Agent 双向共创拉取）。
+async fn canvas_get_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let raw = state
+        .core
+        .canvas_raw_state(&session)
+        .unwrap_or(serde_json::Value::Null);
+    Ok(success(id, raw))
+}
+
+/// POST /api/v1/agent/prompt/compile —— Agent 通道提示词编译端点（接受自然语言 text 或结构化 draft）。
+async fn agent_prompt_compile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<SuccessEnvelope<studio_api::PromptOutputsResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let formats: Vec<String> = body
+        .get("formats")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["moss".to_owned()]);
+    let include_negative = body
+        .get("includeNegative")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let draft = if let Some(d) = body.get("draft").filter(|v| v.is_object()) {
+        d.clone()
+    } else if let Some(text) = body.get("text").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = state
+            .core
+            .parse_prompt_text(studio_api::PromptTextRequest {
+                text: text.to_owned(),
+                show_nsfw: false,
+            })
+            .map_err(|err| {
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    id,
+                    ApiErrorCode::InvalidRequest,
+                    err.to_string(),
+                    false,
+                )
+            })?;
+        serde_json::to_value(parsed).map_err(|err| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                err.to_string(),
+                false,
+            )
+        })?
+    } else {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "Provide either text or draft",
+            false,
+        ));
+    };
+    let compiled = state
+        .core
+        .compile_prompt_draft(draft, &formats, include_negative)
+        .map_err(|err| {
+            HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                id,
+                ApiErrorCode::InvalidRequest,
+                err.to_string(),
+                false,
+            )
+        })?;
+    Ok(success(id, compiled))
 }
 
 /// GET /api/v1/canvas/{session}/digest —— 给模型看的摘要（不含坐标）。
@@ -1511,7 +1569,10 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/gallery/batch/zip", post(gallery_batch_zip))
         .route("/api/v1/import/images", post(import_images))
-        .route("/api/v1/canvas/{session}/state", post(canvas_push))
+        .route(
+            "/api/v1/canvas/{session}/state",
+            get(canvas_get_state).post(canvas_push),
+        )
         .route("/api/v1/canvas/{session}/digest", get(canvas_digest))
         .route("/api/v1/jobs/{id}", get(job_status))
         // ★ 同一条路径既 GET（下载）又 DELETE（删除）。
@@ -1560,8 +1621,12 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/agent/gallery/batch/zip", post(gallery_batch_zip))
         .route("/api/v1/agent/import/images", post(import_images))
-        .route("/api/v1/agent/canvas/{session}/state", post(canvas_push))
+        .route(
+            "/api/v1/agent/canvas/{session}/state",
+            get(canvas_get_state).post(canvas_push),
+        )
         .route("/api/v1/agent/canvas/{session}/digest", get(canvas_digest))
+        .route("/api/v1/agent/prompt/compile", post(agent_prompt_compile))
         .route("/api/v1/agent/jobs/{id}", get(job_status))
         .route("/api/v1/agent/jobs/{id}/assets/{asset_id}", get(asset_download))
         .route("/api/v1/agent/jobs/{job_id}/assets/{asset_id}/thumbnail", get(asset_thumbnail))
@@ -1578,6 +1643,9 @@ fn app_router(state: AppState) -> Router {
         )
         // ★ 刻意不含 /profiles/{id}/credential：那个接口能写服务商密钥，
         //   Agent 不需要，也不该有。这条边界比令牌本身更重要。
+        // MCP 的 HTTP 腿：与上面同一组守卫、同一组能力，只是换成 JSON-RPC 说法。
+        //   宿主不能 spawn 子进程（网页版 / 远程 / 沙箱）时填这个地址就能用。
+        .route("/mcp", post(mcp_routes::mcp_post).get(mcp_routes::mcp_get))
         .route_layer(middleware::from_fn(authorize_agent));
     let video = state.video.clone();
     let router = Router::new()
@@ -1591,7 +1659,12 @@ fn app_router(state: AppState) -> Router {
         .merge(prompt_routes::router(state.core.clone()))
         .merge(comfy_routes::router_with_state(state.comfy.clone()));
     match video {
-        Some(state) => router.merge(video_routes::router_with_state(state)),
+        Some(vstate) => router
+            .merge(video_routes::router_with_state(vstate.clone()))
+            .merge(
+                video_routes::agent_router_with_state(vstate)
+                    .route_layer(middleware::from_fn(authorize_agent)),
+            ),
         None => router,
     }
 }
@@ -1714,6 +1787,75 @@ mod tests {
             .parse()
             .unwrap();
         (status, text)
+    }
+
+    fn json_body(response: &str) -> serde_json::Value {
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        // 可能是 chunked：取第一个 '{' 或 '[' 到最后一个 '}' 或 ']'
+        let start = body.find(['{', '[']).unwrap_or(0);
+        let end = body.rfind(['}', ']']).map(|i| i + 1).unwrap_or(body.len());
+        serde_json::from_str(&body[start..end]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_http_leg_lists_shared_tools_and_answers_without_a_token() {
+        let (address, server, _core) = start_mock_server().await;
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let (status, response) = request(address, "POST", "/mcp", None, init).await;
+        assert_eq!(status, 200);
+        let reply = json_body(&response);
+        assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(reply["result"]["serverInfo"]["name"], "creative-studio");
+
+        let (status, _) = request(address, "POST", "/mcp", None, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        assert_eq!(status, 202);
+
+        let (_, response) = request(address, "POST", "/mcp", None, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
+        let tools = json_body(&response)["result"]["tools"].as_array().unwrap().len();
+        assert_eq!(tools, 13);
+
+        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"studio_status","arguments":{}}}"#;
+        let (_, response) = request(address, "POST", "/mcp", None, call).await;
+        let result = &json_body(&response)["result"];
+        assert_eq!(result["isError"], false);
+        let payload: serde_json::Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["data"]["health"]["ready"], true);
+
+        let (_, response) = request(address, "POST", "/mcp", None, r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#).await;
+        assert_eq!(json_body(&response)["error"]["code"], -32601);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_http_leg_refuses_local_paths_and_explains_empty_profiles() {
+        let (address, server, _core) = start_mock_server().await;
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"studio_edit_image","arguments":{"profileId":"p","prompt":"x","paths":["C:/Windows/win.ini"]}}}"#;
+        let (_, response) = request(address, "POST", "/mcp", None, call).await;
+        let result = &json_body(&response)["result"];
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("不读本机路径"));
+
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_describe","arguments":{}}}"#;
+        let (_, response) = request(address, "POST", "/mcp", None, call).await;
+        let text = json_body(&response)["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+        assert!(text.contains("渠道设置"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_http_leg_rejects_browser_origins_like_the_agent_channel() {
+        let (address, server, _core) = start_mock_server().await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 401"));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1958,5 +2100,280 @@ mod tests {
         assert_eq!(second["data"]["jobId"], job_id);
         assert!(second["data"]["state"].is_string());
         server.abort();
+    }
+
+    async fn start_mock_server_with_video(
+        allow_export: bool,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<StudioCore>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("studio-server-video-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("video.json"),
+            format!(r#"{{"allowExport":{allow_export}}}"#),
+        )
+        .unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let video = video_routes::state_from_core(core.clone()).unwrap();
+        let app = app_router(AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: Some(video),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (address, task, core, dir)
+    }
+
+    async fn read_body_bytes(response: Response) -> Vec<u8> {
+        use futures_util::StreamExt;
+        let mut out = Vec::new();
+        let mut stream = response.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn range_parser_and_stream_file_response_handle_200_206_416() {
+        assert_eq!(video_routes::parse_http_byte_range("bytes=0-3", 10), Ok((0, 3)));
+        assert_eq!(video_routes::parse_http_byte_range("bytes=4-", 10), Ok((4, 9)));
+        assert_eq!(video_routes::parse_http_byte_range("bytes=-3", 10), Ok((7, 9)));
+        assert_eq!(video_routes::parse_http_byte_range("bytes=-99", 10), Ok((0, 9)));
+        assert_eq!(video_routes::parse_http_byte_range("bytes=0-999", 10), Ok((0, 9)));
+        assert_eq!(video_routes::parse_http_byte_range("BYTES=2-5", 10), Ok((2, 5)));
+        assert!(video_routes::parse_http_byte_range("bytes=0-1,2-3", 10).is_err());
+        assert!(video_routes::parse_http_byte_range("bytes=0-0", 0).is_err());
+        assert!(video_routes::parse_http_byte_range("bytes=10-12", 10).is_err());
+        assert!(video_routes::parse_http_byte_range("bytes=5-2", 10).is_err());
+        assert!(video_routes::parse_http_byte_range("bytes=-0", 10).is_err());
+        assert!(video_routes::parse_http_byte_range("items=0-3", 10).is_err());
+        assert!(video_routes::parse_http_byte_range("bytes=+0-3", 10).is_err());
+
+        let dir = std::env::temp_dir().join(format!("studio-server-range-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.mp4");
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+
+        let full = video_routes::stream_file_response(
+            path.clone(),
+            "video/mp4".into(),
+            None,
+            Uuid::new_v4(),
+        )
+        .await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(full.headers().get(header::CONTENT_LENGTH).unwrap(), "16");
+        assert!(full.headers().get(header::CONTENT_RANGE).is_none());
+        assert_eq!(read_body_bytes(full).await, b"0123456789abcdef");
+
+        let partial = video_routes::stream_file_response(
+            path.clone(),
+            "video/mp4".into(),
+            Some("bytes=2-5"),
+            Uuid::new_v4(),
+        )
+        .await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 2-5/16"
+        );
+        assert_eq!(partial.headers().get(header::CONTENT_LENGTH).unwrap(), "4");
+        assert_eq!(read_body_bytes(partial).await, b"2345");
+
+        let suffix = video_routes::stream_file_response(
+            path.clone(),
+            "video/mp4".into(),
+            Some("bytes=-4"),
+            Uuid::new_v4(),
+        )
+        .await;
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            suffix.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 12-15/16"
+        );
+        assert_eq!(read_body_bytes(suffix).await, b"cdef");
+
+        let invalid = video_routes::stream_file_response(
+            path.clone(),
+            "video/mp4".into(),
+            Some("bytes=100-200"),
+            Uuid::new_v4(),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            invalid.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */16"
+        );
+        assert!(read_body_bytes(invalid).await.is_empty());
+
+        let multi = video_routes::stream_file_response(
+            path.clone(),
+            "video/mp4".into(),
+            Some("bytes=0-1,2-3"),
+            Uuid::new_v4(),
+        )
+        .await;
+        assert_eq!(multi.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            multi.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */16"
+        );
+
+        let empty_path = dir.join("empty.mp4");
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty_range = video_routes::stream_file_response(
+            empty_path,
+            "video/mp4".into(),
+            Some("bytes=0-0"),
+            Uuid::new_v4(),
+        )
+        .await;
+        assert_eq!(empty_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            empty_range.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */0"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn video_hardware_presets_strip_and_canvas_validation_routes() {
+        let (address, server, core, dir) = start_mock_server_with_video(true).await;
+
+        let (status, _) = request(address, "GET", "/api/v1/video/hardware", None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (status, response) =
+            request(address, "GET", "/api/v1/agent/video/hardware", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let hw = json_body(&response);
+        assert_eq!(hw["status"], "succeeded");
+        assert!(!hw["data"]["activeEncoder"].as_str().unwrap_or("").is_empty());
+        assert!(!hw["data"]["displayName"].as_str().unwrap_or("").is_empty());
+        assert!(hw["data"]["availableEncoders"].is_array());
+
+        let (status, response) =
+            request(address, "GET", "/api/v1/agent/video/presets", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let presets = json_body(&response);
+        assert_eq!(presets["data"]["presets"].as_array().unwrap().len(), 5);
+        assert_eq!(presets["data"]["presets"][0]["id"], "moonlight-cinema");
+
+        // 非法画幅 / 帧率在建工程前即拒绝，绝不留下脏空工程
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/projects",
+            None,
+            r#"{"name":"bad-odd-width","width":721,"height":720,"fps":30}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/projects",
+            None,
+            r#"{"name":"bad-fps","width":1280,"height":720,"fps":120}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        let (status, response) =
+            request(address, "GET", "/api/v1/agent/video/projects", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert_eq!(json_body(&response)["data"].as_array().unwrap().len(), 0);
+
+        let (status, response) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/projects",
+            None,
+            r#"{"name":"valid-proj","width":1080,"height":1920,"fps":60}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16());
+        let created = json_body(&response);
+        let pid = created["data"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["data"]["canvas"]["width"], 1080);
+        assert_eq!(created["data"]["canvas"]["height"], 1920);
+        assert_eq!(created["data"]["canvas"]["fps"], 60);
+
+        let (status, response) = request(
+            address,
+            "GET",
+            &format!("/api/v1/agent/video/projects/{pid}/preview/strip?fps=12&edge=480&maxFrames=180"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let strip = json_body(&response);
+        assert_eq!(strip["data"]["projectId"], pid);
+        assert_eq!(strip["data"]["fps"], 12);
+        assert_eq!(strip["data"]["edge"], 480);
+        assert_eq!(strip["data"]["frames"].as_array().unwrap().len(), 0);
+
+        // MCP HTTP 腿：batch > 32 拒绝、canvas session 校验、空工程导出透传 invalid_request
+        let big_batch = serde_json::Value::Array(
+            (0..33)
+                .map(|i| serde_json::json!({"jsonrpc":"2.0","id":i,"method":"ping"}))
+                .collect(),
+        )
+        .to_string();
+        let (status, response) = request(address, "POST", "/mcp", None, &big_batch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+        assert_eq!(json_body(&response)["error"]["code"], -32600);
+
+        let bad_session_call = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"studio_canvas_design","arguments":{"action":"digest","session":"../escape"}}}"#;
+        let (_, response) = request(address, "POST", "/mcp", None, bad_session_call).await;
+        let bad_session_res = json_body(&response);
+        assert_eq!(bad_session_res["result"]["isError"], true);
+        let bad_session_payload: serde_json::Value =
+            serde_json::from_str(bad_session_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(bad_session_payload["error"]["code"], "invalid_request");
+
+        let export_empty_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_video_project",
+                "arguments": { "action": "export", "projectId": pid, "format": "mp4" }
+            }
+        })
+        .to_string();
+        let (_, response) = request(address, "POST", "/mcp", None, &export_empty_call).await;
+        let export_res = json_body(&response);
+        assert_eq!(export_res["result"]["isError"], true);
+        let export_payload: serde_json::Value =
+            serde_json::from_str(export_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(export_payload["error"]["code"], "invalid_request");
+
+        server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

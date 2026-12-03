@@ -156,8 +156,8 @@
 
 ### 待用户执行
 
-- **插件安装**：在 `D:\AI\dsh\home\profiles\desktop\package.json` 依赖里加
-  `"dsh-creative-studio": "file:D:/AI/dsh-tools/dsh-creative-studio"`，然后重启 DSH。
+- **插件安装**：在 `<DSH_HOME>\profiles\desktop\package.json` 依赖里加
+  `"dsh-creative-studio": "file:<DSH_TOOLS_DIR>/dsh-creative-studio"`，然后重启 DSH。
   判据：工具列表出现 `creative_studio_generate`。
   ⚠️ 重启前确认没有别的会话在写日志。
 
@@ -283,13 +283,13 @@ image-gen 有 `canvas_state` / `view_canvas` / `edit_image source=canvas_selecti
 `cargo test --workspace --locked --offline --jobs 1` → **156 passed, 0 failed, 1 ignored**（本批新增 19 个：core 18 + server 1）。
 ---
 
-## 十一、2026-11-30 18:15 · 爀曦的三个决定
+## 十一、2026-11-30 18:15 · 用户的三个决定
 
-### 1. 工作区固定 `D:\AI\yanqing-soul\51-形象`
+### 1. 工作区固定 `<USER_WORKSPACE>`
 
 已改成 `DEFAULT_WORKSPACE_ROOT` 默认值，开箱即用，不必再填。
 
-**实际落盘路径**：`D:\AI\yanqing-soul\51-形象\dsh-image-gen\image-<asset前8位>.<ext>`
+**实际落盘路径**：`<USER_WORKSPACE>\dsh-image-gen\image-<asset前8位>.<ext>`
 
 （`workspaceFolder` 默认 `dsh-image-gen`，所以生成图会落在子目录里 —— 那个根目录放着形象定稿 / 形象工程 / 时刻等正式资产，不能混。）
 
@@ -300,7 +300,7 @@ image-gen 有 `canvas_state` / `view_canvas` / `edit_image source=canvas_selecti
 `check_unstaged_inputs()` 换成 `stage_danfang_inputs()`：把 params.initImage / ipaRef 指向的**本地绝对路径**搬进 ComfyUI 的 input 目录，再把**文件名**交给 `graph()`（danfang.rs 一行没动）。
 
 - **命名**：`studio-<SHA-256 前 16 位>.<嗅探出的后缀>`。丹房原版按原文件名搬（index.js stageInput），两张同名的图会互相覆盖；按内容命名天然去重，并发也不会踩。★ 哈希用自带的 `crate::sha256`，没用 std 的 DefaultHasher —— 后者的算法文档里写明「不保证稳定」，换 Rust 版本就可能变，那样同一张图会被当成新图，去重失效。
-- **目录**：comfyui.json 的 `inputDir` → `launch.workingDirectory/input` → 环境变量 `COMFYUI_HOME/input` → 本机默认 `D:\AI\comfyui\ComfyUI\input`。显式写了 inputDir 就只认它，不再往下兜（静默换目录会让人以为配置生效了）。
+- **目录**：comfyui.json 的 `inputDir` → `launch.workingDirectory/input` → 环境变量 `COMFYUI_HOME/input` → 本机默认 `<COMFYUI_HOME>\input`。显式写了 inputDir 就只认它，不再往下兜（静默换目录会让人以为配置生效了）。
 - **校验**：单张 32 MiB；单边 8192 像素（超了在 staging 就拒，别让 ComfyUI 在 VAEEncode 里爆显存、扔一串 CUDA OOM）；魔数嗅探只收 png / jpeg / webp，不看扩展名；0 字节单独报。
 - **写入**：先写 `<input>\.studio-tmp-<uuid>` 再 rename（同卷原子），避免 ComfyUI 同刻扫目录读到半截文件。
 - **清理**：默认不删（同内容复用同一份，删了下次还得重写）；上限 64 个，只数 `studio-*` 且放满一小时才清最旧的 —— 一小时是为了不误删「已排队但 ComfyUI 还没执行到 LoadImage」要用的图。
@@ -312,21 +312,21 @@ image-gen 有 `canvas_state` / `view_canvas` / `edit_image source=canvas_selecti
 
 明确不做。这条从待办里去掉，不再评估。
 
-原因记一下（免得下次又提）：需要自己做 PKCE 授权码流程 + 本地回环回调 + 令牌加密存储 + 三家厂商各自的 wire 格式，估 3–5 天；而且**授权必须爀曦本人在浏览器点同意**，机器代替不了。
+原因记一下（免得下次又提）：需要自己做 PKCE 授权码流程 + 本地回环回调 + 令牌加密存储 + 三家厂商各自的 wire 格式，估 3–5 天；而且**授权必须用户本人在浏览器点同意**，机器代替不了。
 
 ## 十二、剩下的活（去掉订阅通道之后）
 
 | # | 项 | 状态 |
 |---|---|---|
 | 1 | ComfyUI 参考图上传通道 | ✅ 已接通（第十一节第 2 条） |
-| 2 | 桌面端 UI 全面美化（含首页 hero 过大、卡片挤） | 搁置（爀曦说先做功能） |
+| 2 | 桌面端 UI 全面美化（含首页 hero 过大、卡片挤） | 搁置（用户说先做功能） |
 | 3 | 多模型对比 | 未做 |
 | 4 | 画布工具（canvas_state / view_canvas） | 前置是工作台要有无限画布，属前端 |
 | 5 | 3D / 全动态交互 | 未做 |
 | ~~6~~ | ~~订阅通道~~ | **不做** |
 ---
 
-## 十三、2026-11-30 18:32 · 爀曦反馈：「云端生图几乎全部不可用」
+## 十三、2026-11-30 18:32 · 用户反馈：「云端生图几乎全部不可用」
 
 ### 诊断结论
 
@@ -343,9 +343,9 @@ DSH 侧界面显示「API 已配置 · 4」——它有 4 个渠道，但**那�
 
 ### 为什么不能自动搬过来
 
-DSH 的渠道配置存在 Cordis 配置系统里，密钥在 `D:\AI\dsh\home\.credentials.yaml`。
+DSH 的渠道配置存在 Cordis 配置系统里，密钥在 `<DSH_HOME>\.credentials.yaml`。
 
-**那个文件是密钥，按硬线不读。** 所以渠道必须由爀曦在工作台界面里填一次，而不是我去搬。
+**那个文件是密钥，按硬线不读。** 所以渠道必须由用户在工作台界面里填一次，而不是我去搬。
 
 ### 界面能不能填
 
@@ -376,7 +376,7 @@ DSH 的渠道配置存在 Cordis 配置系统里，密钥在 `D:\AI\dsh\home\.cr
 
 之前所有「照搬」都是从 7MB 打包产物里按符号猜。**今天拿到了真源码**：
 
-`D:\AI\yanqing-soul\_research\dsh-image-gen-src\` —— 238 个文件，**45,726 行 TS/TSX**。
+`<REFERENCE_SRC_DIR>\` —— 238 个文件，**45,726 行 TS/TSX**。
 （GitHub 通了：`Invoke-RestMethod` 打 api.github.com 可用，`raw.githubusercontent.com` 能取文件。）
 
 ### 真实体量拆分（这决定怎么转写）
@@ -385,7 +385,7 @@ DSH 的渠道配置存在 Cordis 配置系统里，密钥在 `D:\AI\dsh\home\.cr
 |---|---|---|---|
 | **服务端 `src/*.ts`** | 51 | **11,584** | ✅ 纯逻辑，可以直译 |
 | **客户端 `src/client`** | 60 | 16,544 | ❌ React 组件，egui 里要**重画**不是直译 |
-| 订阅 `src/subscription` | 8 | 1,455 | —— 爀曦说不做 |
+| 订阅 `src/subscription` | 8 | 1,455 | —— 用户说不做 |
 | 其余（docs/tests/配置） | | ~16,000 | —— |
 
 ### 关键结论
@@ -415,7 +415,7 @@ DSH 的渠道配置存在 Cordis 配置系统里，密钥在 `D:\AI\dsh\home\.cr
 
 **B. 客户端重画（副线，等前端阶段）**
   React → egui 不是翻译。`studio-view.tsx` 116KB、`gallery-view.tsx` 78KB 只能按功能重画。
-  爀曦已经说过界面先放一放，所以这条排后。
+  用户已经说过界面先放一放，所以这条排后。
 
 **C. 不做**
   订阅通道（1,455 行）。
@@ -506,7 +506,7 @@ image-gen 那边：`resolveProvider` 拿到模型字符串**直接用，根本�
 ### 顺带修的
 
 - **DashScope 尺寸表**：原来只有 `standard` 一档（历史遗留的单一中间尺寸），image-gen 早已是 512/1K/2K 且**默认 1K**。用默认参数点生成必然报「1:1 比例不支持 1K 清晰度」。已补齐，`standard` 保留为 1K 别名。
-- **工作区默认值**：指向爀曦指定的 `D:\AI\yanqing-soul\51-形象`，生成图落在其下的 `dsh-image-gen` 子目录 —— 那个根目录放的是形象定稿/形象工程/时刻等正式资产，不能混。
+- **工作区默认值**：指向用户指定的 `<USER_WORKSPACE>`，生成图落在其下的 `dsh-image-gen` 子目录 —— 那个根目录放的是形象定稿/形象工程/时刻等正式资产，不能混。
 - **入队前置校验**：没有任何渠道时立刻说清「先配一个」，而不是让它转圈后失败。
 
 ### 验证
@@ -525,7 +525,7 @@ generation_works_even_when_the_profile_declares_no_capabilities
 
 **没有真的对一家云厂商出过图。** 本机没有可用的 API Key（密钥在系统 keyring，按硬线不读）。
 所以「链路通了」的证据是：mock 服务器、同一条代码路径、真实 PNG 字节。
-**离「真的出图」还差爀曦填一次密钥。**
+**离「真的出图」还差用户填一次密钥。**
 ---
 
 ## 十七、2026-11-30 20:13 · 转写 `studio.ts` 时读到的三条关键设计
@@ -625,7 +625,7 @@ Windows Schannel 的**证书吊销检查**这一步失败，整条 TLS 连接被
 ### 结论
 
 **这是本机 Git 安装的证书链问题，不是代码问题。**
-要推上去有两条路，都需要爀曦决定：
+要推上去有两条路，都需要用户决定：
 1. 修本机 Git 的证书配置（换 Git for Windows 版本 / 补 CA 包 / 走代理）
 2. 由他在自己的环境里推（代码已在本地提交好，12 个 commit 就绪）
 
@@ -729,7 +729,7 @@ Test-Path R:\ → False
 
 | | |
 |---|---|
-| **真实位置** | `D:\AI\yanqing-soul\60-工具\rust` |
+| **真实位置** | `<RUST_HOME>` |
 | **R 盘是什么** | `env.ps1` 里用 `subst.exe R: <真实路径>` 造出来的 **ASCII 别名** |
 | **为什么需要别名** | 真实路径含中文（`60-工具`），GNU 工具链对非 ASCII 路径不稳 |
 | **重启后** | 别名消失 → `R:\cargo` 之类全部失效 |
@@ -738,7 +738,7 @@ Test-Path R:\ → False
 
 ```powershell
 # 1) 找空闲盘符建别名
-& subst.exe R: "D:\AI\yanqing-soul\60-工具\rust"
+& subst.exe R: "<RUST_HOME>"
 
 # 2) 照 env.ps1 设全套变量
 $env:RUSTUP_HOME="R:\rustup"
@@ -748,9 +748,9 @@ $env:PATH="R:\cargo\bin;R:\winlibs\mingw64\bin;R:\llvm-mingw\bin;$env:PATH"
 $env:CARGO_BUILD_TARGET="x86_64-pc-windows-gnu"
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="R:\winlibs\mingw64\bin\x86_64-w64-mingw32-gcc.exe"
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR="R:\winlibs\mingw64\bin\ar.exe"
-$env:RUSTC="D:\AI\yanqing-soul\_work\rust-toolchain-ascii\stable-x86_64-pc-windows-gnu\bin\rustc.exe"
-$env:RUSTFLAGS="--sysroot=D:\AI\yanqing-soul\_work\rust-toolchain-ascii\stable-x86_64-pc-windows-gnu"
-$env:TEMP="D:\AI\yanqing-soul\_work\studio-build-temp"
+$env:RUSTC="<ASCII_RUST_TOOLCHAIN>\bin\rustc.exe"
+$env:RUSTFLAGS="--sysroot=<ASCII_RUST_TOOLCHAIN>"
+$env:TEMP="<BUILD_TEMP_DIR>"
 $env:TMP=$env:TEMP
 ```
 
@@ -774,7 +774,7 @@ PowerShell 里 `$LASTEXITCODE` 拿不到 cargo 的退出码（取到空）。
 ### 产物
 
 ```
-D:\AI\yanqing-soul\_work\dist\
+<DIST_DIR>\
   dsh-creative-studio-windows-x64-c798cb28b70c.zip   16.8 MB
   dsh-creative-studio-SHA256SUMS-c798cb28b70c.txt
 ```
@@ -847,7 +847,7 @@ cargo test -p studio-core --lib live_comfyui -- --ignored --nocapture
 是必填项。serde 缺字段时报的位置是**文件末尾**（我那份 4 行文件报「第 5 行第 1 列」），
 极具误导性。
 
-**坑二：JSON 里的 Windows 路径。** `"D:\AI\comfyui\..."` 中 `\A` `\c` 是非法转义，
+**坑二：JSON 里的 Windows 路径。** `"<COMFYUI_ROOT>\..."` 中 `\A` `\c` 是非法转义，
 整个 JSON 直接失效。改成正斜杠。
 
 **坑三：`timeoutMs` 上限 120000。** 我传 180000 报 `InvalidTimeout`。
@@ -978,7 +978,7 @@ panicked at app.rs:6193: no entry found for key
 改成 `Bypass`（只影响这一次调用，不改系统策略）。
 
 ★ **但这条因果我判错过一次**：当时把「启动失败」归因成脚本 bug，
-后来爀曦说 360 拦了我太多次程序调用 —— **360 拦截进程创建，表现也是「没起来」**，
+后来用户说 360 拦了我太多次程序调用 —— **360 拦截进程创建，表现也是「没起来」**，
 和脚本 bug 一模一样。改完的版本本身是对的（ASCII、单行、Bypass），
 但「原来那版因为这个坏了」这个因果关系，**我没有证据**。
 
@@ -992,13 +992,13 @@ panicked at app.rs:6193: no entry found for key
 
 ## 三十二、目录迁移（2026-12-01）
 
-爀曦指出：我把整个工程塞在灵魂目录根下的 `_work/` 里，那是家，不该当工位。
+用户指出：我把整个工程塞在灵魂目录根下的 `_work/` 里，那是家，不该当工位。
 
 ### 迁到哪
 
 ```
-源码  D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native
-产物  D:\AI\yanqing-soul\_work\studio-target（target 不能放家目录，见下）
+源码  <REPO_ROOT>
+产物  <CARGO_TARGET_DIR>（target 不能放家目录，见下）
 ```
 
 ### 迁移时踩的四个坑
@@ -1011,7 +1011,7 @@ panicked at app.rs:6193: no entry found for key
 
 3. **`51-形象` 关了 ACL 继承（`AreAccessRulesProtected=True`）** ——
    我本人能往那写，但 **rustc 的子进程不继承权限**，构建报 `拒绝访问 (os error 5)`。
-   ★ **没有去改爀曦的目录权限**，而是把 `CARGO_TARGET_DIR` 指到 `_work/studio-target`。
+   ★ **没有去改用户的目录权限**，而是把 `CARGO_TARGET_DIR` 指到 `_work/studio-target`。
    源码留在家目录，构建产物放工位 —— 两边各得其所。
 
 4. **清理 `_work` 释放 17 GB**：删了旧工程（含 10.4 GB `target`）和 16 个 `b*` 临时构建目录（约 6.8 GB）。
@@ -1026,7 +1026,7 @@ panicked at app.rs:6193: no entry found for key
 
 **之前写的「约 72%」是估的。这一节是数出来的。**
 
-参考实现：`D:\AI\yanqing-soul\_research\dsh-image-gen-src\`（238 文件 / 45,726 行 TS）
+参考实现：`<REFERENCE_SRC_DIR>\`（238 文件 / 45,726 行 TS）
 
 ### 16 个核心模块逐个对
 

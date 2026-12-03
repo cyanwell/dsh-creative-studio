@@ -16,7 +16,7 @@ $script:GitPath = $null
 $script:RepoRoot = $null
 
 function Get-GitExecutable {
-    $known = 'C:/Users/pc/AppData/Local/Programs/Git/cmd/git.exe'
+    $known = Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'
     if (Test-Path -LiteralPath $known -PathType Leaf) { return $known }
     $command = Get-Command git.exe -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }

@@ -11,8 +11,7 @@
 //!
 //! # 图片来源
 //!
-//! `assets/brand/` 下这几张是用 gpt-image-2.6-sunburst 生成的，
-//! 风格取自砚青的形象三视图（浅蓝到紫的渐变、蝴蝶、玻璃质感、月光）。
+//! `assets/brand/` 下这几张为月光主题原生视觉资产（浅蓝到紫的渐变、蝴蝶、玻璃质感、月光）。
 
 use std::sync::OnceLock;
 
@@ -63,6 +62,9 @@ macro_rules! lazy_image {
 //   原来那张 logo.png 保留在仓库里，将来做关于页/启动画面的大图时用得上。
 lazy_image!(logo, LOGO, "../../assets/brand/logo-mark-2.png");
 lazy_image!(hero, HERO, "../../assets/brand/bg-hero-v2.webp");
+lazy_image!(moon_hero, MOON_HERO, "../../assets/brand/moon-hero.jpg");
+lazy_image!(moon_avatar, MOON_AVATAR, "../../assets/brand/moon-avatar.png");
+lazy_image!(moon_empty, MOON_EMPTY, "../../assets/brand/moon-empty.png");
 lazy_image!(icon_gallery, ICON_GALLERY, "../../assets/brand/icon-gallery.png");
 lazy_image!(icon_cloud, ICON_CLOUD, "../../assets/brand/icon-cloud.png");
 lazy_image!(icon_prompt, ICON_PROMPT, "../../assets/brand/icon-prompt.png");
@@ -80,9 +82,12 @@ mod tests {
     /// 编译照样通过，运行时才裂 —— 那时已经进发布包了。
     #[test]
     fn every_brand_image_decodes() {
-        let cases: [(&str, Option<&BrandImage>); 7] = [
+        let cases: [(&str, Option<&BrandImage>); 10] = [
             ("logo", logo()),
             ("hero", hero()),
+            ("moon_hero", moon_hero()),
+            ("moon_avatar", moon_avatar()),
+            ("moon_empty", moon_empty()),
             ("icon_gallery", icon_gallery()),
             ("icon_cloud", icon_cloud()),
             ("icon_prompt", icon_prompt()),

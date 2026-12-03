@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "creative-studio": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "<PATH_TO_CREATIVE_STUDIO>/adapters/mcp/stdio.mjs"
+      ],
+      "env": {
+        "CREATIVE_STUDIO_PORT": "47321"
+      }
+    }
+  }
+}

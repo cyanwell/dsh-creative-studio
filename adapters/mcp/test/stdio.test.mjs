@@ -1,0 +1,651 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import { writeFile, mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { createStudioClient, resolveOrigin, serializeToolPayload, sniffImage, TOOLS } from '../studio-tools.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex')
+const JOB = '11111111-1111-4111-8111-111111111111'
+const ASSET = '22222222-2222-4222-8222-222222222222'
+const VIDEO_JOB = '33333333-3333-4333-8333-333333333333'
+const VIDEO_ASSET = '44444444-4444-4444-8444-444444444444'
+const ANIM_JOB = '55555555-5555-4555-8555-555555555555'
+const EXPORT_JOB = '66666666-6666-4666-8666-666666666666'
+
+function fakeCore({ profiles = [] } = {}) {
+  const seen = []
+  const polls = new Map()
+  const templates = [
+    {
+      id: 'kinetic-title',
+      name: '动效片头',
+      category: 'title',
+      description: '居中大字动效开场',
+      width: 1280,
+      height: 720,
+      fps: 30,
+      durationMs: 3000,
+      html: '<!doctype html><html><body><h1>Studio</h1></body></html>',
+    },
+  ]
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const body = Buffer.concat(chunks)
+    seen.push({ method: req.method, url: req.url, headers: req.headers, body })
+    const json = (status, data) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)) }
+    const url = new URL(req.url, 'http://x')
+    if (req.headers.origin) return json(401, { error: { code: 'unauthorized', message: 'browser' } })
+    if (url.pathname === '/health') return json(200, { version: '0.3.0', ready: true })
+    if (url.pathname === '/api/v1/agent/capabilities') return json(200, { data: { image: 'enabled', video: 'enabled' } })
+    if (url.pathname === '/api/v1/agent/comfyui/status') return json(200, { data: { configured: false } })
+    if (url.pathname === '/api/v1/agent/studio') return json(200, { data: { providers: [] } })
+    if (url.pathname === '/api/v1/agent/profiles') return json(200, { data: { profiles } })
+    if (url.pathname === '/api/v1/agent/images/generate') {
+      const input = JSON.parse(body.toString())
+      if (input.size === 'bad') return json(422, { error: { code: 'invalid_request', message: 'size 不在能力表' } })
+      return json(202, { status: 'accepted', data: { jobId: JOB, state: 'queued', artifacts: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/images/edit') return json(202, { data: { jobId: JOB, state: 'succeeded', artifacts: [{ assetId: ASSET, mediaType: 'image/png', bytes: 10 }] } })
+    if (url.pathname === '/api/v1/agent/video/generate') {
+      return json(202, { status: 'accepted', data: { jobId: VIDEO_JOB, state: 'queued', artifacts: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/video/html-animation/templates') {
+      return json(200, { data: { templates } })
+    }
+    if (url.pathname === '/api/v1/agent/video/html-animation/render') {
+      return json(202, { status: 'accepted', data: { jobId: ANIM_JOB, state: 'queued', artifacts: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects' && req.method === 'GET') {
+      return json(200, { data: [{ id: 'proj-1', name: '样片工程', clips: [] }] })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(201, { data: { id: 'proj-new', name: input.name, width: input.width ?? 1280, height: input.height ?? 720, fps: input.fps ?? 30, clips: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1' && req.method === 'GET') {
+      return json(200, { data: { id: 'proj-1', name: '样片工程', clips: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1' && req.method === 'DELETE') {
+      res.writeHead(204); return res.end()
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/clips/from-gallery' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, { data: { id: 'proj-1', clips: [{ id: 'clip-1', ...input }] } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/edits' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, { data: { id: 'proj-1', applied: input.operation } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/export' && req.method === 'POST') {
+      return json(202, { status: 'accepted', data: { jobId: EXPORT_JOB, state: 'queued', artifacts: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/canvas/default/digest' && req.method === 'GET') {
+      return json(200, { data: { digest: 'Canvas default: 2 nodes' } })
+    }
+    if (url.pathname === '/api/v1/agent/canvas/storyboard-1/state' && req.method === 'GET') {
+      return json(200, { data: { session: 'storyboard-1', nodeCount: 1, nodes: [{ kind: 'text', text: '镜头一' }] } })
+    }
+    if (url.pathname === '/api/v1/agent/canvas/storyboard-1/state' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, { data: { sessionId: 'storyboard-1', nodeCount: input.nodeCount, updatedAt: input.updatedAt } })
+    }
+    if (url.pathname === '/api/v1/agent/prompt/compile' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, {
+        data: {
+          outputs: (input.formats || ['moss']).map((fmt) => ({
+            format: fmt,
+            positive: `[${fmt}] ${input.text || input.draft?.subject || ''}`,
+            negative: input.includeNegative ? 'lowres, blurry' : '',
+          })),
+        },
+      })
+    }
+    if (url.pathname === `/api/v1/agent/jobs/${JOB}`) {
+      const count = (polls.get(JOB) || 0) + 1
+      polls.set(JOB, count)
+      return json(200, { data: { jobId: JOB, state: count >= 2 ? 'succeeded' : 'running', artifacts: count >= 2 ? [{ assetId: ASSET, mediaType: 'image/png', bytes: 10, savedTo: 'D:/x.png' }] : [] } })
+    }
+    if (url.pathname === `/api/v1/agent/jobs/${VIDEO_JOB}` || url.pathname === `/api/v1/agent/jobs/${ANIM_JOB}` || url.pathname === `/api/v1/agent/jobs/${EXPORT_JOB}`) {
+      const jobId = url.pathname.split('/').pop()
+      const count = (polls.get(jobId) || 0) + 1
+      polls.set(jobId, count)
+      return json(200, {
+        data: {
+          jobId,
+          state: count >= 2 ? 'succeeded' : 'running',
+          artifacts: count >= 2 ? [{ assetId: VIDEO_ASSET, mediaType: 'video/mp4', bytes: 2048, savedTo: `D:/${jobId}.mp4` }] : [],
+        },
+      })
+    }
+    if (url.pathname === `/api/v1/agent/jobs/${JOB}/assets/${ASSET}/thumbnail` || url.pathname === `/api/v1/agent/jobs/${JOB}/assets/${ASSET}`) {
+      res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG)
+    }
+    if (url.pathname.endsWith(`/assets/${VIDEO_ASSET}/thumbnail`)) {
+      res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG)
+    }
+    if (url.pathname === '/api/v1/agent/gallery/page') return json(200, { data: { items: [{ jobId: JOB, assetId: ASSET, mediaType: 'image/png' }], nextCursor: null } })
+    json(404, { error: { code: 'not_found', message: 'nope' } })
+  })
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, seen, origin: `http://127.0.0.1:${server.address().port}` })))
+}
+
+test('origin only accepts loopback http', () => {
+  assert.equal(resolveOrigin({}), 'http://127.0.0.1:47321')
+  assert.equal(resolveOrigin({ CREATIVE_STUDIO_PORT: '47322' }), 'http://127.0.0.1:47322')
+  assert.throws(() => resolveOrigin({ CREATIVE_STUDIO_ORIGIN: 'http://example.com:1' }))
+  assert.throws(() => resolveOrigin({ CREATIVE_STUDIO_ORIGIN: 'http://127.0.0.1:1/api' }))
+})
+
+test('sniff by magic bytes', () => {
+  assert.equal(sniffImage(PNG), 'image/png')
+  assert.equal(sniffImage(Buffer.from('hello world!')), null)
+})
+
+test('every tool has an object input schema and matches 13-tool Creative Studio surface', () => {
+  const expected = [
+    'studio_status',
+    'studio_describe',
+    'studio_generate_image',
+    'studio_edit_image',
+    'studio_job_status',
+    'studio_gallery',
+    'studio_save_to_workspace',
+    'studio_inspiration',
+    'studio_generate_video',
+    'studio_render_html_animation',
+    'studio_video_project',
+    'studio_canvas_design',
+    'studio_prompt_compile',
+  ]
+  assert.deepEqual(TOOLS.map((t) => t.name), expected)
+  for (const tool of TOOLS) {
+    assert.equal(tool.inputSchema.type, 'object', tool.name)
+    assert.equal(tool.inputSchema.additionalProperties, false, tool.name)
+    assert.ok(typeof tool.description === 'string' && tool.description.length > 0, tool.name)
+  }
+})
+
+test('generate waits for completion, returns preview image, never sends Origin', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin, pollMs: 1 })
+    const result = await client.invoke('studio_generate_image', { profileId: 'p', prompt: 'cat', size: '1:1' })
+    assert.equal(result.isError, false)
+    const payload = JSON.parse(result.content[0].text)
+    assert.equal(payload.data.state, 'succeeded')
+    assert.equal(payload.data.artifacts[0].savedTo, 'D:/x.png')
+    assert.equal(result.content[1].type, 'image')
+    assert.equal(result.content[1].mimeType, 'image/png')
+    assert.ok(core.seen.every((r) => !r.headers.origin))
+    const sent = JSON.parse(core.seen.find((r) => r.url.endsWith('/images/generate')).body.toString())
+    assert.deepEqual(sent, { profileId: 'p', prompt: 'cat', size: '1:1' })
+  } finally { core.server.close() }
+})
+
+test('core validation message is surfaced as isError', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+    const result = await client.invoke('studio_generate_image', { profileId: 'p', prompt: 'x', size: 'bad' })
+    assert.equal(result.isError, true)
+    const payload = JSON.parse(result.content[0].text)
+    assert.equal(payload.error.code, 'invalid_request')
+    assert.match(payload.error.message, /能力表/)
+  } finally { core.server.close() }
+})
+
+test('edit sends multipart with metadata and sniffed local file', async () => {
+  const core = await fakeCore()
+  const dir = await mkdtemp(join(tmpdir(), 'studio-mcp-'))
+  const file = join(dir, 'ref.bin')
+  await writeFile(file, PNG)
+  try {
+    const client = createStudioClient({ origin: core.origin })
+    const result = await client.invoke('studio_edit_image', { profileId: 'p', prompt: 'redo', paths: [file], assets: [{ jobId: JOB, assetId: ASSET }] })
+    assert.equal(result.isError, false, result.content[0].text)
+    const req = core.seen.find((r) => r.url.endsWith('/images/edit'))
+    assert.match(req.headers['content-type'], /multipart\/form-data/)
+    const text = req.body.toString('latin1')
+    assert.match(text, /name="metadata"/)
+    assert.equal((text.match(/name="images"/g) || []).length, 2)
+  } finally { core.server.close() }
+})
+
+test('edit rejects relative paths and non-images', async () => {
+  const client = createStudioClient({ origin: 'http://127.0.0.1:9' })
+  const rel = await client.invoke('studio_edit_image', { profileId: 'p', prompt: 'x', paths: ['ref.png'] })
+  assert.equal(rel.isError, true)
+  assert.match(JSON.parse(rel.content[0].text).error.message, /绝对路径/)
+})
+
+test('core offline is an explicit failure with a fix hint', async () => {
+  const client = createStudioClient({ origin: 'http://127.0.0.1:9', timeoutMs: 2000 })
+  const result = await client.invoke('studio_status', {})
+  assert.equal(result.isError, true)
+  const payload = JSON.parse(result.content[0].text)
+  assert.equal(payload.error.code, 'service_unavailable')
+  assert.match(payload.error.message, /start-studio/)
+})
+
+test('describe with no profiles explains where to configure', async () => {
+  const core = await fakeCore()
+  try {
+    const result = await createStudioClient({ origin: core.origin }).invoke('studio_describe', {})
+    assert.match(JSON.parse(result.content[0].text).data.hint, /渠道设置/)
+  } finally { core.server.close() }
+})
+
+test('gallery maps filters to query string and attaches thumbnails', async () => {
+  const core = await fakeCore()
+  try {
+    const result = await createStudioClient({ origin: core.origin }).invoke('studio_gallery', { query: 'cat', favorite: true, media: 'image', limit: 3 })
+    const req = core.seen.find((r) => r.url.startsWith('/api/v1/agent/gallery/page'))
+    const params = new URL(req.url, 'http://x').searchParams
+    assert.equal(params.get('query'), 'cat')
+    assert.equal(params.get('favorite'), 'yes')
+    assert.equal(params.get('limit'), '3')
+    assert.equal(result.content.filter((c) => c.type === 'image').length, 1)
+  } finally { core.server.close() }
+})
+
+test('stdio speaks JSON-RPC: initialize, tools/list, tools/call, unknown method', async () => {
+  const core = await fakeCore()
+  try {
+    const child = spawn(process.execPath, [join(here, '..', 'stdio.mjs')], { env: { ...process.env, CREATIVE_STUDIO_ORIGIN: core.origin }, stdio: ['pipe', 'pipe', 'inherit'] })
+    const replies = []
+    let buffer = ''
+    child.stdout.on('data', (d) => {
+      buffer += d
+      let i
+      while ((i = buffer.indexOf('\n')) >= 0) { replies.push(JSON.parse(buffer.slice(0, i))); buffer = buffer.slice(i + 1) }
+    })
+    const send = (m) => child.stdin.write(JSON.stringify(m) + '\n')
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } })
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' })
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'studio_status', arguments: {} } })
+    send({ jsonrpc: '2.0', id: 4, method: 'nope' })
+    send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'studio_prompt_compile', arguments: { text: '雪夜孤舟' } } })
+    child.stdin.end()
+    await new Promise((r) => child.on('exit', r))
+    const byId = Object.fromEntries(replies.map((r) => [r.id, r]))
+    assert.equal(byId[1].result.protocolVersion, '2025-06-18')
+    assert.equal(byId[1].result.serverInfo.name, 'creative-studio')
+    assert.equal(byId[2].result.tools.length, 13)
+    assert.equal(byId[3].result.isError, false)
+    assert.equal(JSON.parse(byId[3].result.content[0].text).data.health.ready, true)
+    assert.equal(byId[4].error.code, -32601)
+    assert.equal(byId[5].result.isError, false)
+    assert.equal(JSON.parse(byId[5].result.content[0].text).data.outputs[0].format, 'moss')
+    assert.equal(replies.length, 5)
+  } finally { core.server.close() }
+})
+
+test('studio_generate_video submits, polls to completion, auto-picks first profile, and validates frames', async () => {
+  const core = await fakeCore({
+    profiles: [
+      { id: 'unconfigured', credentialConfigured: false },
+      { id: 'veo-main', credentialConfigured: true },
+    ],
+  })
+  try {
+    const client = createStudioClient({ origin: core.origin, pollMs: 1 })
+    const res = await client.invoke('studio_generate_video', {
+      prompt: '雨夜霓虹街道缓慢推进',
+      durationSeconds: 5,
+      aspectRatio: '16:9',
+      fps: 24,
+      firstFrameJobId: JOB,
+      firstFrameAssetId: ASSET,
+      generateAudio: false,
+      seed: 0,
+      protocol: 'google-veo',
+      attachToProjectId: 'proj-1',
+    })
+    assert.equal(res.isError, false, res.content[0].text)
+    const payload = JSON.parse(res.content[0].text)
+    assert.equal(payload.data.state, 'succeeded')
+    assert.equal(payload.data.artifacts[0].mediaType, 'video/mp4')
+    assert.equal(res.content.length, 1)
+    assert.equal(core.seen.some((r) => r.url.endsWith('/thumbnail')), false)
+    const sent = JSON.parse(core.seen.find((r) => r.url === '/api/v1/agent/video/generate').body.toString())
+    assert.deepEqual(sent, {
+      profileId: 'veo-main',
+      prompt: '雨夜霓虹街道缓慢推进',
+      durationSeconds: 5,
+      aspectRatio: '16:9',
+      fps: 24,
+      firstFrameJobId: JOB,
+      firstFrameAssetId: ASSET,
+      generateAudio: false,
+      seed: 0,
+      protocol: 'google-veo',
+      attachToProjectId: 'proj-1',
+    })
+    assert.ok(core.seen.every((r) => !r.headers.origin))
+
+    const noWait = await client.invoke('studio_generate_video', { profileId: 'p1', prompt: 'test', wait: false })
+    assert.equal(noWait.isError, false)
+    const nwPayload = JSON.parse(noWait.content[0].text)
+    assert.equal(nwPayload.data.state, 'queued')
+    assert.match(nwPayload.data.hint, /studio_job_status/)
+
+    const badPair = await client.invoke('studio_generate_video', { profileId: 'p1', prompt: 'x', firstFrameJobId: JOB })
+    assert.equal(badPair.isError, true)
+    assert.equal(JSON.parse(badPair.content[0].text).error.code, 'invalid_request')
+  } finally { core.server.close() }
+})
+
+test('studio_generate_video reports profile_not_found when profileId omitted and no profiles configured', async () => {
+  const core = await fakeCore({ profiles: [] })
+  try {
+    const client = createStudioClient({ origin: core.origin })
+    const res = await client.invoke('studio_generate_video', { prompt: 'cloud sunset' })
+    assert.equal(res.isError, true)
+    assert.equal(JSON.parse(res.content[0].text).error.code, 'profile_not_found')
+  } finally { core.server.close() }
+})
+
+test('studio_render_html_animation lists templates, renders by templateId or custom html, and validates even dims', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin, pollMs: 1 })
+    const listed = await client.invoke('studio_render_html_animation', { action: 'list_templates' })
+    assert.equal(listed.isError, false)
+    assert.equal(JSON.parse(listed.content[0].text).data.templates[0].id, 'kinetic-title')
+
+    const rendered = await client.invoke('studio_render_html_animation', {
+      templateId: 'kinetic-title',
+      format: 'webm',
+      transparent: true,
+      attachToProjectId: 'proj-1',
+    })
+    assert.equal(rendered.isError, false, rendered.content[0].text)
+    assert.equal(JSON.parse(rendered.content[0].text).data.state, 'succeeded')
+    assert.equal(rendered.content.length, 1)
+    assert.equal(core.seen.some((r) => r.url.endsWith('/thumbnail')), false)
+    const sent = JSON.parse(core.seen.find((r) => r.url === '/api/v1/agent/video/html-animation/render').body.toString())
+    assert.equal(sent.title, '动效片头')
+    assert.match(sent.html, /<h1>Studio<\/h1>/)
+    assert.equal(sent.width, 1280)
+    assert.equal(sent.height, 720)
+    assert.equal(sent.format, 'webm')
+    assert.equal(sent.transparent, true)
+    assert.equal(sent.attachToProjectId, 'proj-1')
+    assert.equal('templateId' in sent, false)
+    assert.equal('action' in sent, false)
+
+    // templateId 优先级对齐 HTTP 腿：同时提供 templateId 与 html 时继承模板尺寸/帧率/时长并用自定义 html 覆盖
+    const overrideRes = await client.invoke('studio_render_html_animation', {
+      templateId: 'kinetic-title',
+      html: '<!doctype html><html><body><h2>Custom</h2></body></html>',
+      wait: false,
+    })
+    assert.equal(overrideRes.isError, false, overrideRes.content[0].text)
+    const renderCalls = core.seen.filter((r) => r.url === '/api/v1/agent/video/html-animation/render')
+    const overrideSent = JSON.parse(renderCalls[renderCalls.length - 1].body.toString())
+    assert.equal(overrideSent.title, '动效片头')
+    assert.equal(overrideSent.width, 1280)
+    assert.equal(overrideSent.height, 720)
+    assert.equal(overrideSent.fps, 30)
+    assert.equal(overrideSent.durationMs, 3000)
+    assert.match(overrideSent.html, /<h2>Custom<\/h2>/)
+
+    const badTplWithHtml = await client.invoke('studio_render_html_animation', {
+      templateId: 'does-not-exist',
+      html: '<div>custom</div>',
+    })
+    assert.equal(badTplWithHtml.isError, true)
+    assert.equal(JSON.parse(badTplWithHtml.content[0].text).error.code, 'invalid_request')
+
+    const badDim = await client.invoke('studio_render_html_animation', { html: '<div>hi</div>', width: 1281 })
+    assert.equal(badDim.isError, true)
+    assert.match(JSON.parse(badDim.content[0].text).error.message, /偶数/)
+
+    const missingTpl = await client.invoke('studio_render_html_animation', { templateId: 'non-existent' })
+    assert.equal(missingTpl.isError, true)
+    assert.equal(JSON.parse(missingTpl.content[0].text).error.code, 'invalid_request')
+  } finally { core.server.close() }
+})
+
+test('studio_video_project drives full project lifecycle and blocks path traversal', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin, pollMs: 1 })
+    const listRes = await client.invoke('studio_video_project', { action: 'list' })
+    assert.equal(listRes.isError, false)
+    assert.equal(JSON.parse(listRes.content[0].text).data[0].id, 'proj-1')
+
+    const createRes = await client.invoke('studio_video_project', { action: 'create', name: '宣发短片', width: 1920, height: 1080, fps: 60 })
+    assert.equal(createRes.isError, false)
+    const created = JSON.parse(createRes.content[0].text).data
+    assert.equal(created.name, '宣发短片')
+    assert.equal(created.width, 1920)
+    assert.equal(created.fps, 60)
+
+    const getRes = await client.invoke('studio_video_project', { action: 'get', projectId: 'proj-1' })
+    assert.equal(getRes.isError, false)
+
+    const attachRes = await client.invoke('studio_video_project', {
+      action: 'attach_gallery',
+      projectId: 'proj-1',
+      jobId: JOB,
+      assetId: ASSET,
+      durationMs: 3500,
+      kenBurns: 'zoom-in',
+    })
+    assert.equal(attachRes.isError, false, attachRes.content[0].text)
+    assert.equal(JSON.parse(attachRes.content[0].text).data.clips[0].kenBurns, 'zoom-in')
+
+    const editRes = await client.invoke('studio_video_project', {
+      action: 'edit',
+      projectId: 'proj-1',
+      edit: { operation: 'set_effect', clipId: 'clip-1', effect: { preset: 'cinematic' } },
+    })
+    assert.equal(editRes.isError, false)
+    assert.equal(JSON.parse(editRes.content[0].text).data.applied, 'set_effect')
+
+    const exportRes = await client.invoke('studio_video_project', { action: 'export', projectId: 'proj-1', format: 'mp4' })
+    assert.equal(exportRes.isError, false, exportRes.content[0].text)
+    assert.equal(JSON.parse(exportRes.content[0].text).data.state, 'succeeded')
+    assert.equal(exportRes.content.length, 1)
+    assert.equal(core.seen.some((r) => r.url.endsWith('/thumbnail')), false)
+
+    const defaultNameRes = await client.invoke('studio_video_project', { action: 'create' })
+    assert.equal(defaultNameRes.isError, false, defaultNameRes.content[0].text)
+    assert.equal(JSON.parse(defaultNameRes.content[0].text).data.name, '未命名视频工程')
+
+    const badFpsRes = await client.invoke('studio_video_project', { action: 'create', name: 'x', fps: 120 })
+    assert.equal(badFpsRes.isError, true)
+    assert.equal(JSON.parse(badFpsRes.content[0].text).error.code, 'invalid_request')
+
+    const longNameRes = await client.invoke('studio_video_project', { action: 'create', name: 'a'.repeat(201) })
+    assert.equal(longNameRes.isError, true)
+    assert.equal(JSON.parse(longNameRes.content[0].text).error.code, 'invalid_request')
+
+    const delRes = await client.invoke('studio_video_project', { action: 'delete', projectId: 'proj-1' })
+    assert.equal(delRes.isError, false)
+    assert.equal(JSON.parse(delRes.content[0].text).data.deleted, true)
+
+    const traversal = await client.invoke('studio_video_project', { action: 'get', projectId: '../secret' })
+    assert.equal(traversal.isError, true)
+    assert.equal(JSON.parse(traversal.content[0].text).error.code, 'invalid_request')
+  } finally { core.server.close() }
+})
+
+test('studio_canvas_design supports digest, get, push with auto updatedAt', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+    const digestRes = await client.invoke('studio_canvas_design', { action: 'digest' })
+    assert.equal(digestRes.isError, false)
+    assert.match(JSON.parse(digestRes.content[0].text).data.digest, /Canvas default/)
+
+    const getRes = await client.invoke('studio_canvas_design', { action: 'get', session: 'storyboard-1' })
+    assert.equal(getRes.isError, false)
+    assert.equal(JSON.parse(getRes.content[0].text).data.nodes[0].text, '镜头一')
+
+    const inputState = {
+      clientInstance: 'agent-1',
+      connected: true,
+      nodeCount: 1,
+      nodes: [{ kind: 'text', text: '海报主标题', x: 120, y: 80 }],
+    }
+    const before = Date.now()
+    const pushRes = await client.invoke('studio_canvas_design', { action: 'push', session: 'storyboard-1', state: inputState })
+    const after = Date.now()
+    assert.equal(pushRes.isError, false, pushRes.content[0].text)
+    assert.equal('updatedAt' in inputState, false)
+    const sent = JSON.parse(core.seen.find((r) => r.method === 'POST' && r.url === '/api/v1/agent/canvas/storyboard-1/state').body.toString())
+    assert.ok(sent.updatedAt >= before && sent.updatedAt <= after)
+
+    const badSession = await client.invoke('studio_canvas_design', { action: 'digest', session: 'a/b' })
+    assert.equal(badSession.isError, true)
+    assert.equal(JSON.parse(badSession.content[0].text).error.code, 'invalid_request')
+  } finally { core.server.close() }
+})
+
+test('studio_prompt_compile compiles natural text with defaults and structured draft with custom formats', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+    const byText = await client.invoke('studio_prompt_compile', { text: '青衣少年, 雨夜屋檐' })
+    assert.equal(byText.isError, false)
+    const textSent = JSON.parse(core.seen.find((r) => r.url === '/api/v1/agent/prompt/compile').body.toString())
+    assert.deepEqual(textSent, { text: '青衣少年, 雨夜屋檐', formats: ['moss'], includeNegative: true })
+
+    const byDraft = await client.invoke('studio_prompt_compile', {
+      draft: { subject: 'moonlit lake' },
+      formats: ['wai', 'pony'],
+      includeNegative: false,
+    })
+    assert.equal(byDraft.isError, false)
+    const out = JSON.parse(byDraft.content[0].text).data.outputs
+    assert.deepEqual(out.map((o) => o.format), ['wai', 'pony'])
+    assert.equal(out[0].negative, '')
+
+    const empty = await client.invoke('studio_prompt_compile', {})
+    assert.equal(empty.isError, true)
+    assert.equal(JSON.parse(empty.content[0].text).error.code, 'invalid_request')
+  } finally { core.server.close() }
+})
+
+test('tools.json schema aligns fps, name maxLength, wait default, and 10 templates', () => {
+  const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
+  assert.equal(byName.studio_video_project.inputSchema.properties.fps.minimum, 10)
+  assert.equal(byName.studio_video_project.inputSchema.properties.fps.maximum, 60)
+  assert.equal(byName.studio_video_project.inputSchema.properties.name.maxLength, 200)
+  assert.match(byName.studio_job_status.inputSchema.properties.wait.description, /默认 false/)
+  assert.match(byName.studio_render_html_animation.description, /10 套模板/)
+  assert.match(byName.studio_render_html_animation.inputSchema.properties.action.description, /10 套/)
+})
+
+test('serializeToolPayload guarantees valid JSON under 60k chars for oversized templates, arrays, and flat objects', () => {
+  const bigHtml = '<div>'.repeat(2500)
+  const templates = Array.from({ length: 10 }, (_, i) => ({
+    id: `tpl-${i}`,
+    name: `模板 ${i}`,
+    category: 'title',
+    description: '测试模板说明',
+    width: 1280,
+    height: 720,
+    fps: 30,
+    durationMs: 4000,
+    html: bigHtml,
+  }))
+  const tplText = serializeToolPayload({ ok: true, data: { templates } })
+  assert.ok(tplText.length <= 60000)
+  const tplParsed = JSON.parse(tplText)
+  assert.equal(tplParsed.ok, true)
+  assert.equal(tplParsed.truncated, true)
+  assert.match(tplParsed.hint, /按 id 单独查询/)
+  assert.equal(tplParsed.data.templates.length, 10)
+  assert.equal(tplParsed.data.templates[0].id, 'tpl-0')
+  assert.equal(tplParsed.data.templates[0].durationMs, 4000)
+  assert.equal('html' in tplParsed.data.templates[0], false)
+
+  const bigArray = Array.from({ length: 200 }, (_, i) => ({ id: i, text: 'x'.repeat(600) }))
+  const arrText = serializeToolPayload({ ok: true, data: { items: bigArray } })
+  assert.ok(arrText.length <= 60000)
+  const arrParsed = JSON.parse(arrText)
+  assert.equal(arrParsed.truncated, true)
+  assert.ok(arrParsed.data.items.length <= 32)
+
+  const hugeObj = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`key_${i}`, 'v'.repeat(20)]))
+  const fallbackText = serializeToolPayload({ ok: true, data: hugeObj })
+  assert.ok(fallbackText.length <= 60000)
+  const fallbackParsed = JSON.parse(fallbackText)
+  assert.equal(fallbackParsed.truncated, true)
+  assert.equal(fallbackParsed.summary.keyCount, 5000)
+})
+
+test('studio_canvas_design enforces strict session charset and length', async () => {
+  const client = createStudioClient({ origin: 'http://127.0.0.1:9' })
+  for (const bad of ['', '   ', 'bad session', '中文会话', '../escape', 'a..b', 'a'.repeat(129)]) {
+    const res = await client.invoke('studio_canvas_design', { action: 'digest', session: bad })
+    assert.equal(res.isError, true, `expected invalid for ${JSON.stringify(bad)}`)
+    assert.equal(JSON.parse(res.content[0].text).error.code, 'invalid_request')
+  }
+})
+
+test('waitJob retries up to 2 transient poll failures and fails on the 3rd consecutive failure', async () => {
+  let pollAttempt = 0
+  const client = createStudioClient({
+    origin: 'http://127.0.0.1:47321',
+    pollMs: 1,
+    sleep: async () => {},
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname
+      if (path === '/api/v1/agent/video/generate') {
+        return new Response(JSON.stringify({ data: { jobId: VIDEO_JOB, state: 'queued', artifacts: [] } }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (path === `/api/v1/agent/jobs/${VIDEO_JOB}`) {
+        pollAttempt += 1
+        if (pollAttempt <= 2) throw new Error('ECONNRESET transient')
+        return new Response(JSON.stringify({
+          data: { jobId: VIDEO_JOB, state: 'succeeded', artifacts: [{ assetId: VIDEO_ASSET, mediaType: 'video/mp4', bytes: 1024 }] },
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ error: { code: 'not_found', message: 'nope' } }), { status: 404 })
+    },
+  })
+  const okRes = await client.invoke('studio_generate_video', { profileId: 'p1', prompt: 'retry test' })
+  assert.equal(okRes.isError, false, okRes.content[0].text)
+  assert.equal(JSON.parse(okRes.content[0].text).data.state, 'succeeded')
+  assert.equal(pollAttempt, 3)
+
+  let failAttempt = 0
+  const failingClient = createStudioClient({
+    origin: 'http://127.0.0.1:47321',
+    pollMs: 1,
+    sleep: async () => {},
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname
+      if (path === '/api/v1/agent/video/generate') {
+        return new Response(JSON.stringify({ data: { jobId: VIDEO_JOB, state: 'queued', artifacts: [] } }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      failAttempt += 1
+      throw new Error('persistent network failure')
+    },
+  })
+  const errRes = await failingClient.invoke('studio_generate_video', { profileId: 'p1', prompt: 'fail test' })
+  assert.equal(errRes.isError, true)
+  assert.equal(JSON.parse(errRes.content[0].text).error.code, 'service_unavailable')
+  assert.equal(failAttempt, 3)
+})

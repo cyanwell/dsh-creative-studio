@@ -10,12 +10,12 @@
 ## 目录
 
 ```
-发布包：D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\release-artifacts\
+发布包：<REPO_ROOT>\release-artifacts\
 　　　　dsh-creative-studio-windows-x64-c492025b8948.zip   17.3 MB
 　　　　dsh-creative-studio-source-c492025b8948.zip        1.0 MB（72 个源文件）
 　　　　dsh-creative-studio-SHA256SUMS-c492025b8948.txt
 
-源码：  D:\AI\yanqing-soul\51-形象\形象工程\dsh-creative-studio-native\
+源码：  <REPO_ROOT>\
 仓库：  git@github.com:cyanwell/dsh-creative-studio.git
 ```
 

@@ -329,6 +329,8 @@ pub enum ApiCall {
     CanvasPush { session: String, payload: Value },
     /// 拉 Core 那边的画布摘要 —— 这是「模型眼中的画布」
     CanvasDigest { session: String },
+    /// 拉 Core 最近保存的完整画布状态（接收 Agent 写入的设计板元素）
+    CanvasGetState { session: String },
     /// 用还没保存的地址和密钥拉一次模型列表
     DiscoverModels { base_url: String, provider: Option<String>, api_key: Option<String> },
     /// 从图库删除一张作品（可选同时删工作区本地文件由 Core 决定）
@@ -382,16 +384,53 @@ pub enum ApiCall {
     ComfyHistory { prompt_id: String },
     ComfyImport { prompt_id: String },
     VideoProjects,
+    VideoHardware,
+    VideoPresets,
     VideoCreate(VideoProjectCreateRequest),
+    VideoCreateExt {
+        name: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    VideoDeleteProject {
+        project_id: String,
+    },
     VideoUpload { file: PathBuf },
+    VideoUploadAudio { file: PathBuf },
     VideoAddClip { project_id: String, media_id: String },
+    VideoAttachGallery {
+        project_id: String,
+        job_id: String,
+        asset_id: String,
+        duration_ms: u64,
+        ken_burns: String,
+    },
     VideoEdit {
         project_id: String,
         edit: VideoEdit,
     },
+    VideoEditJson {
+        project_id: String,
+        edit: Value,
+    },
+    VideoFrame {
+        project_id: String,
+        at_ms: u64,
+    },
+    VideoSetConfig {
+        allow_export: bool,
+    },
     VideoExport {
         project_id: String,
         format: String,
+    },
+    VideoGenerate {
+        payload: Value,
+    },
+    HtmlAnimTemplates,
+    HtmlAnimRender {
+        payload: Value,
     },
     JobStatus {
         job_id: String,
@@ -651,36 +690,84 @@ impl ApiClient {
                 None,
                 true,
             ),
-            ApiCall::ComfyOptions => self.json(
-                Method::GET,
-                "/api/v1/comfyui/options",
-                None,
-                true,
-            ),
             ApiCall::ComfyImport { prompt_id } => self.json(
                 Method::POST,
                 &format!("/api/v1/comfyui/import/{}", path_segment(&prompt_id)),
                 None,
                 true,
             ),
+            ApiCall::CanvasGetState { session } => self.json(
+                Method::GET,
+                &format!("/api/v1/canvas/{}/state", path_segment(&session)),
+                None,
+                true,
+            ),
             ApiCall::VideoProjects => self.json(Method::GET, "/api/v1/video/projects", None, true),
+            ApiCall::VideoHardware => self.json(Method::GET, "/api/v1/video/hardware", None, true),
+            ApiCall::VideoPresets => self.json(Method::GET, "/api/v1/video/presets", None, true),
             ApiCall::VideoCreate(request) => self.json(
                 Method::POST,
                 "/api/v1/video/projects",
                 Some(to_value(request)?),
                 true,
             ),
+            ApiCall::VideoCreateExt { name, width, height, fps } => self.json(
+                Method::POST,
+                "/api/v1/video/projects",
+                Some(json!({ "name": name, "width": width, "height": height, "fps": fps })),
+                true,
+            ),
+            ApiCall::VideoDeleteProject { project_id } => self.json(
+                Method::DELETE,
+                &format!("/api/v1/video/projects/{}", path_segment(&project_id)),
+                None,
+                true,
+            ),
             ApiCall::VideoUpload { file } => self.upload_video(&file),
+            ApiCall::VideoUploadAudio { file } => self.upload_audio(&file),
             ApiCall::VideoAddClip { project_id, media_id } => self.json(
                 Method::POST,
                 &format!("/api/v1/video/projects/{}/clips", path_segment(&project_id)),
                 Some(json!({"mediaId": media_id})),
                 true,
             ),
+            ApiCall::VideoAttachGallery {
+                project_id,
+                job_id,
+                asset_id,
+                duration_ms,
+                ken_burns,
+            } => self.json(
+                Method::POST,
+                &format!(
+                    "/api/v1/video/projects/{}/clips/from-gallery",
+                    path_segment(&project_id)
+                ),
+                Some(json!({
+                    "jobId": job_id,
+                    "assetId": asset_id,
+                    "durationMs": duration_ms,
+                    "kenBurns": ken_burns,
+                })),
+                true,
+            ),
             ApiCall::VideoEdit { project_id, edit } => self.json(
-                Method::PATCH,
-                &format!("/api/v1/video/projects/{}", path_segment(&project_id)),
+                Method::POST,
+                &format!("/api/v1/video/projects/{}/edits", path_segment(&project_id)),
                 Some(to_value(edit)?),
+                true,
+            ),
+            ApiCall::VideoEditJson { project_id, edit } => self.json(
+                Method::POST,
+                &format!("/api/v1/video/projects/{}/edits", path_segment(&project_id)),
+                Some(edit),
+                true,
+            ),
+            ApiCall::VideoFrame { project_id, at_ms } => self.fetch_video_frame(&project_id, at_ms),
+            ApiCall::VideoSetConfig { allow_export } => self.json(
+                Method::POST,
+                "/api/v1/video/config",
+                Some(json!({ "allowExport": allow_export })),
                 true,
             ),
             ApiCall::VideoExport { project_id, format } => self.json(
@@ -690,6 +777,24 @@ impl ApiClient {
                     path_segment(&project_id)
                 ),
                 Some(json!({"format": format})),
+                true,
+            ),
+            ApiCall::VideoGenerate { payload } => self.json(
+                Method::POST,
+                "/api/v1/video/generate",
+                Some(payload),
+                true,
+            ),
+            ApiCall::HtmlAnimTemplates => self.json(
+                Method::GET,
+                "/api/v1/video/html-animation/templates",
+                None,
+                true,
+            ),
+            ApiCall::HtmlAnimRender { payload } => self.json(
+                Method::POST,
+                "/api/v1/video/html-animation/render",
+                Some(payload),
                 true,
             ),
             ApiCall::JobStatus { job_id } => self.json(
@@ -1004,6 +1109,77 @@ impl ApiClient {
         Ok(ApiReply {
             http_status: status,
             body: json!({"thumbnailReady": true}),
+            request_id: Some(request_id),
+            downloaded_asset: None,
+            thumbnail_preview: Some(preview),
+        })
+    }
+
+    fn upload_audio(&self, path: &std::path::Path) -> Result<ApiReply, ApiError> {
+        let token = self
+            .credentials
+            .pairing_token()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                ApiError::local("credential_unconfigured", "尚未在内存中配置 Core 配对码。")
+            })?;
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("audio.mp3")
+            .to_owned();
+        let bytes = std::fs::read(path)
+            .map_err(|_| ApiError::local("input_unavailable", format!("无法读取所选音频：{name}")))?;
+        let part = multipart::Part::bytes(bytes)
+            .file_name(name)
+            .mime_str("application/octet-stream")
+            .map_err(|_| ApiError::local("invalid_request", "音频表单构造失败。"))?;
+        let form = multipart::Form::new().part("file", part);
+        let request = self
+            .client
+            .post(format!("{}/api/v1/video/audio", self.origin))
+            .bearer_auth(token.as_str())
+            .multipart(form);
+        let (response, request_id) = self.send(request)?;
+        self.read_response(response, &request_id)
+    }
+
+    fn fetch_video_frame(&self, project_id: &str, at_ms: u64) -> Result<ApiReply, ApiError> {
+        const MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+        let token = self
+            .credentials
+            .pairing_token()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                ApiError::local("credential_unconfigured", "尚未在内存中配置 Core 配对码。")
+            })?;
+        let url = format!(
+            "{}/api/v1/video/projects/{}/frame?atMs={at_ms}&edge=720",
+            self.origin,
+            path_segment(project_id)
+        );
+        let request = self.client.get(url).bearer_auth(token.as_str());
+        let (response, request_id) = self.send(request)?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            return self.read_response(response, &request_id);
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_FRAME_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| ApiError::local("frame_download", "无法读取视频预览帧。"))?;
+        let image = image::load_from_memory(&bytes)
+            .map_err(|_| ApiError::local("invalid_frame", "视频预览帧解码失败。"))?;
+        let rgba = image.thumbnail(960, 540).to_rgba8();
+        let preview = PreviewPixels {
+            width: rgba.width() as usize,
+            height: rgba.height() as usize,
+            rgba: rgba.into_raw(),
+        };
+        Ok(ApiReply {
+            http_status: status,
+            body: json!({ "frameReady": true, "atMs": at_ms }),
             request_id: Some(request_id),
             downloaded_asset: None,
             thumbnail_preview: Some(preview),

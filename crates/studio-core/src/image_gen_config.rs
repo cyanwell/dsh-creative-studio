@@ -30,11 +30,8 @@ pub const DEFAULT_XAI_MODEL: &str = "grok-imagine-image";
 pub const DEFAULT_ZHIPU_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
 pub const DEFAULT_ZHIPU_MODEL: &str = "glm-image";
 pub const DEFAULT_COMFYUI_BASE_URL: &str = "http://127.0.0.1:8188";
-/// 默认工作区根目录。
-///
-/// 这不是猜的 —— 爀曦 2026-11-30 明确指定了这个路径。
-/// 仍然是配置项，可以改；这里只是让「开箱即用」。
-pub const DEFAULT_WORKSPACE_ROOT: &str = r"D:\AI\yanqing-soul\51-形象";
+/// 默认工作区根目录（留空，由用户在设置或 `CREATIVE_STUDIO_WORKSPACE` 环境变量中指定）。
+pub const DEFAULT_WORKSPACE_ROOT: &str = "";
 
 pub const DEFAULT_WORKSPACE_FOLDER: &str = "dsh-image-gen";
 
@@ -49,10 +46,20 @@ pub const COMFYUI_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const DEFAULT_IMAGE_TIMEOUT_MS: u64 = 150_000;
 /// 订阅通道单次调用上限（lib/index.js:5664 SUBSCRIPTION_TIMEOUT_MS = 3e5）。
 pub const DEFAULT_SUBSCRIPTION_TIMEOUT_MS: u64 = 300_000;
+/// 云端 AI 视频生成单次任务的默认超时上限（10 分钟）。
+pub const DEFAULT_VIDEO_TIMEOUT_MS: u64 = 600_000;
+/// 云端 AI 视频生成超时下限（30 秒）。
+pub const VIDEO_TIMEOUT_MIN_MS: u64 = 30_000;
+/// 云端 AI 视频生成超时上限（30 分钟）。
+pub const VIDEO_TIMEOUT_MAX_MS: u64 = 1_800_000;
 /// 本工作台自己的超时天花板：与 ComfyUI 上限取同一个数，免得三套范围互相打架。
 pub const TIMEOUT_CEILING_MS: u64 = 3_600_000;
 /// 超时下限。低于 1 秒必然误杀真实请求，不能当「不超时」用。
 pub const TIMEOUT_FLOOR_MS: u64 = 1_000;
+
+const fn default_video_timeout_ms() -> u64 {
+    DEFAULT_VIDEO_TIMEOUT_MS
+}
 
 /// DSH 认的全部 11 个 provider slug（lib/index.js:5619-5631）。
 /// 我们的 Provider 枚举只有其中 7 家 —— 其余三个订阅通道与 ComfyUI 走各自的路，
@@ -110,9 +117,9 @@ pub struct ComfyWorkflowPreset {
     pub preset_prompt: String,
 }
 
-/// dsh-image-gen 的 Config：30 个 DSH 字段 + 本工作台新增的 3 个字段。
+/// dsh-image-gen 的 Config：30 个 DSH 字段 + 本工作台新增的 4 个字段。
 ///
-/// 新增的三个都不是 DSH Config 里的东西，各自的原因写在字段注释里；
+/// 新增的四个都不是 DSH Config 里的东西，各自的原因写在字段注释里；
 /// 除此之外字段名、类型、默认值与 DSH 一一对应。
 ///
 /// 这里**没有也不该有密钥字段**：DSH 用 GEMINI_API_KEY / OPENAI_API_KEY /
@@ -174,10 +181,8 @@ pub struct ImageGenConfig {
     /// 显示 provider 角标（界面偏好，暂未接线）。
     pub show_provider_pill: bool,
 
-    // ── 本工作台新增的 3 个字段 ──────────────────────────────────────────
-    /// ★ DSH 从 agent.session.header.cwd 取工作区根；本工作台没有 agent 会话，
-    ///   代码里也**没有任何**工作区概念（2026-11-30 grep 确认），所以由这里显式给出。
-    ///   默认值 = 爀曦 2026-11-30 指定的 `D:\AI\yanqing-soul\51-形象`（见 DEFAULT_WORKSPACE_ROOT）。
+    // ── 本工作台新增的 4 个字段 ──────────────────────────────────────────
+    /// ★ 工作区根路径由用户显式配置，不硬编码任意本机私有目录。
     ///   置空 = 不写工作区，只写数据目录，并在回执里如实说明。
     ///   读取顺序：本字段 → 环境变量 CREATIVE_STUDIO_WORKSPACE → 都没有就不写。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +192,9 @@ pub struct ImageGenConfig {
     /// 订阅通道超时（DSH 是 300s 常量，这里可配）。本工作台暂无订阅通道，
     /// 但按 slug 判通道时它就是 chatgpt-sub / grok-sub / google-sub 的那一档。
     pub subscription_timeout_ms: u64,
+    /// 云端 AI 视频生成超时（默认 10 分钟 = 600_000ms，有效范围 30_000..=1_800_000ms）。
+    #[serde(default = "default_video_timeout_ms")]
+    pub video_timeout_ms: u64,
 }
 
 impl Default for ImageGenConfig {
@@ -222,9 +230,10 @@ impl Default for ImageGenConfig {
             save_to_workspace: true,
             workspace_folder: DEFAULT_WORKSPACE_FOLDER.into(),
             show_provider_pill: false,
-            workspace_root: Some(DEFAULT_WORKSPACE_ROOT.to_owned()),
+            workspace_root: None,
             image_timeout_ms: DEFAULT_IMAGE_TIMEOUT_MS,
             subscription_timeout_ms: DEFAULT_SUBSCRIPTION_TIMEOUT_MS,
+            video_timeout_ms: DEFAULT_VIDEO_TIMEOUT_MS,
         }
     }
 }
@@ -236,6 +245,16 @@ impl ImageGenConfig {
             ImageChannel::Cloud => self.image_timeout_ms,
             ImageChannel::Subscription => self.subscription_timeout_ms,
             ImageChannel::ComfyUi => self.comfyui_timeout_ms,
+        }
+    }
+
+    /// 实际生效的云端视频生成超时（钳制在 `30_000..=1_800_000` 毫秒；0 视为默认 600_000）。
+    pub fn effective_video_timeout_ms(&self) -> u64 {
+        if self.video_timeout_ms == 0 {
+            DEFAULT_VIDEO_TIMEOUT_MS
+        } else {
+            self.video_timeout_ms
+                .clamp(VIDEO_TIMEOUT_MIN_MS, VIDEO_TIMEOUT_MAX_MS)
         }
     }
 
@@ -283,6 +302,10 @@ impl ImageGenConfig {
         normalized.subscription_timeout_ms = subscription;
         notes.extend(note);
 
+        let (video, note) = normalize_video_timeout(self.video_timeout_ms);
+        normalized.video_timeout_ms = video;
+        notes.extend(note);
+
         // 文件夹与工作区根不接受「猜」：非法就清掉对应字段，让调用方看到 null 而不是一个诡异路径。
         if validate_workspace_folder(&self.workspace_folder).is_err() {
             notes.push(format!(
@@ -321,6 +344,16 @@ impl ImageGenConfig {
                     "{label} 不能超过 {TIMEOUT_CEILING_MS} 毫秒（1 小时）"
                 ));
             }
+        }
+        if self.video_timeout_ms > VIDEO_TIMEOUT_MAX_MS {
+            return Err(format!(
+                "videoTimeoutMs 不能超过 {VIDEO_TIMEOUT_MAX_MS} 毫秒（30 分钟）"
+            ));
+        }
+        if self.video_timeout_ms != 0 && self.video_timeout_ms < VIDEO_TIMEOUT_MIN_MS {
+            return Err(format!(
+                "videoTimeoutMs 不能低于 {VIDEO_TIMEOUT_MIN_MS} 毫秒（30 秒）"
+            ));
         }
         if self.seedream_output_format != "png" && self.seedream_output_format != "jpeg" {
             return Err("seedreamOutputFormat 只能是 png 或 jpeg".into());
@@ -402,6 +435,34 @@ fn normalize_timeout(
             TIMEOUT_FLOOR_MS,
             Some(format!(
                 "{label} {value}ms 低于下限，已抬到 {TIMEOUT_FLOOR_MS}ms"
+            )),
+        );
+    }
+    (value, None)
+}
+
+fn normalize_video_timeout(value: u64) -> (u64, Option<String>) {
+    if value == 0 {
+        return (
+            DEFAULT_VIDEO_TIMEOUT_MS,
+            Some(format!(
+                "videoTimeoutMs 为 0，已改用默认值 {DEFAULT_VIDEO_TIMEOUT_MS}ms"
+            )),
+        );
+    }
+    if value < VIDEO_TIMEOUT_MIN_MS {
+        return (
+            VIDEO_TIMEOUT_MIN_MS,
+            Some(format!(
+                "videoTimeoutMs {value}ms 低于下限，已抬到 {VIDEO_TIMEOUT_MIN_MS}ms"
+            )),
+        );
+    }
+    if value > VIDEO_TIMEOUT_MAX_MS {
+        return (
+            VIDEO_TIMEOUT_MAX_MS,
+            Some(format!(
+                "videoTimeoutMs {value}ms 超过上限，已收到 {VIDEO_TIMEOUT_MAX_MS}ms"
             )),
         );
     }
@@ -591,14 +652,9 @@ mod tests {
     #[test]
     fn defaults_match_dsh_config() {
         let config = ImageGenConfig::default();
-        // 工作区默认指向爀曦指定的形象目录（不是空、不是猜的路径）。
-        assert_eq!(config.workspace_root.as_deref(), Some(DEFAULT_WORKSPACE_ROOT));
+        // 不硬编码任何本机私有工作区目录：默认必须是 None，由用户配置或环境变量提供。
+        assert_eq!(config.workspace_root.as_deref(), None);
         assert_eq!(config.workspace_folder, "dsh-image-gen");
-        // 拼起来的最终落盘目录必须还在形象资产之外 —— 那个根目录放的是
-        // 形象定稿/形象工程等正式资产，生成图不能混进去。
-        let root = PathBuf::from(DEFAULT_WORKSPACE_ROOT).join(&config.workspace_folder);
-        assert!(root.ends_with("51-形象\\dsh-image-gen") || root.ends_with("51-形象/dsh-image-gen"),
-            "生成图应落到形象目录下的子文件夹，实际 {root:?}");
         assert_eq!(config.provider, "google");
         assert_eq!(config.google_model, "gemini-3.1-flash-image");
         assert_eq!(
@@ -629,9 +685,9 @@ mod tests {
         assert_eq!(config.workspace_folder, "dsh-image-gen");
         assert_eq!(config.image_timeout_ms, 150_000);
         assert_eq!(config.subscription_timeout_ms, 300_000);
-        // 没有工作区路径可猜 —— 默认必须是 None，而不是某个硬编码目录。
-        // 默认工作区是爀曦指定的目录，不再是无
-        assert_eq!(config.workspace_root.as_deref(), Some(DEFAULT_WORKSPACE_ROOT));
+        assert_eq!(config.video_timeout_ms, 600_000);
+        // 没有工作区路径可猜 —— 默认必须是 None，而不是硬编码本机目录。
+        assert_eq!(config.workspace_root, None);
     }
 
     #[test]
@@ -649,6 +705,7 @@ mod tests {
         // 缺的字段全部落到 DSH 默认值，而不是空串/0
         assert_eq!(config.google_model, DEFAULT_GOOGLE_MODEL);
         assert_eq!(config.comfyui_timeout_ms, DEFAULT_COMFYUI_TIMEOUT_MS);
+        assert_eq!(config.video_timeout_ms, DEFAULT_VIDEO_TIMEOUT_MS);
         assert_eq!(config.openai_base_url, "https://gateway.example/v1");
         assert_eq!(config.comfyui_base_url, "http://127.0.0.1:9999");
 
@@ -675,6 +732,7 @@ mod tests {
             "showProviderPill",
             "imageTimeoutMs",
             "subscriptionTimeoutMs",
+            "videoTimeoutMs",
         ] {
             assert!(encoded.get(key).is_some(), "missing camelCase key {key}");
         }
@@ -695,9 +753,51 @@ mod tests {
                 );
             }
         }
-        // 30 个 DSH 字段 + 3 个本工作台字段。workspaceRoot 有默认值（爀曦指定目录），
-        // 所以它会出现在序列化结果里 —— 33 是"全部字段都展开"的样子。
+        // 30 个 DSH 字段 + 3 个始终序列化的本工作台超时字段（workspaceRoot 默认 None 不序列化）。
         assert_eq!(object.len(), 33);
+    }
+
+    #[test]
+    fn video_timeout_clamps_and_validates_within_bounds_with_legacy_compat() {
+        // 旧配置缺少 videoTimeoutMs 字段时自动补默认 600_000ms（10 分钟）
+        let legacy: ImageGenConfig = serde_json::from_value(json!({
+            "provider": "openai",
+            "imageTimeoutMs": 150000
+        }))
+        .unwrap();
+        assert_eq!(legacy.video_timeout_ms, 600_000);
+        assert_eq!(legacy.effective_video_timeout_ms(), 600_000);
+        assert!(legacy.validate().is_ok());
+
+        // normalize 钳制测试：0 -> 默认值；< 30_000 -> 30_000；> 1_800_000 -> 1_800_000
+        let mut config = ImageGenConfig::default();
+        config.video_timeout_ms = 0;
+        let (normalized, notes) = config.normalize();
+        assert_eq!(normalized.video_timeout_ms, DEFAULT_VIDEO_TIMEOUT_MS);
+        assert_eq!(notes.len(), 1);
+
+        config.video_timeout_ms = 5_000;
+        assert!(config.validate().is_err());
+        let (normalized, notes) = config.normalize();
+        assert_eq!(normalized.video_timeout_ms, VIDEO_TIMEOUT_MIN_MS);
+        assert!(notes[0].contains("低于下限"));
+        assert_eq!(config.effective_video_timeout_ms(), VIDEO_TIMEOUT_MIN_MS);
+
+        config.video_timeout_ms = 3_000_000;
+        assert!(config.validate().is_err());
+        let (normalized, notes) = config.normalize();
+        assert_eq!(normalized.video_timeout_ms, VIDEO_TIMEOUT_MAX_MS);
+        assert!(notes[0].contains("超过上限"));
+        assert_eq!(config.effective_video_timeout_ms(), VIDEO_TIMEOUT_MAX_MS);
+
+        // 合法上下边界均放行且无修正说明
+        for valid in [VIDEO_TIMEOUT_MIN_MS, DEFAULT_VIDEO_TIMEOUT_MS, VIDEO_TIMEOUT_MAX_MS] {
+            config.video_timeout_ms = valid;
+            assert!(config.validate().is_ok());
+            let (normalized, notes) = config.normalize();
+            assert_eq!(normalized.video_timeout_ms, valid);
+            assert!(notes.is_empty(), "合法值 {valid} 不应产生修正 note：{notes:?}");
+        }
     }
 
     #[test]

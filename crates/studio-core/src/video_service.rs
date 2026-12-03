@@ -1,29 +1,54 @@
 use super::gallery_service::{
     GalleryThumbnail, MAX_THUMBNAIL_BYTES, read_thumbnail_cache, write_thumbnail_cache,
 };
+use super::video_hw::{self, apply_no_window};
+pub use super::video_hw::VideoHardwareInfo;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
+use image::GenericImageView;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use studio_api::{ApiError, ApiErrorCode, ArtifactRef, GalleryItem, JobReceipt, JobState};
+use studio_api::{
+    ApiError, ApiErrorCode, ArtifactRef, GalleryItem, JobReceipt, JobState, KenBurnsMotion,
+    VideoAudioClip, VideoCanvasSpec, VideoEffect, VideoFilterPreset, VideoTextOverlay,
+    VideoTransition, VideoTransitionKind,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
 const MAX_CLIPS: usize = 256;
+const MAX_OVERLAYS: usize = 128;
+const MAX_AUDIO_CLIPS: usize = 32;
 const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_DIMENSION: u32 = 3840;
 const OUTPUT_CAPTURE_LIMIT: usize = 1024 * 1024;
+const STDERR_TAIL_BYTES: usize = 512;
 const MAX_VIDEO_THUMBNAIL_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PREVIEW_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PREVIEW_STRIP_PIPE_BYTES: usize = 32 * 1024 * 1024;
+const PREVIEW_STRIP_CLIP_TIMEOUT_MS: u64 = 45_000;
+const PREVIEW_STRIP_CACHE_CAPACITY: usize = 4;
+const DEFAULT_PREVIEW_STRIP_FPS: u32 = 12;
+const DEFAULT_PREVIEW_STRIP_EDGE: u32 = 480;
+const DEFAULT_PREVIEW_STRIP_MAX_FRAMES: usize = 180;
 const VIDEO_THUMBNAIL_TIMEOUT_MS: u64 = 8000;
 const VIDEO_THUMBNAIL_EDGE: u32 = 320;
+const DEFAULT_IMAGE_CLIP_DURATION_MS: u64 = 4000;
+
+/// Backward- and architecture-compatible error alias.
+pub type VideoError = VideoServiceError;
+/// Alias for media/asset registration records returned by import/register helpers.
+pub type VideoAssetRecord = VideoMediaRef;
 
 #[derive(Debug, Error)]
 pub enum VideoServiceError {
@@ -51,8 +76,8 @@ pub enum VideoServiceError {
     ToolUnavailable,
     #[error("FFmpeg/ffprobe command timed out")]
     ToolTimeout,
-    #[error("FFmpeg/ffprobe exited with code {0}")]
-    ToolFailed(i32),
+    #[error("FFmpeg/ffprobe failed: {0}")]
+    ToolFailed(String),
     #[error("Selected media is not a readable video")]
     InvalidMedia,
     #[error("Video export produced no output")]
@@ -79,6 +104,14 @@ impl Default for VideoConfig {
     }
 }
 
+fn default_clip_kind() -> String {
+    "video".to_owned()
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoProject {
@@ -86,6 +119,12 @@ pub struct VideoProject {
     pub name: String,
     pub zoom: f32,
     pub clips: Vec<VideoClip>,
+    #[serde(default)]
+    pub overlays: Vec<VideoTextOverlay>,
+    #[serde(default)]
+    pub audio_clips: Vec<VideoAudioClip>,
+    #[serde(default)]
+    pub canvas: VideoCanvasSpec,
     pub updated_at: String,
 }
 
@@ -98,6 +137,34 @@ pub struct VideoClip {
     pub source_duration_ms: u64,
     pub in_ms: u64,
     pub out_ms: u64,
+    #[serde(default = "default_clip_kind")]
+    pub kind: String,
+    #[serde(default = "default_one_f32")]
+    pub speed: f32,
+    #[serde(default = "default_one_f32")]
+    pub volume: f32,
+    #[serde(default)]
+    pub effects: VideoEffect,
+    #[serde(default)]
+    pub transition_in: Option<VideoTransition>,
+    #[serde(default)]
+    pub ken_burns: KenBurnsMotion,
+}
+
+impl VideoClip {
+    pub fn is_image(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("image")
+    }
+
+    pub fn effective_duration_ms(&self) -> u64 {
+        let raw_ms = self.out_ms.saturating_sub(self.in_ms);
+        let speed = if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed.clamp(0.25, 4.0) as f64
+        } else {
+            1.0
+        };
+        ((raw_ms as f64) / speed).round().max(1.0) as u64
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,6 +175,10 @@ pub struct VideoMediaRef {
     pub media_type: String,
     pub bytes: u64,
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -179,6 +250,48 @@ pub enum VideoEdit {
     Zoom {
         scale: f32,
     },
+    SetEffects {
+        clip_id: String,
+        effects: VideoEffect,
+    },
+    SetTransition {
+        clip_id: String,
+        transition: Option<VideoTransition>,
+    },
+    SetSpeed {
+        clip_id: String,
+        speed: f32,
+    },
+    SetVolume {
+        clip_id: String,
+        volume: f32,
+    },
+    SetKenBurns {
+        clip_id: String,
+        motion: KenBurnsMotion,
+    },
+    SetClipDuration {
+        clip_id: String,
+        duration_ms: u64,
+    },
+    AddOverlay {
+        overlay: VideoTextOverlay,
+    },
+    UpdateOverlay {
+        overlay: VideoTextOverlay,
+    },
+    RemoveOverlay {
+        overlay_id: String,
+    },
+    AddAudio {
+        audio: VideoAudioClip,
+    },
+    RemoveAudio {
+        audio_id: String,
+    },
+    SetCanvasSpec {
+        spec: VideoCanvasSpec,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,6 +319,12 @@ struct ProjectDocument {
     version: u8,
     zoom: f32,
     clips: Vec<VideoClip>,
+    #[serde(default)]
+    overlays: Vec<VideoTextOverlay>,
+    #[serde(default)]
+    audio_clips: Vec<VideoAudioClip>,
+    #[serde(default)]
+    canvas: VideoCanvasSpec,
 }
 
 #[derive(Clone, Debug)]
@@ -228,10 +347,86 @@ struct MediaProbe {
     has_audio: bool,
 }
 
+#[derive(Clone, Debug)]
+struct OverlayRenderSpec {
+    overlay: VideoTextOverlay,
+    text_file: PathBuf,
+}
+
 #[derive(Debug)]
 struct ProgramOutput {
     status: ExitStatus,
     stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewStripFrame {
+    pub t_ms: u64,
+    pub clip_id: String,
+    pub jpeg_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewStripImageClip {
+    pub clip_id: String,
+    pub media_id: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub ken_burns: String,
+    pub jpeg_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPreviewStrip {
+    pub project_id: String,
+    pub updated_at: String,
+    pub total_duration_ms: u64,
+    pub fps: u32,
+    pub edge: u32,
+    pub frames: Vec<PreviewStripFrame>,
+    pub image_clips: Vec<PreviewStripImageClip>,
+}
+
+#[derive(Default)]
+struct PreviewStripCache {
+    entries: Vec<(String, ProjectPreviewStrip)>,
+}
+
+impl PreviewStripCache {
+    fn get(&mut self, key: &str) -> Option<ProjectPreviewStrip> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let value = entry.1.clone();
+        self.entries.push(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: ProjectPreviewStrip) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= PREVIEW_STRIP_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+
+    fn invalidate_project(&mut self, project_id: &str) {
+        let prefix = format!("{project_id}:");
+        self.entries.retain(|(k, _)| !k.starts_with(&prefix));
+    }
 }
 
 pub struct VideoService {
@@ -241,6 +436,8 @@ pub struct VideoService {
     db: Mutex<Connection>,
     thumbnail_lock: Mutex<()>,
     config: VideoConfig,
+    hw_info: OnceLock<VideoHardwareInfo>,
+    preview_strip_cache: Mutex<PreviewStripCache>,
 }
 
 impl VideoService {
@@ -271,7 +468,7 @@ impl VideoService {
         let export_dir = export_dir.canonicalize()?;
         let db = Connection::open(data_dir.join("studio.sqlite3"))?;
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS projects (
+            r#"CREATE TABLE IF NOT EXISTS projects (
                id TEXT PRIMARY KEY NOT NULL,
                title TEXT NOT NULL,
                project_json TEXT NOT NULL,
@@ -297,8 +494,11 @@ impl VideoService {
                receipt_json TEXT NOT NULL,
                created_at TEXT NOT NULL,
                updated_at TEXT NOT NULL
-             );",
+             );
+             UPDATE video_export_jobs SET state = trim(state, '"') WHERE state LIKE '"%"';
+            "#,
         )?;
+        ensure_export_progress_column(&db)?;
         Ok(Self {
             data_dir,
             media_dir,
@@ -306,11 +506,20 @@ impl VideoService {
             db: Mutex::new(db),
             thumbnail_lock: Mutex::new(()),
             config,
+            hw_info: OnceLock::new(),
+            preview_strip_cache: Mutex::new(PreviewStripCache::default()),
         })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Returns live-probed GPU hardware H.264 encoder info (cached after first probe).
+    pub fn hardware_info(&self) -> VideoHardwareInfo {
+        self.hw_info
+            .get_or_init(|| video_hw::probe_hardware_encoders(&self.ffmpeg_path()))
+            .clone()
     }
 
     pub fn capability(&self) -> VideoCapabilityStatus {
@@ -379,10 +588,14 @@ impl VideoService {
         let name = validate_project_name(name)?;
         let id = Uuid::new_v4().to_string();
         let updated_at = Utc::now().to_rfc3339();
+        let canvas = VideoCanvasSpec::default();
         let document = ProjectDocument {
             version: 1,
             zoom: 60.0,
             clips: Vec::new(),
+            overlays: Vec::new(),
+            audio_clips: Vec::new(),
+            canvas: canvas.clone(),
         };
         let encoded = serde_json::to_string(&document)?;
         let db = self.db()?;
@@ -395,78 +608,247 @@ impl VideoService {
             name: name.to_owned(),
             zoom: 60.0,
             clips: Vec::new(),
+            overlays: Vec::new(),
+            audio_clips: Vec::new(),
+            canvas,
             updated_at,
         })
     }
 
-    /// Copies an uploaded, user-selected video stream into app-owned storage.
+    pub fn delete_project(&self, project_id: &str) -> Result<bool, VideoError> {
+        if Uuid::parse_str(project_id).is_err() {
+            return Ok(false);
+        }
+        let db = self.db()?;
+        let changed = db.execute("DELETE FROM projects WHERE id=?1", [project_id])?;
+        if changed > 0 {
+            if let Ok(mut cache) = self.preview_strip_cache.lock() {
+                cache.invalidate_project(project_id);
+            }
+        }
+        Ok(changed > 0)
+    }
+
+    /// Copies an uploaded, user-selected media stream (video, image, or audio) into app-owned storage.
     /// The caller must not pass a source path from an HTTP body; upload bytes instead.
     pub fn import_media<R: Read>(
         &self,
         filename: &str,
         reader: R,
     ) -> Result<VideoMediaRef, VideoServiceError> {
-        let (file_name, extension, media_type) = validate_video_filename(filename)?;
-        let id = Uuid::new_v4().to_string();
-        let stored_name = format!("{id}.{extension}");
-        let temp_name = format!("{id}.part.{extension}");
-        let temp_path = self.media_dir.join(&temp_name);
-        let final_path = self.media_dir.join(&stored_name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        let mut limited = reader.take(self.config.max_media_bytes.saturating_add(1));
-        let byte_len = match io::copy(&mut limited, &mut file) {
-            Ok(length) => length,
-            Err(error) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(error.into());
-            }
-        };
-        if byte_len == 0 || byte_len > self.config.max_media_bytes {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
-            return Err(VideoServiceError::InvalidRequest(if byte_len == 0 {
-                "video upload is empty".into()
-            } else {
-                "video upload exceeds the configured byte limit".into()
-            }));
-        }
-        if let Err(error) = file.sync_all() {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
-            return Err(error.into());
-        }
-        drop(file);
-        if let Err(error) = fs::rename(&temp_path, &final_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error.into());
-        }
-        let insert = self.db()?.execute(
-            "INSERT INTO video_assets(id,stored_name,file_name,extension,media_type,byte_len,duration_ms,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,'media',?7)",
-            params![id, stored_name, file_name, extension, media_type, byte_len as i64, Utc::now().to_rfc3339()],
-        );
-        if let Err(error) = insert {
-            let _ = fs::remove_file(&final_path);
-            return Err(error.into());
-        }
+        let (file_name, extension, media_type) = validate_media_filename(filename)?;
+        let (id, byte_len) =
+            self.write_media_stream(&file_name, &extension, &media_type, None, reader)?;
         Ok(VideoMediaRef {
             media_id: id,
             file_name,
             media_type,
             bytes: byte_len,
             duration_ms: None,
+            width: None,
+            height: None,
+        })
+    }
+
+    /// Copies a trusted local video file (e.g., from cloud video generation or HTML animation renderer)
+    /// into app-owned storage, probes its duration & dimensions with ffprobe, and registers it in `video_assets`.
+    pub fn register_external_video_file(
+        &self,
+        source_path: &Path,
+        name: &str,
+    ) -> Result<VideoAssetRecord, VideoError> {
+        let meta = fs::metadata(source_path).map_err(|_| VideoServiceError::InvalidMedia)?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > self.config.max_media_bytes {
+            return Err(VideoServiceError::InvalidMedia);
+        }
+        let candidate_name = resolve_named_file(source_path, name);
+        let (file_name, extension, media_type) = validate_video_filename(&candidate_name)?;
+        let probe = self.probe_media(source_path)?;
+        let file = File::open(source_path)?;
+        let (id, byte_len) = self.write_media_stream(
+            &file_name,
+            &extension,
+            &media_type,
+            Some(probe.duration_ms),
+            file,
+        )?;
+        Ok(VideoAssetRecord {
+            media_id: id,
+            file_name,
+            media_type,
+            bytes: byte_len,
+            duration_ms: Some(probe.duration_ms),
+            width: Some(probe.width),
+            height: Some(probe.height),
+        })
+    }
+
+    /// Copies a trusted local image file (PNG/JPG/WebP) into app-owned storage, verifies its
+    /// dimensions, and registers it in `video_assets` so it can be attached as a timeline clip.
+    pub fn register_image_asset(
+        &self,
+        source_path: &Path,
+        name: &str,
+    ) -> Result<VideoAssetRecord, VideoError> {
+        let meta = fs::metadata(source_path).map_err(|_| VideoServiceError::InvalidMedia)?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > self.config.max_media_bytes {
+            return Err(VideoServiceError::InvalidMedia);
+        }
+        let candidate_name = resolve_named_file(source_path, name);
+        let (file_name, extension, media_type) = validate_image_filename(&candidate_name)?;
+        let (width, height) = read_image_dimensions(source_path)?;
+        let file = File::open(source_path)?;
+        let (id, byte_len) =
+            self.write_media_stream(&file_name, &extension, &media_type, None, file)?;
+        Ok(VideoAssetRecord {
+            media_id: id,
+            file_name,
+            media_type,
+            bytes: byte_len,
+            duration_ms: None,
+            width: Some(width),
+            height: Some(height),
+        })
+    }
+
+    /// Attaches a registered image asset onto a project's main track with a target display duration and Ken Burns motion.
+    pub fn attach_image_clip(
+        &self,
+        project_id: &str,
+        media_id: &str,
+        duration_ms: u64,
+        ken_burns: KenBurnsMotion,
+    ) -> Result<VideoProject, VideoError> {
+        if !(100..=MAX_DURATION_MS).contains(&duration_ms) {
+            return Err(VideoServiceError::InvalidRequest(
+                "image clip duration_ms must be between 100 and 7 days".into(),
+            ));
+        }
+        let media = self.media_record(media_id)?;
+        if !is_image_extension(&media.extension) {
+            return Err(VideoServiceError::InvalidRequest(
+                "selected media asset is not a supported image".into(),
+            ));
+        }
+        let path = self.asset_path(&media)?;
+        let _ = read_image_dimensions(&path)?;
+        let mut project = self.get_project(project_id)?;
+        if project.clips.len() >= MAX_CLIPS {
+            return Err(VideoServiceError::InvalidRequest(
+                "project clip limit reached".into(),
+            ));
+        }
+        project.clips.push(VideoClip {
+            id: Uuid::new_v4().to_string(),
+            media_id: media.id,
+            name: media.file_name,
+            source_duration_ms: duration_ms,
+            in_ms: 0,
+            out_ms: duration_ms,
+            kind: "image".to_owned(),
+            speed: 1.0,
+            volume: 1.0,
+            effects: VideoEffect::default(),
+            transition_in: None,
+            ken_burns,
+        });
+        self.save_project(&mut project)?;
+        Ok(project)
+    }
+
+    /// Imports an audio file (mp3/wav/aac/m4a/ogg/flac), probes duration via ffprobe,
+    /// stores it under `video/media/{uuid}.{ext}`, and registers it in `video_assets`.
+    pub fn import_audio_file(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<VideoAssetRecord, VideoError> {
+        let (file_name, extension, media_type) = validate_audio_filename(filename)?;
+        if bytes.is_empty() || bytes.len() as u64 > self.config.max_media_bytes {
+            return Err(VideoServiceError::InvalidRequest(if bytes.is_empty() {
+                "audio upload is empty".into()
+            } else {
+                "audio upload exceeds the configured byte limit".into()
+            }));
+        }
+        let id = Uuid::new_v4().to_string();
+        let stored_name = format!("{id}.{extension}");
+        let temp_name = format!("{id}.part.{extension}");
+        let temp_path = self.media_dir.join(&temp_name);
+        let final_path = self.media_dir.join(&stored_name);
+
+        let write_result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, &final_path)
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            let _ = fs::remove_file(&final_path);
+            return Err(err.into());
+        }
+
+        let duration_ms = match self.probe_audio(&final_path) {
+            Ok(ms) => ms,
+            Err(err) => {
+                let _ = fs::remove_file(&final_path);
+                return Err(err);
+            }
+        };
+
+        let insert = self.db()?.execute(
+            "INSERT INTO video_assets(id,stored_name,file_name,extension,media_type,byte_len,duration_ms,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'media',?8)",
+            params![
+                id,
+                stored_name,
+                file_name,
+                extension,
+                media_type,
+                bytes.len() as i64,
+                duration_ms as i64,
+                Utc::now().to_rfc3339()
+            ],
+        );
+        if let Err(err) = insert {
+            let _ = fs::remove_file(&final_path);
+            return Err(err.into());
+        }
+
+        Ok(VideoAssetRecord {
+            media_id: id,
+            file_name,
+            media_type,
+            bytes: bytes.len() as u64,
+            duration_ms: Some(duration_ms),
+            width: None,
+            height: None,
         })
     }
 
     /// Probes the uploaded media with ffprobe and appends it to a project in timeline order.
+    /// If the media asset is a supported image, attaches it as a 4-second static image clip.
     pub fn add_clip(
         &self,
         project_id: &str,
         media_id: &str,
     ) -> Result<VideoProject, VideoServiceError> {
         let media = self.media_record(media_id)?;
+        if is_image_extension(&media.extension) {
+            return self.attach_image_clip(
+                project_id,
+                media_id,
+                DEFAULT_IMAGE_CLIP_DURATION_MS,
+                KenBurnsMotion::None,
+            );
+        }
+        if !is_video_extension(&media.extension) {
+            return Err(VideoServiceError::InvalidMedia);
+        }
         let path = self.asset_path(&media)?;
         let probe = self.probe_media(&path)?;
         {
@@ -489,6 +871,12 @@ impl VideoService {
             source_duration_ms: probe.duration_ms,
             in_ms: 0,
             out_ms: probe.duration_ms,
+            kind: "video".to_owned(),
+            speed: 1.0,
+            volume: 1.0,
+            effects: VideoEffect::default(),
+            transition_in: None,
+            ken_burns: KenBurnsMotion::None,
         });
         self.save_project(&mut project)?;
         Ok(project)
@@ -503,6 +891,210 @@ impl VideoService {
         apply_edit_to_project(&mut project, edit)?;
         self.save_project(&mut project)?;
         Ok(project)
+    }
+
+    /// Extracts a preview JPEG frame at timeline position `at_ms` (scaled to max `edge`),
+    /// caching results on disk for responsive desktop playhead scrubbing.
+    pub fn extract_project_frame(
+        &self,
+        project_id: &str,
+        at_ms: u64,
+        edge: u32,
+    ) -> Result<Vec<u8>, VideoError> {
+        let edge = edge.clamp(64, 1920);
+        let project = self.get_project(project_id)?;
+        if project.clips.is_empty() {
+            return Err(VideoServiceError::InvalidRequest(
+                "project has no clips to preview".into(),
+            ));
+        }
+
+        let (clip, source_offset_ms) =
+            locate_clip_at_timeline_ms(&project.clips, project.canvas.fps, at_ms);
+        let media = self.media_record(&clip.media_id)?;
+        let source_path = self.asset_path(&media)?;
+
+        let cache_dir = self.data_dir.join("video").join("frame-cache");
+        let is_image = clip.is_image() || is_image_extension(&media.extension);
+        let cache_key = if is_image {
+            format!("img-{}-{edge}.jpg", clip.media_id)
+        } else {
+            let bucket_ms = (source_offset_ms / 100) * 100;
+            format!("vid-{}-{bucket_ms}-{edge}.jpg", clip.media_id)
+        };
+        let cache_path = cache_dir.join(cache_key);
+
+        if let Some(cached) = read_bounded_cache(&cache_path, MAX_PREVIEW_FRAME_BYTES)? {
+            return Ok(cached);
+        }
+
+        let bytes = if is_image {
+            render_image_preview_jpeg(&source_path, edge)?
+        } else {
+            self.extract_video_frame_jpeg(&source_path, source_offset_ms, edge)?
+        };
+
+        let _ = write_bounded_cache(&cache_path, &bytes, MAX_PREVIEW_FRAME_BYTES);
+        Ok(bytes)
+    }
+
+    /// Extracts a batched preview strip for the whole project timeline:
+    /// - Static image clips are served directly from disk-cached JPEG renders (zero FFmpeg invocations).
+    /// - Video clips are decoded in a single FFmpeg `image2pipe` MJPEG pass per clip and split in-memory.
+    /// - The assembled strip is cached in-memory by `(project_id, updated_at, fps, edge, max_frames)`.
+    pub fn extract_project_preview_strip(
+        &self,
+        project_id: &str,
+        fps: u32,
+        edge: u32,
+        max_frames: usize,
+    ) -> Result<ProjectPreviewStrip, VideoServiceError> {
+        let fps = if fps == 0 {
+            DEFAULT_PREVIEW_STRIP_FPS
+        } else {
+            fps.clamp(4, 24)
+        };
+        let edge = if edge == 0 {
+            DEFAULT_PREVIEW_STRIP_EDGE
+        } else {
+            edge.clamp(240, 720)
+        };
+        let max_frames = if max_frames == 0 {
+            DEFAULT_PREVIEW_STRIP_MAX_FRAMES
+        } else {
+            max_frames.clamp(16, 240)
+        };
+
+        let project = self.get_project(project_id)?;
+        let cache_key = format!(
+            "{}:{}:{fps}:{edge}:{max_frames}",
+            project.id, project.updated_at
+        );
+        if let Ok(mut cache) = self.preview_strip_cache.lock() {
+            if let Some(hit) = cache.get(&cache_key) {
+                return Ok(hit);
+            }
+        }
+
+        if project.clips.is_empty() {
+            let empty = ProjectPreviewStrip {
+                project_id: project.id,
+                updated_at: project.updated_at,
+                total_duration_ms: 0,
+                fps,
+                edge,
+                frames: Vec::new(),
+                image_clips: Vec::new(),
+            };
+            if let Ok(mut cache) = self.preview_strip_cache.lock() {
+                cache.insert(cache_key, empty.clone());
+            }
+            return Ok(empty);
+        }
+
+        let layout = compute_timeline_layout(&project.clips, project.canvas.fps);
+        let mut planned = Vec::with_capacity(project.clips.len());
+        let mut total_video_ms: u64 = 0;
+
+        for (clip, slot) in project.clips.iter().zip(layout.clips.iter()) {
+            let media = self.media_record(&clip.media_id)?;
+            let source_path = self.asset_path(&media)?;
+            let is_image = clip.is_image() || is_image_extension(&media.extension);
+            if !is_image {
+                total_video_ms = total_video_ms.saturating_add(slot.effective_duration_ms);
+            }
+
+            planned.push((
+                clip,
+                slot.start_ms,
+                slot.effective_duration_ms,
+                source_path,
+                is_image,
+            ));
+        }
+        let total_duration_ms = layout.total_ms;
+
+        // If total video duration at requested `fps` exceeds `max_frames`, downscale sampling
+        // rate proportionally so frames still cover the entire timeline instead of truncating the tail.
+        let requested_video_frames = (total_video_ms as f64 / 1000.0) * (fps as f64);
+        let sample_fps: f64 = if total_video_ms > 0 && requested_video_frames > max_frames as f64 {
+            ((max_frames as f64) / (total_video_ms as f64 / 1000.0))
+                .min(fps as f64)
+                .max(0.5)
+        } else {
+            fps as f64
+        };
+        let exact_integer_fps = (sample_fps - fps as f64).abs() < 1e-6;
+
+        let cache_dir = self.data_dir.join("video").join("frame-cache");
+        let img_edge = edge.max(640);
+        let mut frames = Vec::new();
+        let mut image_clips = Vec::new();
+
+        for (clip, clip_start, eff_dur, source_path, is_image) in planned {
+            if is_image {
+                let cache_path = cache_dir.join(format!("img-{}-{img_edge}.jpg", clip.media_id));
+                let bytes = match read_bounded_cache(&cache_path, MAX_PREVIEW_FRAME_BYTES)? {
+                    Some(cached) => cached,
+                    None => {
+                        let rendered = render_image_preview_jpeg(&source_path, img_edge)?;
+                        let _ =
+                            write_bounded_cache(&cache_path, &rendered, MAX_PREVIEW_FRAME_BYTES);
+                        rendered
+                    }
+                };
+                image_clips.push(PreviewStripImageClip {
+                    clip_id: clip.id.clone(),
+                    media_id: clip.media_id.clone(),
+                    start_ms: clip_start,
+                    duration_ms: eff_dur,
+                    ken_burns: ken_burns_slug(clip.ken_burns).to_owned(),
+                    jpeg_base64: BASE64.encode(&bytes),
+                });
+            } else {
+                let remaining = max_frames.saturating_sub(frames.len());
+                if remaining == 0 {
+                    continue;
+                }
+                let clip_budget = (((eff_dur as f64 / 1000.0) * sample_fps).ceil() as usize)
+                    .saturating_add(1)
+                    .clamp(1, remaining);
+                let clip_frames = self.extract_clip_mjpeg_frames(
+                    &source_path,
+                    clip,
+                    sample_fps,
+                    edge,
+                    clip_budget,
+                )?;
+                for (idx, jpeg) in clip_frames.into_iter().take(remaining).enumerate() {
+                    let local_ms = if exact_integer_fps {
+                        (idx as u64).saturating_mul(1000) / (fps as u64)
+                    } else {
+                        ((idx as f64) * 1000.0 / sample_fps).round().max(0.0) as u64
+                    };
+                    let t_ms = clip_start.saturating_add(local_ms.min(eff_dur.saturating_sub(1)));
+                    frames.push(PreviewStripFrame {
+                        t_ms,
+                        clip_id: clip.id.clone(),
+                        jpeg_base64: BASE64.encode(&jpeg),
+                    });
+                }
+            }
+        }
+
+        let strip = ProjectPreviewStrip {
+            project_id: project.id,
+            updated_at: project.updated_at,
+            total_duration_ms,
+            fps,
+            edge,
+            frames,
+            image_clips,
+        };
+        if let Ok(mut cache) = self.preview_strip_cache.lock() {
+            cache.insert(cache_key, strip.clone());
+        }
+        Ok(strip)
     }
 
     pub fn enqueue_export(
@@ -552,7 +1144,7 @@ impl VideoService {
         };
         let encoded = serde_json::to_string(&receipt)?;
         db.execute(
-            "INSERT INTO video_export_jobs(id,request_id,project_id,format,state,receipt_json,created_at,updated_at) VALUES(?1,?2,?3,?4,'queued',?5,?6,?6)",
+            "INSERT INTO video_export_jobs(id,request_id,project_id,format,state,receipt_json,created_at,updated_at,progress_percent) VALUES(?1,?2,?3,?4,'queued',?5,?6,?6,0)",
             params![job_id.to_string(), request_id.to_string(), project_id, format.extension(), encoded, now],
         )?;
         Ok((receipt, true))
@@ -565,7 +1157,11 @@ impl VideoService {
                 .get_export_job(job_id)?
                 .ok_or(VideoServiceError::ExportJobNotFound);
         };
-        let result = self.render_project(&project_id, VideoExportFormat::parse(&format)?);
+        let result = self.render_project(
+            &project_id,
+            VideoExportFormat::parse(&format)?,
+            Some(job_id),
+        );
         match result {
             Ok(asset) => {
                 receipt.state = JobState::Succeeded;
@@ -745,9 +1341,7 @@ impl VideoService {
             "-v",
             "error",
             "-threads",
-            "1",
-            "-filter_threads",
-            "1",
+            "0",
             "-protocol_whitelist",
             "file,crypto,data",
             "-ss",
@@ -768,8 +1362,6 @@ impl VideoService {
             OsString::from(format!(
                 "scale={VIDEO_THUMBNAIL_EDGE}:{VIDEO_THUMBNAIL_EDGE}:force_original_aspect_ratio=decrease"
             )),
-            OsString::from("-threads"),
-            OsString::from("1"),
             OsString::from("-q:v"),
             OsString::from("7"),
             OsString::from("-f"),
@@ -800,6 +1392,203 @@ impl VideoService {
             media_type: "image/jpeg",
             bytes: output.stdout,
         }))
+    }
+
+    fn write_media_stream<R: Read>(
+        &self,
+        file_name: &str,
+        extension: &str,
+        media_type: &str,
+        duration_ms: Option<u64>,
+        reader: R,
+    ) -> Result<(String, u64), VideoServiceError> {
+        let id = Uuid::new_v4().to_string();
+        let stored_name = format!("{id}.{extension}");
+        let temp_name = format!("{id}.part.{extension}");
+        let temp_path = self.media_dir.join(&temp_name);
+        let final_path = self.media_dir.join(&stored_name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let mut limited = reader.take(self.config.max_media_bytes.saturating_add(1));
+        let byte_len = match io::copy(&mut limited, &mut file) {
+            Ok(length) => length,
+            Err(error) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(error.into());
+            }
+        };
+        if byte_len == 0 || byte_len > self.config.max_media_bytes {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(VideoServiceError::InvalidRequest(if byte_len == 0 {
+                "media upload is empty".into()
+            } else {
+                "media upload exceeds the configured byte limit".into()
+            }));
+        }
+        if let Err(error) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temp_path, &final_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        let duration_param = duration_ms.map(|v| v as i64);
+        let insert = self.db()?.execute(
+            "INSERT INTO video_assets(id,stored_name,file_name,extension,media_type,byte_len,duration_ms,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'media',?8)",
+            params![
+                id,
+                stored_name,
+                file_name,
+                extension,
+                media_type,
+                byte_len as i64,
+                duration_param,
+                Utc::now().to_rfc3339()
+            ],
+        );
+        if let Err(error) = insert {
+            let _ = fs::remove_file(&final_path);
+            return Err(error.into());
+        }
+        Ok((id, byte_len))
+    }
+
+    fn extract_video_frame_jpeg(
+        &self,
+        source_path: &Path,
+        offset_ms: u64,
+        edge: u32,
+    ) -> Result<Vec<u8>, VideoServiceError> {
+        let seek_sec = format!("{:.3}", offset_ms as f64 / 1000.0);
+        let run_once = |seek_args: &[&str]| -> Result<Vec<u8>, VideoServiceError> {
+            let mut args: Vec<OsString> = vec![
+                OsString::from("-hide_banner"),
+                OsString::from("-nostdin"),
+                OsString::from("-v"),
+                OsString::from("error"),
+                OsString::from("-threads"),
+                OsString::from("0"),
+                OsString::from("-protocol_whitelist"),
+                OsString::from("file,crypto,data"),
+            ];
+            for item in seek_args {
+                args.push(OsString::from(item));
+            }
+            args.push(OsString::from("-i"));
+            args.push(source_path.as_os_str().to_owned());
+            args.extend([
+                OsString::from("-map"),
+                OsString::from("0:v:0"),
+                OsString::from("-frames:v"),
+                OsString::from("1"),
+                OsString::from("-an"),
+                OsString::from("-vf"),
+                OsString::from(format!(
+                    "scale={edge}:{edge}:force_original_aspect_ratio=decrease"
+                )),
+                OsString::from("-q:v"),
+                OsString::from("5"),
+                OsString::from("-f"),
+                OsString::from("image2pipe"),
+                OsString::from("-vcodec"),
+                OsString::from("mjpeg"),
+                OsString::from("pipe:1"),
+            ]);
+            let output = run_tool(&self.ffmpeg_path(), &args, VIDEO_THUMBNAIL_TIMEOUT_MS)?;
+            Ok(output.stdout)
+        };
+
+        let first = run_once(&["-noaccurate_seek", "-ss", &seek_sec])?;
+        if !first.is_empty() && first.len() <= MAX_PREVIEW_FRAME_BYTES {
+            return Ok(first);
+        }
+        // Fallback if seek landed past the last keyframe / duration rounding edge.
+        let fallback = run_once(&["-ss", "0"])?;
+        if fallback.is_empty() || fallback.len() > MAX_PREVIEW_FRAME_BYTES {
+            return Err(VideoServiceError::EmptyOutput);
+        }
+        Ok(fallback)
+    }
+
+    fn extract_clip_mjpeg_frames(
+        &self,
+        source_path: &Path,
+        clip: &VideoClip,
+        sample_fps: f64,
+        edge: u32,
+        max_clip_frames: usize,
+    ) -> Result<Vec<Vec<u8>>, VideoServiceError> {
+        let start_sec = format!("{:.3}", clip.in_ms as f64 / 1000.0);
+        let raw_dur_ms = clip.out_ms.saturating_sub(clip.in_ms).max(1);
+        let dur_sec = format!("{:.3}", raw_dur_ms as f64 / 1000.0);
+        let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
+            clip.speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let vf = format!(
+            "setpts=(PTS-STARTPTS)/{speed:.4},fps={sample_fps:.4},scale={edge}:{edge}:force_original_aspect_ratio=decrease"
+        );
+        let frame_limit = max_clip_frames.max(1);
+        let args: Vec<OsString> = vec![
+            OsString::from("-hide_banner"),
+            OsString::from("-nostdin"),
+            OsString::from("-v"),
+            OsString::from("error"),
+            OsString::from("-threads"),
+            OsString::from("0"),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file,crypto,data"),
+            OsString::from("-ss"),
+            OsString::from(start_sec),
+            OsString::from("-t"),
+            OsString::from(dur_sec),
+            OsString::from("-i"),
+            source_path.as_os_str().to_owned(),
+            OsString::from("-map"),
+            OsString::from("0:v:0"),
+            OsString::from("-an"),
+            OsString::from("-sn"),
+            OsString::from("-dn"),
+            OsString::from("-vf"),
+            OsString::from(vf),
+            OsString::from("-frames:v"),
+            OsString::from(frame_limit.to_string()),
+            OsString::from("-f"),
+            OsString::from("image2pipe"),
+            OsString::from("-vcodec"),
+            OsString::from("mjpeg"),
+            OsString::from("-q:v"),
+            OsString::from("7"),
+            OsString::from("pipe:1"),
+        ];
+        let timeout_ms = self
+            .config
+            .command_timeout_ms
+            .min(PREVIEW_STRIP_CLIP_TIMEOUT_MS);
+        let output = run_tool_with_limit(
+            &self.ffmpeg_path(),
+            &args,
+            timeout_ms,
+            MAX_PREVIEW_STRIP_PIPE_BYTES,
+        )?;
+        let mut parsed: Vec<Vec<u8>> = split_mjpeg_frames(&output.stdout)
+            .into_iter()
+            .take(frame_limit)
+            .map(|frame| frame.to_vec())
+            .collect();
+        if parsed.is_empty() {
+            if let Ok(single) = self.extract_video_frame_jpeg(source_path, clip.in_ms, edge) {
+                parsed.push(single);
+            }
+        }
+        Ok(parsed)
     }
 
     fn registered_export_path(
@@ -856,6 +1645,8 @@ impl VideoService {
             media_type: media.media_type,
             bytes: media.byte_len,
             duration_ms: media.duration_ms,
+            width: None,
+            height: None,
         })
     }
 
@@ -874,7 +1665,7 @@ impl VideoService {
             _ => return Err(VideoServiceError::AssetNotFound),
         };
         let expected_name = format!("{}.{}", record.id, record.extension);
-        if record.stored_name != expected_name || !is_video_extension(&record.extension) {
+        if record.stored_name != expected_name || !is_supported_asset_extension(&record.extension) {
             return Err(VideoServiceError::AssetNotFound);
         }
         let candidate = asset_root.join(&record.stored_name);
@@ -911,6 +1702,25 @@ impl VideoService {
         parse_probe(&value)
     }
 
+    fn probe_audio(&self, path: &Path) -> Result<u64, VideoServiceError> {
+        let args = vec![
+            OsString::from("-v"),
+            OsString::from("error"),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file,crypto,data"),
+            OsString::from("-show_entries"),
+            OsString::from("format=duration:stream=codec_type"),
+            OsString::from("-of"),
+            OsString::from("json"),
+            OsString::from("-i"),
+            path.as_os_str().to_owned(),
+        ];
+        let output = run_tool(&self.ffprobe_path(), &args, self.config.command_timeout_ms)?;
+        let value: Value =
+            serde_json::from_slice(&output.stdout).map_err(|_| VideoServiceError::InvalidMedia)?;
+        parse_audio_probe(&value)
+    }
+
     fn ffmpeg_path(&self) -> PathBuf {
         self.config
             .ffmpeg_program
@@ -944,6 +1754,7 @@ impl VideoService {
         &self,
         project_id: &str,
         format: VideoExportFormat,
+        job_id: Option<Uuid>,
     ) -> Result<ArtifactRef, VideoServiceError> {
         let project = self.get_project(project_id)?;
         if project.clips.is_empty() {
@@ -951,94 +1762,237 @@ impl VideoService {
                 "project has no clips to export".into(),
             ));
         }
+
         let mut sources = Vec::with_capacity(project.clips.len());
+        let mut has_image_clip = false;
         for clip in &project.clips {
             validate_clip(clip)?;
             let media = self.media_record(&clip.media_id)?;
             let path = self.asset_path(&media)?;
-            let probe = self.probe_media(&path)?;
-            if clip.out_ms > probe.duration_ms.saturating_add(1000) {
-                return Err(VideoServiceError::InvalidRequest(
-                    "clip trim exceeds source duration".into(),
-                ));
+            let is_image = clip.is_image() || is_image_extension(&media.extension);
+            if is_image {
+                has_image_clip = true;
+                let (w, h) = read_image_dimensions(&path)?;
+                let mut normalized_clip = clip.clone();
+                normalized_clip.kind = "image".to_owned();
+                let probe = MediaProbe {
+                    duration_ms: normalized_clip.source_duration_ms,
+                    width: w,
+                    height: h,
+                    has_audio: false,
+                };
+                sources.push((normalized_clip, path, probe));
+            } else {
+                let probe = self.probe_media(&path)?;
+                if clip.out_ms > probe.duration_ms.saturating_add(1000) {
+                    return Err(VideoServiceError::InvalidRequest(
+                        "clip trim exceeds source duration".into(),
+                    ));
+                }
+                sources.push((clip.clone(), path, probe));
             }
-            sources.push((clip.clone(), path, probe));
         }
-        let (width, height) = output_dimensions(sources[0].2.width, sources[0].2.height)?;
-        let filter = build_filter_graph(&sources, width, height);
+
+        let mut audio_sources = Vec::with_capacity(project.audio_clips.len());
+        for audio in &project.audio_clips {
+            validate_audio_clip(audio)?;
+            let media = self.media_record(&audio.media_id)?;
+            let path = self.asset_path(&media)?;
+            audio_sources.push((audio.clone(), path));
+        }
+
+        // Preserve legacy single-track resolution behavior when project uses default canvas
+        // without overlays, image clips, or BGM tracks; otherwise honor project.canvas.
+        let use_project_canvas = project.canvas != VideoCanvasSpec::default()
+            || has_image_clip
+            || !project.overlays.is_empty()
+            || !audio_sources.is_empty();
+        let (width, height, fps) = if use_project_canvas {
+            validate_canvas_spec(&project.canvas)?;
+            (project.canvas.width, project.canvas.height, project.canvas.fps)
+        } else {
+            let (w, h) = output_dimensions(sources[0].2.width, sources[0].2.height)?;
+            (w, h, project.canvas.fps.clamp(10, 60))
+        };
+
+        // Materialize overlay texts into controlled UTF-8 files (never interpolate user text into filter expressions).
         let asset_id = Uuid::new_v4();
+        let overlay_tmp_dir = self.export_dir.join(format!(".overlays-{asset_id}"));
+        let _overlay_guard = if project.overlays.is_empty() {
+            None
+        } else {
+            fs::create_dir_all(&overlay_tmp_dir)?;
+            Some(TempDirGuard(overlay_tmp_dir.clone()))
+        };
+
+        let mut overlay_specs = Vec::with_capacity(project.overlays.len());
+        for (idx, overlay) in project.overlays.iter().enumerate() {
+            validate_overlay(overlay)?;
+            let text_file = overlay_tmp_dir.join(format!("overlay_{idx}.txt"));
+            fs::write(&text_file, overlay.text.as_bytes())?;
+            overlay_specs.push(OverlayRenderSpec {
+                overlay: overlay.clone(),
+                text_file,
+            });
+        }
+
+        let font_path = if overlay_specs.is_empty() {
+            None
+        } else {
+            resolve_cjk_font_path()
+        };
+
+        let filter = build_multitrack_filter_graph(
+            &sources,
+            &overlay_specs,
+            &audio_sources,
+            width,
+            height,
+            fps,
+            font_path.as_deref(),
+        );
+        let total_duration_ms = estimate_timeline_duration_ms(&sources, fps);
+
         let temporary = self
             .export_dir
             .join(format!("{asset_id}.part.{}", format.extension()));
         let final_name = format!("{asset_id}.{}", format.extension());
         let final_path = self.export_dir.join(&final_name);
-        let mut args = vec![
-            OsString::from("-hide_banner"),
-            OsString::from("-nostdin"),
-            OsString::from("-y"),
-            OsString::from("-v"),
-            OsString::from("error"),
-        ];
-        for (_, path, _) in &sources {
-            args.push(OsString::from("-protocol_whitelist"));
-            args.push(OsString::from("file,crypto,data"));
-            args.push(OsString::from("-i"));
-            args.push(path.as_os_str().to_owned());
-        }
-        args.extend([
-            OsString::from("-filter_complex"),
-            OsString::from(filter),
-            OsString::from("-map"),
-            OsString::from("[vout]"),
-            OsString::from("-map"),
-            OsString::from("[aout]"),
-            OsString::from("-r"),
-            OsString::from("30"),
-        ]);
-        match format {
-            VideoExportFormat::Mp4 => args.extend([
-                OsString::from("-c:v"),
-                OsString::from("libx264"),
-                OsString::from("-preset"),
-                OsString::from("medium"),
-                OsString::from("-crf"),
-                OsString::from("20"),
-                OsString::from("-pix_fmt"),
-                OsString::from("yuv420p"),
-                OsString::from("-c:a"),
-                OsString::from("aac"),
-                OsString::from("-b:a"),
-                OsString::from("192k"),
-                OsString::from("-movflags"),
-                OsString::from("+faststart"),
-                OsString::from("-f"),
-                OsString::from("mp4"),
-            ]),
-            VideoExportFormat::Webm => args.extend([
-                OsString::from("-c:v"),
-                OsString::from("libvpx-vp9"),
-                OsString::from("-deadline"),
-                OsString::from("good"),
-                OsString::from("-cpu-used"),
-                OsString::from("2"),
-                OsString::from("-crf"),
-                OsString::from("32"),
-                OsString::from("-b:v"),
+
+        let build_export_args = |mp4_encoder: Option<&str>| -> Vec<OsString> {
+            let mut args = vec![
+                OsString::from("-hide_banner"),
+                OsString::from("-nostdin"),
+                OsString::from("-y"),
+                OsString::from("-v"),
+                OsString::from("error"),
+                OsString::from("-nostats"),
+                OsString::from("-threads"),
                 OsString::from("0"),
-                OsString::from("-c:a"),
-                OsString::from("libopus"),
-                OsString::from("-b:a"),
-                OsString::from("128k"),
-                OsString::from("-f"),
-                OsString::from("webm"),
-            ]),
-        }
-        args.push(temporary.as_os_str().to_owned());
-        let output = run_tool(&self.ffmpeg_path(), &args, self.config.command_timeout_ms);
-        if let Err(error) = output {
+                OsString::from("-progress"),
+                OsString::from("pipe:1"),
+            ];
+
+            for (clip, path, _) in &sources {
+                args.push(OsString::from("-protocol_whitelist"));
+                args.push(OsString::from("file,crypto,data"));
+                if clip.is_image() && !clip_uses_zoompan(clip) {
+                    let dur_sec = clip_effective_duration_ms_f64(clip) / 1000.0;
+                    args.push(OsString::from("-loop"));
+                    args.push(OsString::from("1"));
+                    args.push(OsString::from("-framerate"));
+                    args.push(OsString::from(fps.to_string()));
+                    args.push(OsString::from("-t"));
+                    args.push(OsString::from(format!("{dur_sec:.3}")));
+                }
+                args.push(OsString::from("-i"));
+                args.push(path.as_os_str().to_owned());
+            }
+
+            for (_, path) in &audio_sources {
+                args.push(OsString::from("-protocol_whitelist"));
+                args.push(OsString::from("file,crypto,data"));
+                args.push(OsString::from("-i"));
+                args.push(path.as_os_str().to_owned());
+            }
+
+            args.extend([
+                OsString::from("-filter_complex"),
+                OsString::from(filter.clone()),
+                OsString::from("-map"),
+                OsString::from("[vout]"),
+                OsString::from("-map"),
+                OsString::from("[aout]"),
+                OsString::from("-r"),
+                OsString::from(fps.to_string()),
+            ]);
+
+            match format {
+                VideoExportFormat::Mp4 => {
+                    let encoder = mp4_encoder.unwrap_or("libx264");
+                    args.extend(video_hw::h264_encode_args(encoder));
+                    args.extend([
+                        OsString::from("-c:a"),
+                        OsString::from("aac"),
+                        OsString::from("-b:a"),
+                        OsString::from("192k"),
+                        OsString::from("-movflags"),
+                        OsString::from("+faststart"),
+                        OsString::from("-f"),
+                        OsString::from("mp4"),
+                    ]);
+                }
+                VideoExportFormat::Webm => args.extend([
+                    OsString::from("-c:v"),
+                    OsString::from("libvpx-vp9"),
+                    OsString::from("-deadline"),
+                    OsString::from("good"),
+                    OsString::from("-cpu-used"),
+                    OsString::from("2"),
+                    OsString::from("-crf"),
+                    OsString::from("32"),
+                    OsString::from("-b:v"),
+                    OsString::from("0"),
+                    OsString::from("-c:a"),
+                    OsString::from("libopus"),
+                    OsString::from("-b:a"),
+                    OsString::from("128k"),
+                    OsString::from("-f"),
+                    OsString::from("webm"),
+                ]),
+            }
+            args.push(temporary.as_os_str().to_owned());
+            args
+        };
+
+        let primary_encoder = if format == VideoExportFormat::Mp4 {
+            Some(self.hardware_info().active_encoder)
+        } else {
+            None
+        };
+        let used_hw_encoder = primary_encoder
+            .as_deref()
+            .is_some_and(|enc| enc != "libx264");
+
+        let run_export = |args: &[OsString]| -> Result<(), VideoServiceError> {
+            let mut last_pct: u8 = 5;
+            run_ffmpeg_with_progress(
+                &self.ffmpeg_path(),
+                args,
+                self.config.command_timeout_ms,
+                total_duration_ms,
+                |pct| {
+                    if pct >= last_pct.saturating_add(5) {
+                        last_pct = pct;
+                        if let Some(id) = job_id {
+                            let _ = self.update_export_progress(id, pct);
+                        }
+                    }
+                },
+            )
+        };
+
+        let primary_args = build_export_args(primary_encoder.as_deref());
+        let primary_result = run_export(&primary_args);
+        let should_fallback_to_sw = match &primary_result {
+            Err(VideoServiceError::ToolFailed(_)) if used_hw_encoder => true,
+            Ok(()) if used_hw_encoder => !fs::metadata(&temporary)
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0),
+            _ => false,
+        };
+
+        if should_fallback_to_sw {
+            let _ = fs::remove_file(&temporary);
+            let fallback_args = build_export_args(Some("libx264"));
+            if let Err(error) = run_export(&fallback_args) {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        } else if let Err(error) = primary_result {
             let _ = fs::remove_file(&temporary);
             return Err(error);
         }
+
         let metadata = match fs::metadata(&temporary) {
             Ok(value) if value.is_file() && value.len() > 0 => value,
             _ => {
@@ -1052,8 +2006,17 @@ impl VideoService {
         }
         let now = Utc::now().to_rfc3339();
         let insert = self.db()?.execute(
-            "INSERT INTO video_assets(id,stored_name,file_name,extension,media_type,byte_len,duration_ms,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,'export',?7)",
-            params![asset_id.to_string(), final_name, format!("export.{}", format.extension()), format.extension(), format.media_type(), metadata.len() as i64, now],
+            "INSERT INTO video_assets(id,stored_name,file_name,extension,media_type,byte_len,duration_ms,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'export',?8)",
+            params![
+                asset_id.to_string(),
+                final_name,
+                format!("export.{}", format.extension()),
+                format.extension(),
+                format.media_type(),
+                metadata.len() as i64,
+                total_duration_ms as i64,
+                now
+            ],
         );
         if let Err(error) = insert {
             let _ = fs::remove_file(&final_path);
@@ -1098,13 +2061,49 @@ impl VideoService {
         receipt.progress_percent = Some(5);
         receipt.updated_at = Utc::now().to_rfc3339();
         let changed = db.execute(
-            "UPDATE video_export_jobs SET state='running',receipt_json=?2,updated_at=?3 WHERE id=?1 AND state='queued'",
-            params![job_id.to_string(), serde_json::to_string(&receipt)?, receipt.updated_at],
+            "UPDATE video_export_jobs SET state='running',receipt_json=?2,updated_at=?3,progress_percent=5 WHERE id=?1 AND state='queued'",
+            params![
+                job_id.to_string(),
+                serde_json::to_string(&receipt)?,
+                receipt.updated_at
+            ],
         )?;
         if changed == 0 {
             return Ok(None);
         }
         Ok(Some((row.0, row.1, receipt)))
+    }
+
+    fn update_export_progress(
+        &self,
+        job_id: Uuid,
+        progress_percent: u8,
+    ) -> Result<(), VideoServiceError> {
+        let clamped = progress_percent.min(99);
+        let db = self.db()?;
+        let encoded = db
+            .query_row(
+                "SELECT receipt_json FROM video_export_jobs WHERE id=?1 AND state='running'",
+                [job_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(encoded) = encoded else {
+            return Ok(());
+        };
+        let mut receipt: JobReceipt = serde_json::from_str(&encoded)?;
+        receipt.progress_percent = Some(clamped);
+        receipt.updated_at = Utc::now().to_rfc3339();
+        db.execute(
+            "UPDATE video_export_jobs SET receipt_json=?2,updated_at=?3,progress_percent=?4 WHERE id=?1 AND state='running'",
+            params![
+                job_id.to_string(),
+                serde_json::to_string(&receipt)?,
+                receipt.updated_at,
+                clamped as i64
+            ],
+        )?;
+        Ok(())
     }
 
     fn save_export_receipt(
@@ -1113,22 +2112,38 @@ impl VideoService {
         receipt: &JobReceipt,
     ) -> Result<(), VideoServiceError> {
         let db = self.db()?;
+        let pct = receipt.progress_percent.unwrap_or(0) as i64;
         db.execute(
-            "UPDATE video_export_jobs SET state=?2,receipt_json=?3,updated_at=?4 WHERE id=?1",
+            "UPDATE video_export_jobs SET state=?2,receipt_json=?3,updated_at=?4,progress_percent=?5 WHERE id=?1",
             params![
                 job_id.to_string(),
-                serde_json::to_string(&receipt.state)?,
+                receipt.state.as_str(),
                 serde_json::to_string(receipt)?,
-                receipt.updated_at
+                receipt.updated_at,
+                pct
             ],
         )?;
         Ok(())
     }
 }
 
+fn ensure_export_progress_column(db: &Connection) -> Result<(), VideoServiceError> {
+    let mut stmt = db.prepare("PRAGMA table_info(video_export_jobs)")?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "progress_percent") {
+        db.execute(
+            "ALTER TABLE video_export_jobs ADD COLUMN progress_percent INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_project_name(name: &str) -> Result<&str, VideoServiceError> {
     let name = name.trim();
-    if name.is_empty() || name.chars().any(char::is_control) || name.len() > 200 {
+    if name.is_empty() || name.chars().any(char::is_control) || name.chars().count() > 200 {
         return Err(VideoServiceError::InvalidRequest(
             "project name must be 1 to 200 non-control characters".into(),
         ));
@@ -1136,17 +2151,41 @@ fn validate_project_name(name: &str) -> Result<&str, VideoServiceError> {
     Ok(name)
 }
 
-fn validate_video_filename(filename: &str) -> Result<(String, String, String), VideoServiceError> {
+fn clean_basename(filename: &str) -> Result<String, VideoServiceError> {
     let base = filename
         .rsplit(|c| c == '/' || c == '\\')
         .next()
         .unwrap_or_default()
         .trim();
-    if base.is_empty() || base.len() > 240 || base.chars().any(char::is_control) {
+    if base.is_empty() || base.chars().count() > 200 || base.chars().any(char::is_control) {
         return Err(VideoServiceError::InvalidRequest(
-            "video filename is invalid".into(),
+            "media filename is invalid".into(),
         ));
     }
+    Ok(base.to_owned())
+}
+
+fn resolve_named_file(source_path: &Path, name: &str) -> String {
+    let trimmed = name.trim();
+    let source_name = source_path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    if trimmed.is_empty() {
+        return source_name.to_owned();
+    }
+    if trimmed.contains('.') {
+        return trimmed.to_owned();
+    }
+    if let Some(ext) = source_path.extension().and_then(|v| v.to_str()) {
+        format!("{trimmed}.{ext}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn validate_video_filename(filename: &str) -> Result<(String, String, String), VideoServiceError> {
+    let base = clean_basename(filename)?;
     let extension = base
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
@@ -1164,7 +2203,69 @@ fn validate_video_filename(filename: &str) -> Result<(String, String, String), V
         "avi" => "video/x-msvideo",
         _ => unreachable!(),
     };
-    Ok((base.to_owned(), extension, media_type.to_owned()))
+    Ok((base, extension, media_type.to_owned()))
+}
+
+fn validate_image_filename(filename: &str) -> Result<(String, String, String), VideoServiceError> {
+    let base = clean_basename(filename)?;
+    let extension = base
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| is_image_extension(ext))
+        .ok_or_else(|| {
+            VideoServiceError::InvalidRequest(
+                "supported image extensions are png, jpg, jpeg, and webp".into(),
+            )
+        })?;
+    let media_type = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => unreachable!(),
+    };
+    Ok((base, extension, media_type.to_owned()))
+}
+
+fn validate_audio_filename(filename: &str) -> Result<(String, String, String), VideoServiceError> {
+    let base = clean_basename(filename)?;
+    let extension = base
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| is_audio_extension(ext))
+        .ok_or_else(|| {
+            VideoServiceError::InvalidRequest(
+                "supported audio extensions are mp3, wav, aac, m4a, ogg, and flac".into(),
+            )
+        })?;
+    let media_type = match extension.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        _ => unreachable!(),
+    };
+    Ok((base, extension, media_type.to_owned()))
+}
+
+fn validate_media_filename(filename: &str) -> Result<(String, String, String), VideoServiceError> {
+    let base = clean_basename(filename)?;
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if is_video_extension(&ext) {
+        validate_video_filename(&base)
+    } else if is_image_extension(&ext) {
+        validate_image_filename(&base)
+    } else if is_audio_extension(&ext) {
+        validate_audio_filename(&base)
+    } else {
+        Err(VideoServiceError::InvalidRequest(
+            "supported media extensions are mp4, mov, mkv, webm, avi, m4v, png, jpg, jpeg, webp, mp3, wav, aac, m4a, ogg, and flac".into(),
+        ))
+    }
 }
 
 fn is_video_extension(extension: &str) -> bool {
@@ -1172,6 +2273,113 @@ fn is_video_extension(extension: &str) -> bool {
         extension.to_ascii_lowercase().as_str(),
         "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v"
     )
+}
+
+fn is_image_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp"
+    )
+}
+
+fn is_audio_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "mp3" | "wav" | "aac" | "m4a" | "ogg" | "flac"
+    )
+}
+
+fn is_supported_asset_extension(extension: &str) -> bool {
+    is_video_extension(extension) || is_image_extension(extension) || is_audio_extension(extension)
+}
+
+fn read_image_dimensions(path: &Path) -> Result<(u32, u32), VideoServiceError> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|_| VideoServiceError::InvalidMedia)?
+        .with_guessed_format()
+        .map_err(|_| VideoServiceError::InvalidMedia)?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| VideoServiceError::InvalidMedia)?;
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err(VideoServiceError::InvalidMedia);
+    }
+    Ok((w, h))
+}
+
+fn render_image_preview_jpeg(path: &Path, edge: u32) -> Result<Vec<u8>, VideoServiceError> {
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|_| VideoServiceError::InvalidMedia)?
+        .with_guessed_format()
+        .map_err(|_| VideoServiceError::InvalidMedia)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|_| VideoServiceError::InvalidMedia)?;
+    let (w, h) = decoded.dimensions();
+    if w == 0 || h == 0 {
+        return Err(VideoServiceError::InvalidMedia);
+    }
+    let scaled = decoded.thumbnail(edge, edge);
+    let rgb = image::DynamicImage::ImageRgb8(scaled.to_rgb8());
+    let mut out = Cursor::new(Vec::new());
+    rgb.write_to(&mut out, image::ImageFormat::Jpeg)
+        .map_err(|_| VideoServiceError::InvalidMedia)?;
+    let bytes = out.into_inner();
+    if bytes.is_empty() || bytes.len() > MAX_PREVIEW_FRAME_BYTES {
+        return Err(VideoServiceError::EmptyOutput);
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_cache(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(value)
+            if !value.file_type().is_symlink()
+                && value.is_file()
+                && value.len() > 0
+                && value.len() <= max_bytes as u64 =>
+        {
+            value
+        }
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let file = File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn write_bounded_cache(path: &Path, bytes: &[u8], max_bytes: usize) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Ok(());
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".cache-{}.tmp", Uuid::new_v4()));
+    let res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&temp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    res
 }
 
 fn decode_project(
@@ -1186,14 +2394,17 @@ fn decode_project(
             "stored project schema is invalid".into(),
         ));
     }
-    let mut project = VideoProject {
+    let project = VideoProject {
         id: id.to_owned(),
         name: name.to_owned(),
         zoom: document.zoom,
         clips: document.clips,
+        overlays: document.overlays,
+        audio_clips: document.audio_clips,
+        canvas: document.canvas,
         updated_at: updated_at.to_owned(),
     };
-    validate_project_clips(&project)?;
+    validate_project_state(&project)?;
     Ok(project)
 }
 
@@ -1218,12 +2429,15 @@ fn load_project(db: &Connection, project_id: &str) -> Result<VideoProject, Video
 }
 
 fn save_project(db: &Connection, project: &mut VideoProject) -> Result<(), VideoServiceError> {
-    validate_project_clips(project)?;
+    validate_project_state(project)?;
     project.updated_at = Utc::now().to_rfc3339();
     let document = ProjectDocument {
         version: 1,
         zoom: project.zoom,
         clips: project.clips.clone(),
+        overlays: project.overlays.clone(),
+        audio_clips: project.audio_clips.clone(),
+        canvas: project.canvas.clone(),
     };
     let changed = db.execute(
         "UPDATE projects SET title=?2,project_json=?3,updated_at=?4 WHERE id=?1",
@@ -1240,7 +2454,7 @@ fn save_project(db: &Connection, project: &mut VideoProject) -> Result<(), Video
     Ok(())
 }
 
-fn validate_project_clips(project: &VideoProject) -> Result<(), VideoServiceError> {
+fn validate_project_state(project: &VideoProject) -> Result<(), VideoServiceError> {
     if !project.zoom.is_finite() || !(1.0..=500.0).contains(&project.zoom) {
         return Err(VideoServiceError::InvalidRequest(
             "zoom must be finite and between 1 and 500".into(),
@@ -1251,12 +2465,44 @@ fn validate_project_clips(project: &VideoProject) -> Result<(), VideoServiceErro
             "project clip limit reached".into(),
         ));
     }
-    let mut ids = std::collections::HashSet::new();
+    if project.overlays.len() > MAX_OVERLAYS {
+        return Err(VideoServiceError::InvalidRequest(
+            "project overlay limit reached".into(),
+        ));
+    }
+    if project.audio_clips.len() > MAX_AUDIO_CLIPS {
+        return Err(VideoServiceError::InvalidRequest(
+            "project audio clip limit reached".into(),
+        ));
+    }
+    validate_canvas_spec(&project.canvas)?;
+
+    let mut clip_ids = HashSet::new();
     for clip in &project.clips {
         validate_clip(clip)?;
-        if !ids.insert(clip.id.as_str()) {
+        if !clip_ids.insert(clip.id.as_str()) {
             return Err(VideoServiceError::InvalidRequest(
                 "clip ids must be unique".into(),
+            ));
+        }
+    }
+
+    let mut overlay_ids = HashSet::new();
+    for overlay in &project.overlays {
+        validate_overlay(overlay)?;
+        if !overlay_ids.insert(overlay.id.as_str()) {
+            return Err(VideoServiceError::InvalidRequest(
+                "overlay ids must be unique".into(),
+            ));
+        }
+    }
+
+    let mut audio_ids = HashSet::new();
+    for audio in &project.audio_clips {
+        validate_audio_clip(audio)?;
+        if !audio_ids.insert(audio.id.as_str()) {
+            return Err(VideoServiceError::InvalidRequest(
+                "audio clip ids must be unique".into(),
             ));
         }
     }
@@ -1270,10 +2516,15 @@ fn validate_clip(clip: &VideoClip) -> Result<(), VideoServiceError> {
         .map_err(|_| VideoServiceError::InvalidRequest("media id is invalid".into()))?;
     if clip.name.trim().is_empty()
         || clip.name.chars().any(char::is_control)
-        || clip.name.len() > 240
+        || clip.name.chars().count() > 200
     {
         return Err(VideoServiceError::InvalidRequest(
             "clip name is invalid".into(),
+        ));
+    }
+    if !matches!(clip.kind.as_str(), "video" | "image" | "html_anim") {
+        return Err(VideoServiceError::InvalidRequest(
+            "clip kind must be video, image, or html_anim".into(),
         ));
     }
     if clip.source_duration_ms == 0
@@ -1283,6 +2534,152 @@ fn validate_clip(clip: &VideoClip) -> Result<(), VideoServiceError> {
     {
         return Err(VideoServiceError::InvalidRequest(
             "clip trim must be within its source duration".into(),
+        ));
+    }
+    if !clip.speed.is_finite() || !(0.25..=4.0).contains(&clip.speed) {
+        return Err(VideoServiceError::InvalidRequest(
+            "clip speed must be finite and between 0.25 and 4.0".into(),
+        ));
+    }
+    if !clip.volume.is_finite() || !(0.0..=2.0).contains(&clip.volume) {
+        return Err(VideoServiceError::InvalidRequest(
+            "clip volume must be finite and between 0.0 and 2.0".into(),
+        ));
+    }
+    if let Some(transition) = &clip.transition_in {
+        validate_transition(transition)?;
+    }
+    Ok(())
+}
+
+fn validate_transition(transition: &VideoTransition) -> Result<(), VideoServiceError> {
+    if transition.kind != VideoTransitionKind::None
+        && !(50..=5000).contains(&transition.duration_ms)
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "transition duration_ms must be between 50 and 5000".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_canvas_spec(spec: &VideoCanvasSpec) -> Result<(), VideoServiceError> {
+    if !(64..=MAX_DIMENSION).contains(&spec.width)
+        || !(64..=MAX_DIMENSION).contains(&spec.height)
+        || spec.width % 2 != 0
+        || spec.height % 2 != 0
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "canvas width and height must be even numbers between 64 and 3840".into(),
+        ));
+    }
+    if !(10..=60).contains(&spec.fps) {
+        return Err(VideoServiceError::InvalidRequest(
+            "canvas fps must be between 10 and 60".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_overlay(overlay: &VideoTextOverlay) -> Result<(), VideoServiceError> {
+    if overlay.id.trim().is_empty()
+        || overlay.id.len() > 128
+        || overlay.id.chars().any(char::is_control)
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay id is invalid".into(),
+        ));
+    }
+    if overlay.text.trim().is_empty()
+        || overlay.text.chars().count() > 500
+        || overlay
+            .text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\r')
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay text must be 1 to 500 printable characters".into(),
+        ));
+    }
+    if overlay.start_ms >= overlay.end_ms || overlay.end_ms > MAX_DURATION_MS {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay start_ms must be less than end_ms".into(),
+        ));
+    }
+    if !overlay.x_ratio.is_finite()
+        || !(0.0..=1.0).contains(&overlay.x_ratio)
+        || !overlay.y_ratio.is_finite()
+        || !(0.0..=1.0).contains(&overlay.y_ratio)
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay coordinates must be finite and within 0.0..=1.0".into(),
+        ));
+    }
+    if !(12..=200).contains(&overlay.font_size) {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay font_size must be between 12 and 200".into(),
+        ));
+    }
+    if parse_hex_color_ffmpeg(&overlay.color).is_none() {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay color must be a hex color like #RRGGBB or #RRGGBBAA".into(),
+        ));
+    }
+    if let Some(bg) = &overlay.bg_color {
+        if !bg.trim().is_empty() && parse_hex_color_ffmpeg(bg).is_none() {
+            return Err(VideoServiceError::InvalidRequest(
+                "overlay bg_color must be a hex color like #RRGGBB or #RRGGBBAA".into(),
+            ));
+        }
+    }
+    if !matches!(
+        overlay.style.as_str(),
+        "title" | "subtitle" | "badge" | "kinetic"
+    ) {
+        return Err(VideoServiceError::InvalidRequest(
+            "overlay style must be title, subtitle, badge, or kinetic".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_audio_clip(audio: &VideoAudioClip) -> Result<(), VideoServiceError> {
+    if audio.id.trim().is_empty()
+        || audio.id.len() > 128
+        || audio.id.chars().any(char::is_control)
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "audio clip id is invalid".into(),
+        ));
+    }
+    Uuid::parse_str(&audio.media_id)
+        .map_err(|_| VideoServiceError::InvalidRequest("audio media_id is invalid".into()))?;
+    if audio.name.trim().is_empty()
+        || audio.name.chars().any(char::is_control)
+        || audio.name.chars().count() > 200
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "audio clip name is invalid".into(),
+        ));
+    }
+    if audio.source_duration_ms == 0
+        || audio.source_duration_ms > MAX_DURATION_MS
+        || audio.in_ms >= audio.out_ms
+        || audio.out_ms > audio.source_duration_ms
+        || audio.start_ms > MAX_DURATION_MS
+    {
+        return Err(VideoServiceError::InvalidRequest(
+            "audio clip timing is invalid".into(),
+        ));
+    }
+    if !audio.volume.is_finite() || !(0.0..=2.0).contains(&audio.volume) {
+        return Err(VideoServiceError::InvalidRequest(
+            "audio volume must be finite and between 0.0 and 2.0".into(),
+        ));
+    }
+    if audio.fade_in_ms > MAX_DURATION_MS || audio.fade_out_ms > MAX_DURATION_MS {
+        return Err(VideoServiceError::InvalidRequest(
+            "audio fade duration is invalid".into(),
         ));
     }
     Ok(())
@@ -1334,6 +2731,7 @@ fn apply_edit_to_project(
             let mut right = original;
             right.id = Uuid::new_v4().to_string();
             right.in_ms = cut;
+            right.transition_in = None;
             project.clips.insert(index + 1, right);
         }
         VideoEdit::Reorder { clip_id, to_index } => {
@@ -1366,6 +2764,159 @@ fn apply_edit_to_project(
             }
             project.zoom = scale;
         }
+        VideoEdit::SetEffects { clip_id, effects } => {
+            if !effects.brightness.is_finite()
+                || !effects.contrast.is_finite()
+                || !effects.saturation.is_finite()
+                || !effects.blur.is_finite()
+                || !effects.vignette.is_finite()
+                || !effects.sharpen.is_finite()
+            {
+                return Err(VideoServiceError::InvalidRequest(
+                    "effect parameters must be finite".into(),
+                ));
+            }
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            clip.effects = effects.clamped();
+        }
+        VideoEdit::SetTransition {
+            clip_id,
+            transition,
+        } => {
+            if let Some(t) = &transition {
+                validate_transition(t)?;
+            }
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            clip.transition_in = transition.filter(|t| t.kind != VideoTransitionKind::None);
+        }
+        VideoEdit::SetSpeed { clip_id, speed } => {
+            if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+                return Err(VideoServiceError::InvalidRequest(
+                    "speed must be finite and between 0.25 and 4.0".into(),
+                ));
+            }
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            clip.speed = speed;
+        }
+        VideoEdit::SetVolume { clip_id, volume } => {
+            if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
+                return Err(VideoServiceError::InvalidRequest(
+                    "volume must be finite and between 0.0 and 2.0".into(),
+                ));
+            }
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            clip.volume = volume;
+        }
+        VideoEdit::SetKenBurns { clip_id, motion } => {
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            clip.ken_burns = motion;
+        }
+        VideoEdit::SetClipDuration {
+            clip_id,
+            duration_ms,
+        } => {
+            if !(100..=MAX_DURATION_MS).contains(&duration_ms) {
+                return Err(VideoServiceError::InvalidRequest(
+                    "duration_ms must be between 100 and 7 days".into(),
+                ));
+            }
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            if !clip.is_image() {
+                return Err(VideoServiceError::InvalidRequest(
+                    "set_clip_duration is only supported for static image clips".into(),
+                ));
+            }
+            clip.source_duration_ms = duration_ms;
+            clip.in_ms = 0;
+            clip.out_ms = duration_ms;
+        }
+        VideoEdit::AddOverlay { mut overlay } => {
+            if project.overlays.len() >= MAX_OVERLAYS {
+                return Err(VideoServiceError::InvalidRequest(
+                    "project overlay limit reached".into(),
+                ));
+            }
+            if overlay.id.trim().is_empty() {
+                overlay.id = Uuid::new_v4().to_string();
+            }
+            validate_overlay(&overlay)?;
+            if project.overlays.iter().any(|item| item.id == overlay.id) {
+                return Err(VideoServiceError::InvalidRequest(
+                    "overlay id already exists".into(),
+                ));
+            }
+            project.overlays.push(overlay);
+        }
+        VideoEdit::UpdateOverlay { overlay } => {
+            validate_overlay(&overlay)?;
+            let slot = project
+                .overlays
+                .iter_mut()
+                .find(|item| item.id == overlay.id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            *slot = overlay;
+        }
+        VideoEdit::RemoveOverlay { overlay_id } => {
+            let index = project
+                .overlays
+                .iter()
+                .position(|item| item.id == overlay_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            project.overlays.remove(index);
+        }
+        VideoEdit::AddAudio { mut audio } => {
+            if project.audio_clips.len() >= MAX_AUDIO_CLIPS {
+                return Err(VideoServiceError::InvalidRequest(
+                    "project audio clip limit reached".into(),
+                ));
+            }
+            if audio.id.trim().is_empty() {
+                audio.id = Uuid::new_v4().to_string();
+            }
+            validate_audio_clip(&audio)?;
+            if project.audio_clips.iter().any(|item| item.id == audio.id) {
+                return Err(VideoServiceError::InvalidRequest(
+                    "audio clip id already exists".into(),
+                ));
+            }
+            project.audio_clips.push(audio);
+        }
+        VideoEdit::RemoveAudio { audio_id } => {
+            let index = project
+                .audio_clips
+                .iter()
+                .position(|item| item.id == audio_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            project.audio_clips.remove(index);
+        }
+        VideoEdit::SetCanvasSpec { spec } => {
+            validate_canvas_spec(&spec)?;
+            project.canvas = spec;
+        }
     }
     Ok(())
 }
@@ -1374,17 +2925,21 @@ fn load_asset(db: &Connection, asset_id: &str) -> Result<Option<MediaRecord>, Vi
     db.query_row(
         "SELECT id,stored_name,file_name,extension,media_type,byte_len,duration_ms,kind FROM video_assets WHERE id=?1",
         [asset_id],
-        |row| Ok(MediaRecord {
-            id: row.get(0)?,
-            stored_name: row.get(1)?,
-            file_name: row.get(2)?,
-            extension: row.get(3)?,
-            media_type: row.get(4)?,
-            byte_len: row.get::<_, i64>(5)?.max(0) as u64,
-            duration_ms: row.get::<_, Option<i64>>(6)?.map(|value| value.max(0) as u64),
-            kind: row.get(7)?,
-        }),
-    ).optional().map_err(VideoServiceError::from)
+        |row| {
+            Ok(MediaRecord {
+                id: row.get(0)?,
+                stored_name: row.get(1)?,
+                file_name: row.get(2)?,
+                extension: row.get(3)?,
+                media_type: row.get(4)?,
+                byte_len: row.get::<_, i64>(5)?.max(0) as u64,
+                duration_ms: row.get::<_, Option<i64>>(6)?.map(|value| value.max(0) as u64),
+                kind: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(VideoServiceError::from)
 }
 
 fn parse_probe(value: &Value) -> Result<MediaProbe, VideoServiceError> {
@@ -1408,6 +2963,33 @@ fn parse_probe(value: &Value) -> Result<MediaProbe, VideoServiceError> {
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| *n > 0)
         .ok_or(VideoServiceError::InvalidMedia)?;
+    let duration_ms = parse_format_duration_ms(value)?;
+    let has_audio = streams
+        .iter()
+        .any(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"));
+    Ok(MediaProbe {
+        duration_ms,
+        width,
+        height,
+        has_audio,
+    })
+}
+
+fn parse_audio_probe(value: &Value) -> Result<u64, VideoServiceError> {
+    let streams = value
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or(VideoServiceError::InvalidMedia)?;
+    let has_audio = streams
+        .iter()
+        .any(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"));
+    if !has_audio {
+        return Err(VideoServiceError::InvalidMedia);
+    }
+    parse_format_duration_ms(value)
+}
+
+fn parse_format_duration_ms(value: &Value) -> Result<u64, VideoServiceError> {
     let duration = value
         .get("format")
         .and_then(|format| format.get("duration"))
@@ -1420,16 +3002,7 @@ fn parse_probe(value: &Value) -> Result<MediaProbe, VideoServiceError> {
             seconds.is_finite() && *seconds > 0.0 && *seconds <= (MAX_DURATION_MS as f64 / 1000.0)
         })
         .ok_or(VideoServiceError::InvalidMedia)?;
-    let duration_ms = (duration * 1000.0).round() as u64;
-    let has_audio = streams
-        .iter()
-        .any(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"));
-    Ok(MediaProbe {
-        duration_ms,
-        width,
-        height,
-        has_audio,
-    })
+    Ok((duration * 1000.0).round().max(1.0) as u64)
 }
 
 fn output_dimensions(width: u32, height: u32) -> Result<(u32, u32), VideoServiceError> {
@@ -1443,32 +3016,565 @@ fn output_dimensions(width: u32, height: u32) -> Result<(u32, u32), VideoService
     Ok((scaled_width, scaled_height))
 }
 
+fn effective_transition(clip: &VideoClip) -> Option<(&'static str, u64)> {
+    let t = clip.transition_in.as_ref()?;
+    let name = t.kind.xfade_name()?;
+    if t.duration_ms == 0 {
+        return None;
+    }
+    Some((name, t.duration_ms.clamp(50, 5000)))
+}
+
+fn clip_uses_zoompan(clip: &VideoClip) -> bool {
+    clip.is_image() && clip.ken_burns != KenBurnsMotion::None
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineClipLayout {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub effective_duration_ms: u64,
+    pub effective_transition_ms: u64,
+    pub(crate) start_sec: f64,
+    pub(crate) eff_dur_sec: f64,
+    pub(crate) transition_sec: f64,
+    pub(crate) xfade_name: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineLayout {
+    pub clips: Vec<TimelineClipLayout>,
+    pub total_ms: u64,
+}
+
+fn clip_effective_duration_ms_f64(clip: &VideoClip) -> f64 {
+    let raw_ms = clip.out_ms.saturating_sub(clip.in_ms);
+    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
+        clip.speed.clamp(0.25, 4.0) as f64
+    } else {
+        1.0
+    };
+    ((raw_ms as f64) / speed).max(40.0)
+}
+
+/// 统一计算 V1 轨道每段的起止时间、入场有效转场时长与总时长，供预览抽帧、预览条、
+/// 进度估算与 FFmpeg `xfade`/`acrossfade` 滤镜图共享，杜绝多处系数打架与连续转场穿透。
+pub fn compute_timeline_layout(clips: &[VideoClip], fps: u32) -> TimelineLayout {
+    compute_timeline_layout_iter(clips.iter(), fps)
+}
+
+fn compute_timeline_layout_iter<'a>(
+    clips: impl IntoIterator<Item = &'a VideoClip>,
+    fps: u32,
+) -> TimelineLayout {
+    let fps = fps.clamp(10, 60);
+    let frame_margin_sec = 2.0 / fps as f64;
+    let mut items = Vec::new();
+    let mut acc_sec = 0.0_f64;
+    let mut prev_eff_dur_sec = 0.0_f64;
+    let mut prev_t_sec = 0.0_f64;
+
+    for (idx, clip) in clips.into_iter().enumerate() {
+        let eff_dur_ms_f = clip_effective_duration_ms_f64(clip);
+        let eff_dur_sec = eff_dur_ms_f / 1000.0;
+
+        let (xfade_name, t_sec) = if idx == 0 {
+            (None, 0.0)
+        } else if let Some((name, req_ms)) = effective_transition(clip) {
+            let requested_t = req_ms as f64 / 1000.0;
+            let prev_avail = (prev_eff_dur_sec - prev_t_sec).max(0.0);
+            let max_by_prev = (prev_avail * 0.45).min((prev_avail - frame_margin_sec).max(0.0));
+            let max_by_cur = (eff_dur_sec * 0.45).min((eff_dur_sec - frame_margin_sec).max(0.0));
+            let clamped = requested_t.min(max_by_prev).min(max_by_cur);
+            if clamped < 0.05 {
+                (None, 0.0)
+            } else {
+                (Some(name), clamped)
+            }
+        } else {
+            (None, 0.0)
+        };
+
+        let start_sec = (acc_sec - t_sec).max(0.0);
+        let end_sec = start_sec + eff_dur_sec;
+
+        items.push(TimelineClipLayout {
+            start_ms: (start_sec * 1000.0).round() as u64,
+            end_ms: (end_sec * 1000.0).round() as u64,
+            effective_duration_ms: eff_dur_ms_f.round() as u64,
+            effective_transition_ms: (t_sec * 1000.0).round() as u64,
+            start_sec,
+            eff_dur_sec,
+            transition_sec: t_sec,
+            xfade_name,
+        });
+
+        acc_sec = end_sec;
+        prev_eff_dur_sec = eff_dur_sec;
+        prev_t_sec = t_sec;
+    }
+
+    let total_ms = if items.is_empty() {
+        0
+    } else {
+        (acc_sec * 1000.0).round().max(1.0) as u64
+    };
+
+    TimelineLayout {
+        clips: items,
+        total_ms,
+    }
+}
+
+fn locate_clip_at_timeline_ms(clips: &[VideoClip], fps: u32, at_ms: u64) -> (&VideoClip, u64) {
+    let layout = compute_timeline_layout(clips, fps);
+    for (idx, slot) in layout.clips.iter().enumerate() {
+        let clip = &clips[idx];
+        if at_ms < slot.end_ms || idx + 1 == clips.len() {
+            let local_ms = at_ms
+                .saturating_sub(slot.start_ms)
+                .min(slot.effective_duration_ms);
+            let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
+                clip.speed.clamp(0.25, 4.0) as f64
+            } else {
+                1.0
+            };
+            let src_delta = ((local_ms as f64) * speed).round() as u64;
+            let max_src = clip.out_ms.saturating_sub(1).max(clip.in_ms);
+            let src_offset = clip.in_ms.saturating_add(src_delta).min(max_src);
+            return (clip, src_offset);
+        }
+    }
+    let first = &clips[0];
+    (first, first.in_ms)
+}
+
+fn estimate_timeline_duration_ms(sources: &[(VideoClip, PathBuf, MediaProbe)], fps: u32) -> u64 {
+    compute_timeline_layout_iter(sources.iter().map(|(clip, _, _)| clip), fps)
+        .total_ms
+        .max(1)
+}
+
+fn compile_atempo_chain(speed: f32) -> Vec<String> {
+    let mut rem = speed.clamp(0.25, 4.0) as f64;
+    let mut parts = Vec::new();
+    while rem > 2.0 + 1e-4 {
+        parts.push("atempo=2.0000".to_owned());
+        rem /= 2.0;
+    }
+    while rem < 0.5 - 1e-4 {
+        parts.push("atempo=0.5000".to_owned());
+        rem /= 0.5;
+    }
+    if (rem - 1.0).abs() > 1e-3 {
+        parts.push(format!("atempo={rem:.4}"));
+    }
+    parts
+}
+
+/// Compiles validated numeric `VideoEffect` parameters into FFmpeg video filters.
+/// Only static filter names and formatted finite numbers are ever emitted.
+fn compile_video_effect_filters(effects: &VideoEffect) -> Vec<String> {
+    let e = effects.clamped();
+    let mut out = Vec::new();
+
+    match e.preset {
+        VideoFilterPreset::None => {}
+        VideoFilterPreset::Moonlight => {
+            out.push("colorbalance=rs=-0.06:gs=-0.02:bs=0.14:rm=-0.05:gm=0.01:bm=0.10:rh=-0.02:gh=0.02:bh=0.12".to_owned());
+            out.push("eq=contrast=1.080:saturation=0.920".to_owned());
+        }
+        VideoFilterPreset::Cinematic => {
+            out.push("colorbalance=rs=-0.05:gs=0.01:bs=0.08:rh=0.10:gh=0.03:bh=-0.06".to_owned());
+            out.push("eq=contrast=1.140:saturation=1.080".to_owned());
+        }
+        VideoFilterPreset::Vintage => {
+            out.push("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131".to_owned());
+            out.push("eq=brightness=0.020:contrast=0.950:saturation=0.820".to_owned());
+        }
+        VideoFilterPreset::Cyber => {
+            out.push("colorbalance=rs=0.08:gs=-0.05:bs=0.16:rh=0.12:gh=-0.04:bh=0.18".to_owned());
+            out.push("eq=contrast=1.180:saturation=1.450".to_owned());
+        }
+        VideoFilterPreset::Bw => {
+            out.push("hue=s=0".to_owned());
+            out.push("eq=contrast=1.200".to_owned());
+        }
+    }
+
+    if e.brightness.abs() >= 0.005
+        || (e.contrast - 1.0).abs() >= 0.005
+        || (e.saturation - 1.0).abs() >= 0.005
+    {
+        out.push(format!(
+            "eq=brightness={:.3}:contrast={:.3}:saturation={:.3}",
+            e.brightness, e.contrast, e.saturation
+        ));
+    }
+    if e.blur >= 0.05 {
+        out.push(format!("gblur=sigma={:.2}", e.blur));
+    }
+    if e.sharpen >= 0.01 {
+        out.push(format!("unsharp=5:5:{:.2}:5:5:0.0", e.sharpen));
+    }
+    if e.vignette >= 0.01 {
+        let angle = 0.25 + e.vignette * 1.15;
+        out.push(format!("vignette=angle={angle:.3}"));
+    }
+    if e.flip_h {
+        out.push("hflip".to_owned());
+    }
+    if e.flip_v {
+        out.push("vflip".to_owned());
+    }
+    out
+}
+
+/// Validates `#RRGGBB` or `#RRGGBBAA` hex color strings and converts them to FFmpeg `0xRRGGBB[@alpha]` form.
+fn parse_hex_color_ffmpeg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => Some(format!("0x{}", hex.to_ascii_uppercase())),
+        8 => {
+            let rgb = hex[..6].to_ascii_uppercase();
+            let alpha_byte = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            let alpha = (alpha_byte as f64) / 255.0;
+            Some(format!("0x{rgb}@{alpha:.2}"))
+        }
+        _ => None,
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Escapes a filesystem path for safe embedding inside single-quoted FFmpeg filter options
+/// (`fontfile='...'` / `textfile='...'`), accounting for FFmpeg's two-level filtergraph parser.
+fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    let normalized = strip_verbatim_prefix(path).replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len() + 8);
+    for ch in normalized.chars() {
+        match ch {
+            ':' => out.push_str(r"\:"),
+            '\'' => out.push_str(r"'\\\''"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn resolve_cjk_font_path() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ];
+    for candidate in candidates {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn compile_overlay_drawtext(spec: &OverlayRenderSpec, font_path: Option<&Path>) -> String {
+    let ov = &spec.overlay;
+    let start = ov.start_ms as f64 / 1000.0;
+    let end = ov.end_ms as f64 / 1000.0;
+    let xr = ov.x_ratio.clamp(0.05, 0.95);
+    let yr = ov.y_ratio.clamp(0.05, 0.95);
+    let font_size = ov.font_size.clamp(12, 200);
+    let color = parse_hex_color_ffmpeg(&ov.color).unwrap_or_else(|| "0xF4F2FF".to_owned());
+    let custom_bg = ov
+        .bg_color
+        .as_deref()
+        .and_then(parse_hex_color_ffmpeg);
+
+    let mut parts = Vec::new();
+    if let Some(font) = font_path {
+        parts.push(format!("fontfile='{}'", escape_ffmpeg_filter_path(font)));
+    }
+    parts.push(format!(
+        "textfile='{}'",
+        escape_ffmpeg_filter_path(&spec.text_file)
+    ));
+    parts.push(format!("fontsize={font_size}"));
+    parts.push(format!("fontcolor={color}"));
+    parts.push(format!("x='(w*{xr:.4}-text_w/2)'"));
+
+    match ov.style.as_str() {
+        "title" => {
+            parts.push(format!("y='(h*{yr:.4}-text_h/2)'"));
+            parts.push("borderw=3:bordercolor=0x090C1C@0.85".to_owned());
+            parts.push("shadowx=0:shadowy=4:shadowcolor=0x000000@0.65".to_owned());
+            if let Some(bg) = custom_bg {
+                parts.push(format!("box=1:boxcolor={bg}:boxborderw=14"));
+            }
+        }
+        "badge" => {
+            parts.push(format!("y='(h*{yr:.4}-text_h/2)'"));
+            let bg = custom_bg.unwrap_or_else(|| "0x635BFF@0.85".to_owned());
+            parts.push(format!("box=1:boxcolor={bg}:boxborderw=14"));
+            parts.push("shadowx=0:shadowy=2:shadowcolor=0x000000@0.45".to_owned());
+        }
+        "kinetic" => {
+            parts.push(format!(
+                "y='(h*{yr:.4}-text_h/2)+24*max(0,1-(t-{start:.3})/0.25)'"
+            ));
+            parts.push(format!(
+                "alpha='if(lt(t-{start:.3},0.22),(t-{start:.3})/0.22,1)'"
+            ));
+            parts.push("borderw=2:bordercolor=0x090C1C@0.80".to_owned());
+            parts.push("shadowx=0:shadowy=3:shadowcolor=0x000000@0.60".to_owned());
+            if let Some(bg) = custom_bg {
+                parts.push(format!("box=1:boxcolor={bg}:boxborderw=12"));
+            }
+        }
+        _ => {
+            // "subtitle" default
+            parts.push(format!("y='(h*{yr:.4}-text_h/2)'"));
+            let bg = custom_bg.unwrap_or_else(|| "0x090C1C@0.62".to_owned());
+            parts.push(format!("box=1:boxcolor={bg}:boxborderw=12"));
+            parts.push("shadowx=0:shadowy=2:shadowcolor=0x000000@0.55".to_owned());
+        }
+    }
+
+    parts.push(format!("enable='between(t,{start:.3},{end:.3})'"));
+    format!("drawtext={}", parts.join(":"))
+}
+
+#[allow(dead_code)]
 fn build_filter_graph(
     sources: &[(VideoClip, PathBuf, MediaProbe)],
     width: u32,
     height: u32,
 ) -> String {
+    build_multitrack_filter_graph(sources, &[], &[], width, height, 30, None)
+}
+
+fn build_multitrack_filter_graph(
+    sources: &[(VideoClip, PathBuf, MediaProbe)],
+    overlays: &[OverlayRenderSpec],
+    audio_sources: &[(VideoAudioClip, PathBuf)],
+    width: u32,
+    height: u32,
+    fps: u32,
+    font_path: Option<&Path>,
+) -> String {
     let mut filters = Vec::new();
-    let mut concat = Vec::new();
+    let fps = fps.clamp(10, 60);
+    let layout = compute_timeline_layout_iter(sources.iter().map(|(clip, _, _)| clip), fps);
+
+    // 1. Per-clip video & audio conditioning
     for (index, (clip, _, probe)) in sources.iter().enumerate() {
         let start = clip.in_ms as f64 / 1000.0;
         let end = clip.out_ms as f64 / 1000.0;
-        let duration = (clip.out_ms - clip.in_ms) as f64 / 1000.0;
-        filters.push(format!("[{index}:v:0]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v{index}]"));
-        if probe.has_audio {
-            filters.push(format!("[{index}:a:0]atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"));
+        let eff_dur = layout.clips[index].eff_dur_sec;
+        let speed = clip.speed.clamp(0.25, 4.0);
+        let volume = clip.volume.clamp(0.0, 2.0);
+
+        let mut v_chain = Vec::new();
+        if clip.is_image() {
+            if clip_uses_zoompan(clip) {
+                let frames = ((eff_dur * fps as f64).round() as u64).max(1);
+                let denom = frames.saturating_sub(1).max(1);
+                let w2 = ((width.saturating_mul(2)).min(MAX_DIMENSION)) & !1;
+                let h2 = ((height.saturating_mul(2)).min(MAX_DIMENSION)) & !1;
+                v_chain.push(format!(
+                    "scale={w2}:{h2}:force_original_aspect_ratio=decrease,pad={w2}:{h2}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+                ));
+                let zp = match clip.ken_burns {
+                    KenBurnsMotion::ZoomIn => format!(
+                        "zoompan=z='1+0.18*on/{denom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
+                    ),
+                    KenBurnsMotion::ZoomOut => format!(
+                        "zoompan=z='1.18-0.18*on/{denom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
+                    ),
+                    KenBurnsMotion::PanLeft => format!(
+                        "zoompan=z='1.15':x='(iw-iw/zoom)*(1-on/{denom})':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
+                    ),
+                    KenBurnsMotion::PanRight => format!(
+                        "zoompan=z='1.15':x='(iw-iw/zoom)*(on/{denom})':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
+                    ),
+                    KenBurnsMotion::None => unreachable!(),
+                };
+                v_chain.push(zp);
+                v_chain.push(format!("trim=duration={eff_dur:.3},setpts=PTS-STARTPTS"));
+            } else {
+                v_chain.push(format!(
+                    "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},trim=duration={eff_dur:.3},setpts=PTS-STARTPTS"
+                ));
+            }
         } else {
-            filters.push(format!(
-                "anullsrc=channel_layout=stereo:sample_rate=48000:d={duration:.3}[a{index}]"
+            v_chain.push(format!("trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS"));
+            if (speed - 1.0).abs() > 0.001 {
+                v_chain.push(format!("setpts=PTS/{speed:.4}"));
+            }
+            v_chain.push(format!(
+                "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps}"
             ));
         }
-        concat.push(format!("[v{index}][a{index}]"));
+
+        v_chain.extend(compile_video_effect_filters(&clip.effects));
+        v_chain.push(format!("format=yuv420p,settb=1/{fps}"));
+        filters.push(format!("[{index}:v:0]{}[v{index}]", v_chain.join(",")));
+
+        if !clip.is_image() && probe.has_audio {
+            let mut a_chain = vec![format!(
+                "atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS"
+            )];
+            if (speed - 1.0).abs() > 0.001 {
+                a_chain.extend(compile_atempo_chain(speed));
+            }
+            if (volume - 1.0).abs() > 0.005 {
+                a_chain.push(format!("volume={volume:.3}"));
+            }
+            a_chain.push("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo".to_owned());
+            a_chain.push(format!(
+                "apad=whole_dur={eff_dur:.3},atrim=0:{eff_dur:.3},asetpts=PTS-STARTPTS"
+            ));
+            filters.push(format!("[{index}:a:0]{}[a{index}]", a_chain.join(",")));
+        } else {
+            let silent_dur = eff_dur.max(0.04);
+            filters.push(format!(
+                "anullsrc=channel_layout=stereo:sample_rate=48000:d={silent_dur:.3},aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
+            ));
+        }
     }
-    filters.push(format!(
-        "{}concat=n={}:v=1:a=1[vout][aout]",
-        concat.join(""),
-        sources.len()
-    ));
+
+    // 2. Stitch main V1/A0 timeline (xfade + acrossfade when transitions exist, otherwise fast concat)
+    let v_base_label = if overlays.is_empty() { "vout" } else { "vbase" };
+    let a_base_label = if audio_sources.is_empty() { "aout" } else { "abase" };
+
+    let has_transitions = sources.len() >= 2
+        && layout
+            .clips
+            .iter()
+            .skip(1)
+            .any(|slot| slot.xfade_name.is_some() && slot.transition_sec >= 0.05);
+
+    if !has_transitions {
+        let mut concat = Vec::with_capacity(sources.len());
+        for index in 0..sources.len() {
+            concat.push(format!("[v{index}][a{index}]"));
+        }
+        filters.push(format!(
+            "{}concat=n={}:v=1:a=1[{v_base_label}][{a_base_label}]",
+            concat.join(""),
+            sources.len()
+        ));
+    } else {
+        let mut cur_v = "v0".to_owned();
+        let mut cur_a = "a0".to_owned();
+
+        for idx in 1..sources.len() {
+            let is_last = idx + 1 == sources.len();
+            let out_v = if is_last {
+                v_base_label.to_owned()
+            } else {
+                format!("vx{idx}")
+            };
+            let out_a = if is_last {
+                a_base_label.to_owned()
+            } else {
+                format!("ax{idx}")
+            };
+            let slot = &layout.clips[idx];
+
+            if let Some(xfade_name) = slot.xfade_name.filter(|_| slot.transition_sec >= 0.05) {
+                let t_sec = slot.transition_sec;
+                let offset = slot.start_sec;
+                filters.push(format!(
+                    "[{cur_v}][v{idx}]xfade=transition={xfade_name}:duration={t_sec:.3}:offset={offset:.3},settb=1/{fps}[{out_v}]"
+                ));
+                filters.push(format!(
+                    "[{cur_a}][a{idx}]acrossfade=d={t_sec:.3}:c1=tri:c2=tri[{out_a}]"
+                ));
+            } else {
+                filters.push(format!(
+                    "[{cur_v}][v{idx}]concat=n=2:v=1:a=0,settb=1/{fps}[{out_v}]"
+                ));
+                filters.push(format!("[{cur_a}][a{idx}]concat=n=2:v=0:a=1[{out_a}]"));
+            }
+            cur_v = out_v;
+            cur_a = out_a;
+        }
+    }
+
+    // 3. T1 subtitle & title overlay chain (via controlled UTF-8 textfile)
+    if !overlays.is_empty() {
+        let mut cur_v = "vbase".to_owned();
+        for (idx, spec) in overlays.iter().enumerate() {
+            let next_v = if idx + 1 == overlays.len() {
+                "vout".to_owned()
+            } else {
+                format!("vt{idx}")
+            };
+            let dt = compile_overlay_drawtext(spec, font_path);
+            filters.push(format!("[{cur_v}]{dt}[{next_v}]"));
+            cur_v = next_v;
+        }
+    }
+
+    // 4. A1 BGM / voiceover audio track mixing
+    if !audio_sources.is_empty() {
+        let mut mix_inputs = vec!["[abase]".to_owned()];
+        for (k, (audio, _)) in audio_sources.iter().enumerate() {
+            let input_idx = sources.len() + k;
+            let a_start = audio.in_ms as f64 / 1000.0;
+            let a_end = audio.out_ms as f64 / 1000.0;
+            let a_dur = (audio.out_ms.saturating_sub(audio.in_ms)) as f64 / 1000.0;
+            let vol = audio.volume.clamp(0.0, 2.0);
+
+            let mut chain = vec![
+                format!("atrim=start={a_start:.3}:end={a_end:.3}"),
+                "asetpts=PTS-STARTPTS".to_owned(),
+                "aresample=48000".to_owned(),
+                "aformat=sample_fmts=fltp:channel_layouts=stereo".to_owned(),
+            ];
+            if (vol - 1.0).abs() > 0.005 {
+                chain.push(format!("volume={vol:.3}"));
+            }
+            if audio.fade_in_ms > 0 && a_dur > 0.02 {
+                let fi = (audio.fade_in_ms as f64 / 1000.0).min(a_dur);
+                chain.push(format!("afade=t=in:st=0:d={fi:.3}"));
+            }
+            if audio.fade_out_ms > 0 && a_dur > 0.02 {
+                let fo = (audio.fade_out_ms as f64 / 1000.0).min(a_dur);
+                let fo_st = (a_dur - fo).max(0.0);
+                chain.push(format!("afade=t=out:st={fo_st:.3}:d={fo:.3}"));
+            }
+            if audio.start_ms > 0 {
+                chain.push(format!("adelay={0}|{0}", audio.start_ms));
+            }
+            filters.push(format!("[{input_idx}:a:0]{}[bgm{k}]", chain.join(",")));
+            mix_inputs.push(format!("[bgm{k}]"));
+        }
+        filters.push(format!(
+            "{}amix=inputs={}:duration=first:dropout_transition=2:normalize=0[aout]",
+            mix_inputs.join(""),
+            mix_inputs.len()
+        ));
+    }
+
     filters.join(";")
 }
 
@@ -1487,16 +3593,173 @@ fn read_limited<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
     captured
 }
 
+fn format_tool_failure(status: ExitStatus, stderr: &[u8]) -> VideoServiceError {
+    let code = status.code().unwrap_or(-1);
+    let tail_slice = if stderr.len() > STDERR_TAIL_BYTES {
+        &stderr[stderr.len() - STDERR_TAIL_BYTES..]
+    } else {
+        stderr
+    };
+    let tail = String::from_utf8_lossy(tail_slice)
+        .trim()
+        .replace(['\r', '\n'], " ");
+    if tail.is_empty() {
+        VideoServiceError::ToolFailed(format!("exit code {code}"))
+    } else {
+        VideoServiceError::ToolFailed(format!("exit code {code}: {tail}"))
+    }
+}
+
+fn ken_burns_slug(motion: KenBurnsMotion) -> &'static str {
+    match motion {
+        KenBurnsMotion::None => "none",
+        KenBurnsMotion::ZoomIn => "zoom-in",
+        KenBurnsMotion::ZoomOut => "zoom-out",
+        KenBurnsMotion::PanLeft => "pan-left",
+        KenBurnsMotion::PanRight => "pan-right",
+    }
+}
+
+/// Splits a concatenated MJPEG `image2pipe` byte stream into individual complete JPEG frames
+/// bounded by SOI (`0xFF 0xD8`) and EOI (`0xFF 0xD9`), skipping length-prefixed marker segments
+/// (e.g. EXIF/APP1 thumbnails) so embedded thumbnails cannot prematurely terminate a frame.
+pub(crate) fn split_mjpeg_frames(stream: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let len = stream.len();
+    let mut i = 0;
+
+    while i + 1 < len {
+        if stream[i] != 0xFF || stream[i + 1] != 0xD8 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut pos = start + 2;
+        let mut frame_end: Option<usize> = None;
+        let mut in_entropy_scan = false;
+        let mut fallback_raw_scan = false;
+
+        while pos + 1 < len {
+            if in_entropy_scan {
+                if stream[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                let mut m = pos + 1;
+                while m < len && stream[m] == 0xFF {
+                    m += 1;
+                }
+                if m >= len {
+                    break;
+                }
+                let marker = stream[m];
+                match marker {
+                    0x00 | 0xD0..=0xD7 => {
+                        pos = m + 1;
+                    }
+                    0xD9 => {
+                        frame_end = Some(m + 1);
+                        break;
+                    }
+                    _ => {
+                        in_entropy_scan = false;
+                        pos = m - 1;
+                    }
+                }
+                continue;
+            }
+
+            if stream[pos] != 0xFF {
+                fallback_raw_scan = true;
+                break;
+            }
+            let mut m = pos + 1;
+            while m < len && stream[m] == 0xFF {
+                m += 1;
+            }
+            if m >= len {
+                break;
+            }
+            let marker = stream[m];
+            match marker {
+                0xD9 => {
+                    frame_end = Some(m + 1);
+                    break;
+                }
+                0xD8 => {
+                    i = m - 1;
+                    frame_end = None;
+                    fallback_raw_scan = false;
+                    break;
+                }
+                0x00 | 0x01 | 0xD0..=0xD7 => {
+                    pos = m + 1;
+                }
+                0xDA => {
+                    if m + 2 >= len {
+                        break;
+                    }
+                    let seg_len = u16::from_be_bytes([stream[m + 1], stream[m + 2]]) as usize;
+                    if seg_len < 2 || m + 1 + seg_len > len {
+                        fallback_raw_scan = true;
+                        break;
+                    }
+                    pos = m + 1 + seg_len;
+                    in_entropy_scan = true;
+                }
+                _ => {
+                    if m + 2 >= len {
+                        break;
+                    }
+                    let seg_len = u16::from_be_bytes([stream[m + 1], stream[m + 2]]) as usize;
+                    if seg_len < 2 || m + 1 + seg_len > len {
+                        fallback_raw_scan = true;
+                        break;
+                    }
+                    pos = m + 1 + seg_len;
+                }
+            }
+        }
+
+        if fallback_raw_scan {
+            let mut scan = start + 2;
+            while scan + 1 < len {
+                if stream[scan] == 0xFF && stream[scan + 1] == 0xD9 {
+                    frame_end = Some(scan + 2);
+                    break;
+                }
+                scan += 1;
+            }
+        }
+
+        if let Some(end) = frame_end {
+            frames.push(&stream[start..end]);
+            i = end;
+        } else if i == start {
+            break;
+        }
+    }
+
+    frames
+}
+
 fn run_tool(
     program: &Path,
     args: &[OsString],
     timeout_ms: u64,
 ) -> Result<ProgramOutput, VideoServiceError> {
-    let output = run_program(program, args, timeout_ms)?;
+    run_tool_with_limit(program, args, timeout_ms, OUTPUT_CAPTURE_LIMIT)
+}
+
+fn run_tool_with_limit(
+    program: &Path,
+    args: &[OsString],
+    timeout_ms: u64,
+    stdout_limit: usize,
+) -> Result<ProgramOutput, VideoServiceError> {
+    let output = run_process_with_limit(program, args, timeout_ms, stdout_limit)?;
     if !output.status.success() {
-        return Err(VideoServiceError::ToolFailed(
-            output.status.code().unwrap_or(-1),
-        ));
+        return Err(format_tool_failure(output.status, &output.stderr));
     }
     Ok(output)
 }
@@ -1514,12 +3777,22 @@ fn run_process(
     args: &[OsString],
     timeout_ms: u64,
 ) -> Result<ProgramOutput, VideoServiceError> {
+    run_process_with_limit(program, args, timeout_ms, OUTPUT_CAPTURE_LIMIT)
+}
+
+fn run_process_with_limit(
+    program: &Path,
+    args: &[OsString],
+    timeout_ms: u64,
+    stdout_limit: usize,
+) -> Result<ProgramOutput, VideoServiceError> {
     let mut command = Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_no_window(&mut command);
     let mut child: Child = command.spawn().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             VideoServiceError::ToolUnavailable
@@ -1535,7 +3808,7 @@ fn run_process(
         .stderr
         .take()
         .ok_or(VideoServiceError::ToolUnavailable)?;
-    let stdout_reader = thread::spawn(move || read_limited(stdout, OUTPUT_CAPTURE_LIMIT));
+    let stdout_reader = thread::spawn(move || read_limited(stdout, stdout_limit));
     let stderr_reader = thread::spawn(move || read_limited(stderr, OUTPUT_CAPTURE_LIMIT));
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
@@ -1559,8 +3832,102 @@ fn run_process(
         }
     };
     let stdout = stdout_reader.join().unwrap_or_default();
-    let _stderr = stderr_reader.join().unwrap_or_default();
-    Ok(ProgramOutput { status, stdout })
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(ProgramOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_ffmpeg_with_progress(
+    program: &Path,
+    args: &[OsString],
+    timeout_ms: u64,
+    total_duration_ms: u64,
+    mut on_progress: impl FnMut(u8),
+) -> Result<(), VideoServiceError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut command);
+    let mut child: Child = command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            VideoServiceError::ToolUnavailable
+        } else {
+            VideoServiceError::Io(error)
+        }
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(VideoServiceError::ToolUnavailable)?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or(VideoServiceError::ToolUnavailable)?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    let total_us = (total_duration_ms.max(1) as f64) * 1000.0;
+    let stdout_reader = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(raw) = line
+                .strip_prefix("out_time_us=")
+                .or_else(|| line.strip_prefix("out_time_ms="))
+            {
+                if let Ok(us) = raw.trim().parse::<i64>() {
+                    if us >= 0 {
+                        let ratio = (us as f64 / total_us).clamp(0.0, 1.0);
+                        let pct = (5.0 + ratio * 90.0).round().clamp(5.0, 95.0) as u8;
+                        let _ = tx.send(pct);
+                    }
+                }
+            }
+        }
+    });
+    let stderr_reader = thread::spawn(move || read_limited(stderr, OUTPUT_CAPTURE_LIMIT));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+    let status = loop {
+        while let Ok(pct) = rx.try_recv() {
+            on_progress(pct);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                if let Ok(pct) = rx.recv_timeout(Duration::from_millis(60)) {
+                    on_progress(pct);
+                }
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(VideoServiceError::ToolTimeout);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(VideoServiceError::Io(error));
+            }
+        }
+    };
+    let _ = stdout_reader.join();
+    while let Ok(pct) = rx.try_recv() {
+        on_progress(pct);
+    }
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format_tool_failure(status, &stderr_bytes));
+    }
+    Ok(())
 }
 
 fn valid_video_thumbnail(bytes: &[u8]) -> bool {
@@ -1581,30 +3948,44 @@ fn valid_video_thumbnail(bytes: &[u8]) -> bool {
 }
 
 fn to_api_error(error: &VideoServiceError) -> ApiError {
-    let (code, retryable, message) = match error {
+    let (code, retryable, message): (ApiErrorCode, bool, String) = match error {
         VideoServiceError::ToolUnavailable => (
             ApiErrorCode::UnsupportedCapability,
             false,
-            "FFmpeg or ffprobe is unavailable",
+            "FFmpeg or ffprobe is unavailable".into(),
         ),
-        VideoServiceError::ToolTimeout => {
-            (ApiErrorCode::UpstreamError, true, "FFmpeg export timed out")
-        }
-        VideoServiceError::ToolFailed(_) | VideoServiceError::EmptyOutput => (
+        VideoServiceError::ToolTimeout => (
             ApiErrorCode::UpstreamError,
             true,
-            "FFmpeg could not export this project; verify codecs and available disk space",
+            "FFmpeg export timed out".into(),
+        ),
+        VideoServiceError::ToolFailed(detail) => (
+            ApiErrorCode::UpstreamError,
+            true,
+            format!("FFmpeg export failed ({detail})"),
+        ),
+        VideoServiceError::EmptyOutput => (
+            ApiErrorCode::UpstreamError,
+            true,
+            "FFmpeg could not export this project; verify codecs and available disk space".into(),
         ),
         VideoServiceError::InvalidMedia => (
             ApiErrorCode::InvalidRequest,
             false,
-            "A project media file is missing or unreadable",
+            "A project media file is missing or unreadable".into(),
         ),
-        _ => (ApiErrorCode::InternalError, false, "Video export failed"),
+        VideoServiceError::InvalidRequest(reason) => {
+            (ApiErrorCode::InvalidRequest, false, reason.clone())
+        }
+        _ => (
+            ApiErrorCode::InternalError,
+            false,
+            "Video export failed".into(),
+        ),
     };
     ApiError {
         code,
-        message: message.into(),
+        message,
         retryable,
     }
 }
@@ -1612,21 +3993,35 @@ fn to_api_error(error: &VideoServiceError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Rgba, RgbaImage};
     use std::io::Cursor;
+
+    fn make_clip(name: &str, duration_ms: u64) -> VideoClip {
+        VideoClip {
+            id: Uuid::new_v4().to_string(),
+            media_id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            source_duration_ms: duration_ms,
+            in_ms: 0,
+            out_ms: duration_ms,
+            kind: "video".into(),
+            speed: 1.0,
+            volume: 1.0,
+            effects: VideoEffect::default(),
+            transition_in: None,
+            ken_burns: KenBurnsMotion::None,
+        }
+    }
 
     fn synthetic_project() -> VideoProject {
         VideoProject {
             id: Uuid::new_v4().to_string(),
             name: "synthetic project".into(),
             zoom: 60.0,
-            clips: vec![VideoClip {
-                id: Uuid::new_v4().to_string(),
-                media_id: Uuid::new_v4().to_string(),
-                name: "fixture.mp4".into(),
-                source_duration_ms: 10_000,
-                in_ms: 0,
-                out_ms: 10_000,
-            }],
+            clips: vec![make_clip("fixture.mp4", 10_000)],
+            overlays: Vec::new(),
+            audio_clips: Vec::new(),
+            canvas: VideoCanvasSpec::default(),
             updated_at: Utc::now().to_rfc3339(),
         }
     }
@@ -1638,7 +4033,7 @@ mod tests {
             VideoConfig {
                 ffmpeg_program: None,
                 ffprobe_program: None,
-                max_media_bytes: 1024,
+                max_media_bytes: 1024 * 1024,
                 command_timeout_ms: 1000,
             },
         )
@@ -1718,8 +4113,815 @@ mod tests {
         let project = service.create_project("draft").unwrap();
         assert_eq!(service.get_project(&project.id).unwrap().name, "draft");
         assert_eq!(service.list_projects().unwrap().len(), 1);
+        assert!(service.delete_project(&project.id).unwrap());
+        assert!(!service.delete_project(&project.id).unwrap());
+        assert!(service.list_projects().unwrap().is_empty());
         drop(service);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v1_legacy_project_json_deserializes_with_safe_defaults() {
+        let clip_id = Uuid::new_v4().to_string();
+        let media_id = Uuid::new_v4().to_string();
+        let legacy_json = format!(
+            r#"{{"v":1,"zoom":75.0,"clips":[{{"id":"{clip_id}","mediaId":"{media_id}","name":"old.mp4","sourceDurationMs":6000,"inMs":500,"outMs":5500}}]}}"#
+        );
+        let project = decode_project(
+            &Uuid::new_v4().to_string(),
+            "legacy",
+            &legacy_json,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(project.clips.len(), 1);
+        assert_eq!(project.clips[0].kind, "video");
+        assert_eq!(project.clips[0].speed, 1.0);
+        assert_eq!(project.clips[0].volume, 1.0);
+        assert_eq!(project.clips[0].effects, VideoEffect::default());
+        assert!(project.clips[0].transition_in.is_none());
+        assert_eq!(project.clips[0].ken_burns, KenBurnsMotion::None);
+        assert!(project.overlays.is_empty());
+        assert!(project.audio_clips.is_empty());
+        assert_eq!(project.canvas, VideoCanvasSpec::default());
+    }
+
+    #[test]
+    fn new_video_edits_update_fx_transitions_overlays_audio_and_canvas() {
+        let mut project = synthetic_project();
+        let clip_id = project.clips[0].id.clone();
+
+        // SetEffects clamps extreme values
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetEffects {
+                clip_id: clip_id.clone(),
+                effects: VideoEffect {
+                    preset: VideoFilterPreset::Moonlight,
+                    brightness: 2.0,
+                    contrast: 1.5,
+                    saturation: 1.2,
+                    blur: 3.0,
+                    vignette: 0.4,
+                    sharpen: 0.8,
+                    flip_h: true,
+                    flip_v: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(project.clips[0].effects.preset, VideoFilterPreset::Moonlight);
+        assert_eq!(project.clips[0].effects.brightness, 1.0);
+
+        // SetTransition / SetSpeed / SetVolume / SetKenBurns
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetTransition {
+                clip_id: clip_id.clone(),
+                transition: Some(VideoTransition {
+                    kind: VideoTransitionKind::Dissolve,
+                    duration_ms: 600,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            project.clips[0].transition_in.as_ref().unwrap().kind,
+            VideoTransitionKind::Dissolve
+        );
+
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetSpeed {
+                clip_id: clip_id.clone(),
+                speed: 2.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(project.clips[0].effective_duration_ms(), 5000);
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::SetSpeed {
+                    clip_id: clip_id.clone(),
+                    speed: 9.0,
+                }
+            )
+            .is_err()
+        );
+
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetVolume {
+                clip_id: clip_id.clone(),
+                volume: 0.75,
+            },
+        )
+        .unwrap();
+        assert!((project.clips[0].volume - 0.75).abs() < 1e-6);
+
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetKenBurns {
+                clip_id: clip_id.clone(),
+                motion: KenBurnsMotion::ZoomIn,
+            },
+        )
+        .unwrap();
+        assert_eq!(project.clips[0].ken_burns, KenBurnsMotion::ZoomIn);
+
+        // SetClipDuration rejects non-image clip, succeeds on image clip
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::SetClipDuration {
+                    clip_id: clip_id.clone(),
+                    duration_ms: 3500,
+                }
+            )
+            .is_err()
+        );
+        project.clips[0].kind = "image".into();
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetClipDuration {
+                clip_id: clip_id.clone(),
+                duration_ms: 3500,
+            },
+        )
+        .unwrap();
+        assert_eq!(project.clips[0].out_ms, 3500);
+        assert_eq!(project.clips[0].source_duration_ms, 3500);
+
+        // Overlays add / update / reject invalid color / remove
+        let ov_id = Uuid::new_v4().to_string();
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::AddOverlay {
+                overlay: VideoTextOverlay {
+                    id: ov_id.clone(),
+                    text: "月影清辉".into(),
+                    start_ms: 500,
+                    end_ms: 2500,
+                    x_ratio: 0.5,
+                    y_ratio: 0.84,
+                    font_size: 48,
+                    color: "#F4F2FF".into(),
+                    bg_color: Some("#090C1C99".into()),
+                    style: "subtitle".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(project.overlays.len(), 1);
+
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::UpdateOverlay {
+                overlay: VideoTextOverlay {
+                    id: ov_id.clone(),
+                    text: "星河入墨".into(),
+                    start_ms: 600,
+                    end_ms: 3000,
+                    x_ratio: 0.5,
+                    y_ratio: 0.5,
+                    font_size: 64,
+                    color: "#FFFFFF".into(),
+                    bg_color: None,
+                    style: "kinetic".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(project.overlays[0].text, "星河入墨");
+
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::AddOverlay {
+                    overlay: VideoTextOverlay {
+                        id: "bad-color".into(),
+                        text: "hack".into(),
+                        start_ms: 0,
+                        end_ms: 1000,
+                        x_ratio: 0.5,
+                        y_ratio: 0.5,
+                        font_size: 32,
+                        color: "white:box=1".into(),
+                        bg_color: None,
+                        style: "title".into(),
+                    },
+                }
+            )
+            .is_err()
+        );
+
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::RemoveOverlay {
+                overlay_id: ov_id,
+            },
+        )
+        .unwrap();
+        assert!(project.overlays.is_empty());
+
+        // Audio add / remove
+        let audio_id = Uuid::new_v4().to_string();
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::AddAudio {
+                audio: VideoAudioClip {
+                    id: audio_id.clone(),
+                    media_id: Uuid::new_v4().to_string(),
+                    name: "bgm.mp3".into(),
+                    source_duration_ms: 30_000,
+                    start_ms: 500,
+                    in_ms: 0,
+                    out_ms: 10_000,
+                    volume: 0.6,
+                    fade_in_ms: 500,
+                    fade_out_ms: 800,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(project.audio_clips.len(), 1);
+        apply_edit_to_project(&mut project, VideoEdit::RemoveAudio { audio_id }).unwrap();
+        assert!(project.audio_clips.is_empty());
+
+        // CanvasSpec
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::SetCanvasSpec {
+                spec: VideoCanvasSpec {
+                    width: 1080,
+                    height: 1920,
+                    fps: 60,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(project.canvas.width, 1080);
+        assert_eq!(project.canvas.height, 1920);
+        assert_eq!(project.canvas.fps, 60);
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::SetCanvasSpec {
+                    spec: VideoCanvasSpec {
+                        width: 721,
+                        height: 1280,
+                        fps: 30,
+                    },
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn register_image_asset_attaches_clip_and_extracts_preview_frame() {
+        let (service, dir) = test_service();
+        let src_png = dir.join("cover.png");
+        let img = RgbaImage::from_pixel(320, 180, Rgba([99, 102, 241, 255]));
+        img.save(&src_png).unwrap();
+
+        let asset = service.register_image_asset(&src_png, "cover").unwrap();
+        assert_eq!(asset.media_type, "image/png");
+        assert_eq!(asset.width, Some(320));
+        assert_eq!(asset.height, Some(180));
+
+        let project = service.create_project("Slideshow").unwrap();
+        let project = service
+            .attach_image_clip(&project.id, &asset.media_id, 3000, KenBurnsMotion::ZoomIn)
+            .unwrap();
+        assert_eq!(project.clips.len(), 1);
+        assert_eq!(project.clips[0].kind, "image");
+        assert_eq!(project.clips[0].ken_burns, KenBurnsMotion::ZoomIn);
+
+        let frame = service.extract_project_frame(&project.id, 1200, 160).unwrap();
+        assert!(frame.len() > 100);
+        let decoded = image::load_from_memory(&frame).unwrap();
+        assert_eq!(decoded.dimensions(), (160, 90));
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filters_are_built_from_validated_numeric_timing_not_shell_text() {
+        let mut clip = make_clip("fixture.mp4", 5000);
+        clip.in_ms = 1000;
+        clip.out_ms = 4000;
+        let sources = vec![(
+            clip,
+            PathBuf::from(r"C:\app data\video\media\safe.mp4"),
+            MediaProbe {
+                duration_ms: 5000,
+                width: 1280,
+                height: 720,
+                has_audio: false,
+            },
+        )];
+        let filter = build_filter_graph(&sources, 1280, 720);
+        assert!(filter.contains("trim=start=1.000:end=4.000"));
+        assert!(filter.contains("anullsrc="));
+        assert!(!filter.contains("app data"));
+    }
+
+    #[test]
+    fn multitrack_filter_compiles_fx_speed_xfade_safe_overlays_and_bgm() {
+        let mut c1 = make_clip("clip1.mp4", 4000);
+        c1.speed = 2.0;
+        c1.volume = 0.8;
+        c1.effects = VideoEffect {
+            preset: VideoFilterPreset::Cyber,
+            brightness: 0.05,
+            contrast: 1.15,
+            saturation: 1.3,
+            blur: 1.5,
+            vignette: 0.5,
+            sharpen: 0.6,
+            flip_h: true,
+            flip_v: false,
+        };
+
+        let mut c2 = make_clip("img2.png", 3000);
+        c2.kind = "image".into();
+        c2.ken_burns = KenBurnsMotion::ZoomIn;
+        c2.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::Dissolve,
+            duration_ms: 500,
+        });
+
+        let mut c3 = make_clip("clip3.mp4", 2000);
+        c3.speed = 0.25;
+        c3.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::WipeLeft,
+            duration_ms: 600,
+        });
+
+        let sources = vec![
+            (
+                c1,
+                PathBuf::from("c1.mp4"),
+                MediaProbe {
+                    duration_ms: 4000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: true,
+                },
+            ),
+            (
+                c2,
+                PathBuf::from("img2.png"),
+                MediaProbe {
+                    duration_ms: 3000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: false,
+                },
+            ),
+            (
+                c3,
+                PathBuf::from("c3.mp4"),
+                MediaProbe {
+                    duration_ms: 2000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: true,
+                },
+            ),
+        ];
+
+        let overlays = vec![OverlayRenderSpec {
+            overlay: VideoTextOverlay {
+                id: "ov-1".into(),
+                text: "恶意注入';[vout]format=gray;".into(),
+                start_ms: 500,
+                end_ms: 2500,
+                x_ratio: 0.5,
+                y_ratio: 0.84,
+                font_size: 44,
+                color: "#F4F2FF".into(),
+                bg_color: Some("#090C1CAA".into()),
+                style: "kinetic".into(),
+            },
+            text_file: PathBuf::from(r"\\?\D:\exports\overlay_0.txt"),
+        }];
+
+        let audio_sources = vec![(
+            VideoAudioClip {
+                id: "bgm-1".into(),
+                media_id: Uuid::new_v4().to_string(),
+                name: "bgm.mp3".into(),
+                source_duration_ms: 20_000,
+                start_ms: 250,
+                in_ms: 1000,
+                out_ms: 8000,
+                volume: 0.45,
+                fade_in_ms: 500,
+                fade_out_ms: 700,
+            },
+            PathBuf::from("bgm.mp3"),
+        )];
+
+        let graph = build_multitrack_filter_graph(
+            &sources,
+            &overlays,
+            &audio_sources,
+            1280,
+            720,
+            30,
+            Some(Path::new(r"C:\Windows\Fonts\msyh.ttc")),
+        );
+
+        // Effects & speed & Ken Burns
+        assert!(graph.contains("setpts=PTS/2.0000"));
+        assert!(graph.contains("atempo=2.0000"));
+        assert!(graph.contains("atempo=0.5000,atempo=0.5000"));
+        assert!(graph.contains("gblur=sigma=1.50"));
+        assert!(graph.contains("unsharp=5:5:0.60:5:5:0.0"));
+        assert!(graph.contains("vignette=angle="));
+        assert!(graph.contains("hflip"));
+        assert!(graph.contains("zoompan=z='1+0.18*on/"));
+
+        // Accurate xfade offsets: c1 eff = 2.0s, c2 eff = 3.0s with 0.5s dissolve => offset1 = 1.500, acc = 4.500
+        // c3 eff = 8.0s with 0.6s wipeleft => offset2 = 3.900
+        assert!(graph.contains("xfade=transition=dissolve:duration=0.500:offset=1.500"));
+        assert!(graph.contains("acrossfade=d=0.500:c1=tri:c2=tri"));
+        assert!(graph.contains("xfade=transition=wipeleft:duration=0.600:offset=3.900"));
+
+        // Safe drawtext via textfile (raw text must NEVER appear in filter string)
+        assert!(graph.contains("drawtext="));
+        assert!(graph.contains(r"textfile='D\:/exports/overlay_0.txt'"));
+        assert!(graph.contains(r"fontfile='C\:/Windows/Fonts/msyh.ttc'"));
+        assert!(!graph.contains("恶意注入"));
+        assert!(!graph.contains("format=gray"));
+        assert!(!graph.contains(r"\\?\"));
+
+        // BGM track mixing
+        assert!(graph.contains("[3:a:0]atrim=start=1.000:end=8.000"));
+        assert!(graph.contains("volume=0.450"));
+        assert!(graph.contains("afade=t=in:st=0:d=0.500"));
+        assert!(graph.contains("afade=t=out:st=6.300:d=0.700"));
+        assert!(graph.contains("adelay=250|250"));
+        assert!(graph.contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"));
+    }
+
+    #[test]
+    fn export_progress_column_migrates_and_updates_job_progress() {
+        let dir = std::env::temp_dir().join(format!("studio-video-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        // Pre-create a legacy video_export_jobs table without progress_percent
+        {
+            let db = Connection::open(dir.join("studio.sqlite3")).unwrap();
+            db.execute_batch(
+                r#"CREATE TABLE video_export_jobs (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     request_id TEXT NOT NULL UNIQUE,
+                     project_id TEXT NOT NULL,
+                     format TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     receipt_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                   );"#,
+            )
+            .unwrap();
+        }
+        let service = VideoService::open_at(&dir, VideoConfig::default()).unwrap();
+        let project = service.create_project("Progress").unwrap();
+        let mut proj = project;
+        proj.clips.push(make_clip("fake.mp4", 4000));
+        service.save_project(&mut proj).unwrap();
+
+        let (receipt, created) = service
+            .enqueue_export(Uuid::new_v4(), &proj.id, "mp4")
+            .unwrap();
+        assert!(created);
+        let _ = service.claim_export_job(receipt.job_id).unwrap().unwrap();
+        service.update_export_progress(receipt.job_id, 65).unwrap();
+
+        let stored_pct: i64 = service
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT progress_percent FROM video_export_jobs WHERE id=?1",
+                [receipt.job_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_pct, 65);
+        assert_eq!(
+            service
+                .get_export_job(receipt.job_id)
+                .unwrap()
+                .unwrap()
+                .progress_percent,
+            Some(65)
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn split_mjpeg_frames_parses_real_jpegs_exif_thumbnails_and_truncations() {
+        // 1. Minimal synthetic frames with trailing truncated fragment
+        let synthetic = vec![
+            0x00, 0x11, // leading noise
+            0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9, // frame 1
+            0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9, // frame 2
+            0xFF, 0xD8, 0x99, 0x88, // truncated trailing frame (must be dropped)
+        ];
+        let parts = split_mjpeg_frames(&synthetic);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], &[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+        assert_eq!(parts[1], &[0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9]);
+
+        // 2. Real JPEG frames concatenated into one MJPEG pipe stream, including an APP1 segment
+        //    carrying an embedded SOI..EOI thumbnail that must NOT split the outer frame.
+        let encode_jpeg = |rgb: [u8; 3]| -> Vec<u8> {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                32,
+                24,
+                image::Rgb(rgb),
+            ));
+            let mut out = Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+            out.into_inner()
+        };
+        let mut frame_a = encode_jpeg([220, 40, 40]);
+        let frame_b = encode_jpeg([40, 120, 230]);
+
+        // Inject synthetic APP1 segment right after SOI containing fake nested SOI..EOI bytes
+        let fake_exif_payload = [0x45, 0x78, 0x69, 0x66, 0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xD9];
+        let seg_len = (fake_exif_payload.len() + 2) as u16;
+        let mut app1 = vec![0xFF, 0xE1];
+        app1.extend_from_slice(&seg_len.to_be_bytes());
+        app1.extend_from_slice(&fake_exif_payload);
+        let mut frame_a_with_exif = Vec::with_capacity(frame_a.len() + app1.len());
+        frame_a_with_exif.extend_from_slice(&frame_a[..2]);
+        frame_a_with_exif.extend_from_slice(&app1);
+        frame_a_with_exif.extend_from_slice(&frame_a[2..]);
+        frame_a = frame_a_with_exif;
+
+        let mut pipe = Vec::with_capacity(frame_a.len() + frame_b.len());
+        pipe.extend_from_slice(&frame_a);
+        pipe.extend_from_slice(&frame_b);
+
+        let split = split_mjpeg_frames(&pipe);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0], frame_a.as_slice());
+        assert_eq!(split[1], frame_b.as_slice());
+        assert_eq!(
+            image::load_from_memory(split[0]).unwrap().dimensions(),
+            (32, 24)
+        );
+        assert_eq!(
+            image::load_from_memory(split[1]).unwrap().dimensions(),
+            (32, 24)
+        );
+    }
+
+    #[test]
+    fn preview_strip_serves_image_clips_without_ffmpeg_and_caches_in_memory() {
+        let dir = std::env::temp_dir().join(format!("studio-strip-test-{}", Uuid::new_v4()));
+        // Point ffmpeg to a nonexistent binary to prove image strips never invoke FFmpeg
+        // and hardware_info degrades cleanly to libx264.
+        let service = VideoService::open_at(
+            &dir,
+            VideoConfig {
+                ffmpeg_program: Some(dir.join("__missing_ffmpeg__")),
+                ffprobe_program: Some(dir.join("__missing_ffprobe__")),
+                max_media_bytes: 1024 * 1024,
+                command_timeout_ms: 1000,
+            },
+        )
+        .unwrap();
+
+        let hw = service.hardware_info();
+        assert_eq!(hw.active_encoder, "libx264");
+        assert!(!hw.hardware_accelerated);
+
+        let src_png = dir.join("slide.png");
+        RgbaImage::from_pixel(320, 180, Rgba([64, 180, 255, 255]))
+            .save(&src_png)
+            .unwrap();
+        let asset = service.register_image_asset(&src_png, "slide").unwrap();
+        let project = service.create_project("Image Strip").unwrap();
+        let project = service
+            .attach_image_clip(&project.id, &asset.media_id, 2500, KenBurnsMotion::PanRight)
+            .unwrap();
+
+        // Clamping check: fps=1 -> 4, edge=100 -> 240, max_frames=5 -> 16
+        let strip1 = service
+            .extract_project_preview_strip(&project.id, 1, 100, 5)
+            .unwrap();
+        assert_eq!(strip1.project_id, project.id);
+        assert_eq!(strip1.total_duration_ms, 2500);
+        assert_eq!(strip1.fps, 4);
+        assert_eq!(strip1.edge, 240);
+        assert!(strip1.frames.is_empty());
+        assert_eq!(strip1.image_clips.len(), 1);
+        assert_eq!(strip1.image_clips[0].start_ms, 0);
+        assert_eq!(strip1.image_clips[0].duration_ms, 2500);
+        assert_eq!(strip1.image_clips[0].ken_burns, "pan-right");
+        let decoded_bytes = BASE64.decode(&strip1.image_clips[0].jpeg_base64).unwrap();
+        assert!(image::load_from_memory(&decoded_bytes).is_ok());
+
+        // Second call hits in-memory cache and returns identical payload
+        let strip2 = service
+            .extract_project_preview_strip(&project.id, 1, 100, 5)
+            .unwrap();
+        assert_eq!(strip2, strip1);
+
+        // Verify camelCase serialization contract
+        let json = serde_json::to_value(&strip1).unwrap();
+        assert_eq!(json["projectId"], project.id);
+        assert_eq!(json["totalDurationMs"], 2500);
+        assert_eq!(json["imageClips"][0]["kenBurns"], "pan-right");
+        assert!(json["imageClips"][0]["jpegBase64"].is_string());
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn three_short_clips_consecutive_xfade_never_penetrates_and_matches_layout() {
+        // Case A: 3 段各 400ms 短片连续 500ms 转场，第 3 段受 prev_avail 钳制不穿透
+        let c1 = make_clip("short1.mp4", 400);
+        let mut c2 = make_clip("short2.mp4", 400);
+        c2.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::Dissolve,
+            duration_ms: 500,
+        });
+        let mut c3 = make_clip("short3.mp4", 400);
+        c3.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::WipeLeft,
+            duration_ms: 500,
+        });
+
+        let clips = vec![c1.clone(), c2.clone(), c3.clone()];
+        let layout = compute_timeline_layout(&clips, 30);
+        assert_eq!(layout.clips.len(), 3);
+        assert_eq!(layout.clips[0].start_ms, 0);
+        assert_eq!(layout.clips[0].end_ms, 400);
+        assert_eq!(layout.clips[0].effective_transition_ms, 0);
+
+        // 段 1: prev_avail = 0.400 -> t1 = 0.400 * 0.45 = 0.180s, offset1 = 0.220s, end1 = 0.620s
+        assert_eq!(layout.clips[1].effective_transition_ms, 180);
+        assert_eq!(layout.clips[1].start_ms, 220);
+        assert_eq!(layout.clips[1].end_ms, 620);
+
+        // 段 2: prev_avail = 0.400 - 0.180 = 0.220 -> t2 = 0.220 * 0.45 = 0.099s, offset2 = 0.521s
+        assert_eq!(layout.clips[2].effective_transition_ms, 99);
+        assert_eq!(layout.clips[2].start_ms, 521);
+        assert_eq!(layout.clips[2].end_ms, 921);
+        assert_eq!(layout.total_ms, 921);
+
+        let offset1 = layout.clips[1].start_sec;
+        let offset2 = layout.clips[2].start_sec;
+        assert!(offset2 >= offset1, "offset2 ({offset2}) must be >= offset1 ({offset1})");
+        assert!(
+            offset2 >= offset1 + layout.clips[1].transition_sec,
+            "second xfade must start after first xfade ends"
+        );
+        assert!(
+            layout.clips[2].transition_sec <= (layout.clips[1].eff_dur_sec - layout.clips[1].transition_sec) * 0.45 + 1e-9
+        );
+
+        let probe = MediaProbe {
+            duration_ms: 400,
+            width: 1280,
+            height: 720,
+            has_audio: true,
+        };
+        let sources = vec![
+            (c1, PathBuf::from("s1.mp4"), probe.clone()),
+            (c2, PathBuf::from("s2.mp4"), probe.clone()),
+            (c3, PathBuf::from("s3.mp4"), probe),
+        ];
+        assert_eq!(estimate_timeline_duration_ms(&sources, 30), layout.total_ms);
+        let graph = build_multitrack_filter_graph(&sources, &[], &[], 1280, 720, 30, None);
+        assert!(graph.contains("xfade=transition=dissolve:duration=0.180:offset=0.220"));
+        assert!(graph.contains("xfade=transition=wipeleft:duration=0.099:offset=0.521"));
+
+        // locate_clip_at_timeline_ms 与布局一致
+        let (located_mid, _) = locate_clip_at_timeline_ms(&clips, 30, 500);
+        assert_eq!(located_mid.id, clips[1].id);
+        let (located_tail, _) = locate_clip_at_timeline_ms(&clips, 30, 700);
+        assert_eq!(located_tail.id, clips[2].id);
+
+        // Case B: 3 段极短片（各 200ms @ 30fps），第 3 段余量扣除 2 帧后不足 0.05s 自动退化为硬切
+        let s1 = make_clip("tiny1.mp4", 200);
+        let mut s2 = make_clip("tiny2.mp4", 200);
+        s2.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::Fade,
+            duration_ms: 500,
+        });
+        let mut s3 = make_clip("tiny3.mp4", 200);
+        s3.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::Fade,
+            duration_ms: 500,
+        });
+        let tiny_clips = vec![s1.clone(), s2.clone(), s3.clone()];
+        let tiny_layout = compute_timeline_layout(&tiny_clips, 30);
+        assert_eq!(tiny_layout.clips[1].effective_transition_ms, 90);
+        assert_eq!(tiny_layout.clips[2].effective_transition_ms, 0);
+        assert!(tiny_layout.clips[2].xfade_name.is_none());
+        let tiny_probe = MediaProbe {
+            duration_ms: 200,
+            width: 640,
+            height: 360,
+            has_audio: false,
+        };
+        let tiny_sources = vec![
+            (s1, PathBuf::from("t1.mp4"), tiny_probe.clone()),
+            (s2, PathBuf::from("t2.mp4"), tiny_probe.clone()),
+            (s3, PathBuf::from("t3.mp4"), tiny_probe),
+        ];
+        let tiny_graph =
+            build_multitrack_filter_graph(&tiny_sources, &[], &[], 640, 360, 30, None);
+        assert!(tiny_graph.contains("xfade=transition=fadeblack:duration=0.090:offset=0.110"));
+        assert!(tiny_graph.contains("[vx1][v2]concat=n=2:v=1:a=0,settb=1/30[vout]"));
+    }
+
+    #[test]
+    fn chinese_80_char_project_clip_and_filename_are_accepted() {
+        let (service, dir) = test_service();
+        let title_80 = "月".repeat(80); // 80 chars = 240 UTF-8 bytes (> 200 bytes)
+        let created = service
+            .create_project(&title_80)
+            .expect("80 个汉字的工程名应合法通过");
+        assert_eq!(created.name, title_80);
+
+        let title_200 = "墨".repeat(200);
+        assert!(validate_project_name(&title_200).is_ok());
+        let title_201 = "墨".repeat(201);
+        assert!(validate_project_name(&title_201).is_err());
+        assert!(validate_project_name("   ").is_err());
+
+        let fname_80 = format!("{}.mp4", "影".repeat(80));
+        let (clean, ext, mime) =
+            validate_video_filename(&fname_80).expect("80 汉字素材文件名应合法通过");
+        assert_eq!(clean, fname_80);
+        assert_eq!(ext, "mp4");
+        assert_eq!(mime, "video/mp4");
+
+        let clip_80 = make_clip(&fname_80, 3000);
+        assert!(validate_clip(&clip_80).is_ok());
+        let clip_201 = make_clip(&"片".repeat(201), 3000);
+        assert!(validate_clip(&clip_201).is_err());
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audio_filter_pads_short_tracks_and_normalizes_silent_anullsrc() {
+        let c1 = make_clip("voiced.mp4", 2000);
+        let mut c2 = make_clip("silent.mp4", 20);
+        c2.in_ms = 0;
+        c2.out_ms = 20;
+
+        let sources = vec![
+            (
+                c1,
+                PathBuf::from("voiced.mp4"),
+                MediaProbe {
+                    duration_ms: 2000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: true,
+                },
+            ),
+            (
+                c2,
+                PathBuf::from("silent.mp4"),
+                MediaProbe {
+                    duration_ms: 20,
+                    width: 1280,
+                    height: 720,
+                    has_audio: false,
+                },
+            ),
+        ];
+
+        let graph = build_multitrack_filter_graph(&sources, &[], &[], 1280, 720, 30, None);
+        assert!(
+            graph.contains(
+                "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=2.000,atrim=0:2.000,asetpts=PTS-STARTPTS[a0]"
+            ),
+            "带音轨片段必须追加 apad/atrim/asetpts：{graph}"
+        );
+        assert!(
+            graph.contains(
+                "anullsrc=channel_layout=stereo:sample_rate=48000:d=0.040,aformat=sample_fmts=fltp:channel_layouts=stereo[a1]"
+            ),
+            "静音片段必须统一 fltp/stereo 且最短 0.040s：{graph}"
+        );
     }
 
     #[test]
@@ -1776,31 +4978,5 @@ mod tests {
         }
         drop(service);
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn filters_are_built_from_validated_numeric_timing_not_shell_text() {
-        let clip = VideoClip {
-            id: Uuid::new_v4().to_string(),
-            media_id: Uuid::new_v4().to_string(),
-            name: "fixture.mp4".into(),
-            source_duration_ms: 5000,
-            in_ms: 1000,
-            out_ms: 4000,
-        };
-        let sources = vec![(
-            clip,
-            PathBuf::from(r"C:\app data\video\media\safe.mp4"),
-            MediaProbe {
-                duration_ms: 5000,
-                width: 1280,
-                height: 720,
-                has_audio: false,
-            },
-        )];
-        let filter = build_filter_graph(&sources, 1280, 720);
-        assert!(filter.contains("trim=start=1.000:end=4.000"));
-        assert!(filter.contains("anullsrc="));
-        assert!(!filter.contains("app data"));
     }
 }

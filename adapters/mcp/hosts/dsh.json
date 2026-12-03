@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "serverName": "creative-studio",
+      "transport": "stdio",
+      "enabled": true,
+      "command": "node",
+      "args": [
+        "<PATH_TO_CREATIVE_STUDIO>/adapters/mcp/stdio.mjs"
+      ],
+      "env": {
+        "CREATIVE_STUDIO_PORT": "47321"
+      },
+      "toolCallTimeoutMs": 600000,
+      "disabledTools": []
+    }
+  ]
+}

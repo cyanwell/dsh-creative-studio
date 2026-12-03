@@ -461,6 +461,7 @@ impl ComfyService {
         if let Some(cwd) = &spec.working_directory {
             command.current_dir(cwd);
         }
+        crate::video_hw::apply_no_window(&mut command);
         let child = command.spawn().map_err(ComfyError::Process)?;
         *self
             .owned_child
@@ -889,6 +890,7 @@ fn tree_kill_command(pid: u32) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    crate::video_hw::apply_no_window(&mut command);
     command
 }
 
@@ -1048,8 +1050,7 @@ fn check_dimension(
 /// ComfyUI 的 input 目录：它只接受自己 input/ 下的文件名，不接受任意绝对路径。
 ///
 /// 来源优先级（从最明确到最兜底）：comfyui.json 的 inputDir → launch.workingDirectory/input
-/// → 环境变量 COMFYUI_HOME/input → 本机默认值。丹房原版把 `D:\AI\comfyui\ComfyUI` 写死，
-/// 我们留了三个可改的口子。
+/// → 环境变量 COMFYUI_HOME/input。
 ///
 /// 显式配了 inputDir 就只认它、不再往下兜：静默改用别的目录会让人以为配置生效了。
 fn comfy_input_dir(config: &ComfyConfig) -> Result<PathBuf, ComfyError> {
@@ -1095,12 +1096,8 @@ fn input_dir_candidates(config: &ComfyConfig) -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("COMFYUI_HOME") {
         candidates.push(PathBuf::from(home).join("input"));
     }
-    candidates.push(PathBuf::from(DEFAULT_COMFYUI_HOME).join("input"));
     candidates
 }
-
-/// 兜底默认值：本机 ComfyUI 的安装目录（2026-11-30 实测 input 存在且可写）。
-const DEFAULT_COMFYUI_HOME: &str = r"D:\AI\comfyui\ComfyUI";
 
 /// 把本地图片搬进 ComfyUI 的 input 目录，返回文件名（只有文件名，不带路径）。
 ///

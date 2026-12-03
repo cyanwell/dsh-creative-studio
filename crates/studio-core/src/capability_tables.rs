@@ -74,7 +74,7 @@ pub const OPENAI_SIZE_ROWS: &Rows = &[
 /// OpenAI 官方尺寸表（openai-output.ts:9-17），按档位分。
 /// ★ 只有 16:9 / 9:16 有 4K：方图与 4:3 到 2K 就封顶，这是官方契约，不是我们省事。
 pub const OPENAI_OFFICIAL_ROWS: &Rows = &[
-    // ★ 2026-12-01 用真 key 对 api2.ssll.asia 实测过一批尺寸，结果如下：
+    // ★ 使用真实兼容上游实测过一批尺寸，结果如下：
     //
     //   请求            实际返回        结论
     //   1024x1024   -> 1254x1254     改写了

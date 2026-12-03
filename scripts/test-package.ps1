@@ -3,7 +3,10 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$script:GitPath = 'C:/Users/pc/AppData/Local/Programs/Git/cmd/git.exe'
+$script:GitPath = (Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $script:GitPath) {
+    $script:GitPath = Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'
+}
 $script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
 $script:PackageScript = Join-Path $PSScriptRoot 'package-release.ps1'
 

@@ -1,6 +1,6 @@
 //! 三维图库：一条可以拖动的环形轮播，点一下推近成一张。
 //!
-//! ## 交互（按爀曦 2026-12-01 的描述重设计）
+//! ## 交互（月下星环 3D 展厅重设计）
 //!
 //! * **左键拖动** —— 横向拖动照片轮播，同时视角**轻微**偏转（最多约 7 度）。
 //!   第一版做成了自由绕行相机：拖一下整面墙转半圈。那不是画廊，是三维软件。
@@ -19,7 +19,33 @@
 //! 2. 每张图要绕 Y 轴转到朝向圆环外侧，否则侧面的图是斜纸片。
 //! 3. 深度排序给画家算法用，远的先画。
 
-use eframe::egui::{self, Pos2, Rect, Vec2};
+use eframe::egui::{Pos2, Rect, Vec2};
+
+/// 三维展厅中反射地平面的世界 Y 坐标。
+pub const FLOOR_Y: f32 = -185.0;
+
+/// 三维展厅阵型：切换时所有作品在 3D 空间内连续飞向新坐标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Formation {
+    /// 月影星环：大弧度悬浮环绕，居中最大。
+    Ring,
+    /// 螺旋星梯：作品沿三维螺旋轨道攀升回旋。
+    Helix,
+    /// 星幕巨墙：微弯弧面多行影院阵列，适合全局纵览。
+    Wall,
+}
+
+impl Formation {
+    pub const ALL: [Self; 3] = [Self::Ring, Self::Helix, Self::Wall];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ring => "星环",
+            Self::Helix => "螺旋星梯",
+            Self::Wall => "弧面巨幕",
+        }
+    }
+}
 
 /// 三维点。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +104,21 @@ impl Camera {
         // 屏幕 y 向下、世界 y 向上 —— 负号在这里。四角顺序因此必须「上」在前。
         Some(viewport.center() + Vec2::new(x1 * scale, -y2 * scale))
     }
+
+    /// 投影地面（世界 y = floor_y）上的一点，给三维透视星轨地网使用。
+    pub fn project_floor(&self, x: f32, z: f32, floor_y: f32, viewport: Rect) -> Option<Pos2> {
+        self.project(Vec3::new(x, floor_y, z), viewport)
+    }
+
+    /// 计算世界点在相机视空间里的真实深度（越大越远）。
+    pub fn view_depth(&self, point: Vec3) -> f32 {
+        let p = Vec3::new(point.x - self.target.x, point.y - self.target.y, point.z - self.target.z);
+        let (sy, cy) = self.yaw.sin_cos();
+        let z1 = p.x * sy + p.z * cy;
+        let (sp, cp) = self.pitch.sin_cos();
+        let z2 = p.y * sp + z1 * cp;
+        z2 + self.distance
+    }
 }
 
 /// 一张图的位姿。
@@ -125,6 +166,35 @@ impl Tile {
         let dz = self.center.z - camera.target.z;
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
+
+    /// 视空间精确深度（考虑相机偏转与俯仰），画家算法按远到近排序用。
+    pub fn view_depth(&self, camera: &Camera) -> f32 {
+        camera.view_depth(self.center)
+    }
+
+    /// 计算关于地平面 `y = floor_y` 的镜面倒影屏幕四角（贴近地面为上沿，向下延伸淡出）。
+    ///
+    /// 返回顺序为 `[倒影左上, 倒影右上, 倒影左下, 倒影右下]`，
+    /// 其中倒影上沿对应原图底部（v=1），倒影下沿对应原图中上部（v=0.35）。
+    pub fn reflection_quad(&self, camera: &Camera, viewport: Rect, floor_y: f32) -> Option<[Pos2; 4]> {
+        let corners = self.corners();
+        // corners: [0=左上, 1=右上, 2=左下, 3=右下]
+        // 镜面反射 y' = 2 * floor_y - y，且把倒影高度温柔压缩到 55% 以形成玻璃地板消逝感
+        let mirror = |p: Vec3, compress: f32| -> Vec3 {
+            let gap = (p.y - floor_y).max(0.0);
+            Vec3::new(p.x, floor_y - gap * compress, p.z)
+        };
+        let top_l = mirror(corners[2], 0.35);
+        let top_r = mirror(corners[3], 0.35);
+        let bot_l = Vec3::new(corners[0].x, top_l.y - self.half.y * 0.92, corners[0].z);
+        let bot_r = Vec3::new(corners[1].x, top_r.y - self.half.y * 0.92, corners[1].z);
+        Some([
+            camera.project(top_l, viewport)?,
+            camera.project(top_r, viewport)?,
+            camera.project(bot_l, viewport)?,
+            camera.project(bot_r, viewport)?,
+        ])
+    }
 }
 
 /// 相邻两张之间的夹角（弧度）。约 8 度 —— 五张能铺满一屏还留边。
@@ -138,16 +208,49 @@ pub const MAX_TILT: f32 = 0.06;
 /// 每张图的显示尺寸（世界单位）。相机与布局都读这一个值。
 pub const TILE_SIZE: Vec2 = Vec2::new(340.0, 250.0);
 
-/// 轮播状态。所有过渡量都朝目标值指数逼近 —— 这就是「一镜到底」。
+/// 帧率无关动效允许的安全 `dt` 范围（1000Hz..20Hz）。
+const MIN_DT: f32 = 0.001;
+const MAX_DT: f32 = 0.05;
+/// 二阶弹簧内部子步上限（120Hz），确保大刚度与任意帧率下绝对稳定。
+const MAX_SPRING_SUBSTEP: f32 = 1.0 / 120.0;
+
+/// 轮播状态。所有过渡量都由帧率无关的物理弹簧 / 指数阻尼驱动 —— 这就是丝绸般的「一镜到底」。
 #[derive(Clone, Copy, Debug)]
 pub struct Carousel {
     pub scroll: f32,
     pub scroll_target: f32,
+    pub scroll_vel: f32,
     pub lean: f32,
     pub tilt: f32,
+    pub look_yaw: f32,
+    pub look_pitch: f32,
     pub focus: Option<usize>,
     pub zoom: f32,
     pub zoom_target: f32,
+    pub formation: Formation,
+    pub formation_prev: Formation,
+    pub formation_blend: f32,
+    pub auto_orbit: bool,
+
+    // ---- 帧率无关物理内核内部状态（保持 Copy，不破坏外部公开字段兼容）----
+    scroll_spring_vel: f32,
+    zoom_vel: f32,
+    formation_vel: f32,
+    lean_vel: f32,
+    tilt_vel: f32,
+    look_target_yaw: f32,
+    look_target_pitch: f32,
+    want_settle: bool,
+    last_dt: f32,
+    orbit_dir: f32,
+    // 悬停推近双槽弹簧：同时驱动当前悬停卡跃起与上一离开卡回落
+    hover_driven: bool,
+    hover_index: Option<usize>,
+    hover_amount: f32,
+    hover_vel: f32,
+    hover_prev_index: Option<usize>,
+    hover_prev_amount: f32,
+    hover_prev_vel: f32,
 }
 
 impl Default for Carousel {
@@ -155,34 +258,142 @@ impl Default for Carousel {
         Self {
             scroll: 0.0,
             scroll_target: 0.0,
+            scroll_vel: 0.0,
             lean: 0.0,
             tilt: 0.0,
+            look_yaw: 0.0,
+            look_pitch: 0.0,
             focus: None,
             zoom: 0.0,
             zoom_target: 0.0,
+            formation: Formation::Ring,
+            formation_prev: Formation::Ring,
+            formation_blend: 1.0,
+            auto_orbit: false,
+            scroll_spring_vel: 0.0,
+            zoom_vel: 0.0,
+            formation_vel: 0.0,
+            lean_vel: 0.0,
+            tilt_vel: 0.0,
+            look_target_yaw: 0.0,
+            look_target_pitch: 0.0,
+            want_settle: false,
+            last_dt: 1.0 / 60.0,
+            orbit_dir: 1.0,
+            hover_driven: false,
+            hover_index: None,
+            hover_amount: 0.0,
+            hover_vel: 0.0,
+            hover_prev_index: None,
+            hover_prev_amount: 0.0,
+            hover_prev_vel: 0.0,
         }
     }
 }
 
 impl Carousel {
-    /// 拖动：横向滚轮播 + 轻微偏转。
+    /// 拖动：横向滚轮播 + 轻微偏转，同时按真实帧间隔估算帧率无关惯性初速度。
     ///
     /// 横向的主效果是滚轮播，偏转只是伴随。反过来就是三维软件，不是画廊。
     pub fn drag(&mut self, delta: Vec2, count: usize) {
-        self.scroll_target -= delta.x / 220.0;
+        self.drag_with_dt(delta, count, self.last_dt);
+    }
+
+    /// 显式带真实 `dt` 的拖动入口，保证 60Hz / 120Hz / 144Hz 甩出手感完全一致。
+    pub fn drag_with_dt(&mut self, delta: Vec2, count: usize, dt: f32) {
+        self.auto_orbit = false;
+        self.want_settle = false;
+        self.lean_vel = 0.0;
+        self.tilt_vel = 0.0;
+
+        let dt = sanitize_dt(dt);
+        let step = -delta.x / 220.0;
+        self.scroll_target += step;
+        // 帧率无关瞬时角速度 + 指数低通滤波（避免单帧指针抖动造成飞轮突变）
+        let inst_vel = (step / dt).clamp(-16.0, 16.0);
+        let vel_alpha = exp_damp(26.0, dt);
+        self.scroll_vel += (inst_vel - self.scroll_vel) * vel_alpha;
+
         self.lean = (self.lean - delta.x * 0.0006).clamp(-MAX_LEAN, MAX_LEAN);
         self.tilt = (self.tilt + delta.y * 0.0004).clamp(-MAX_TILT, MAX_TILT);
         self.clamp_scroll(count);
     }
 
+    /// 悬停人眼微视差：记录归一化指针目标，在 [`Self::advance`] 中按真实 `dt` 指数阻尼平滑追踪。
+    pub fn set_look(&mut self, norm_x: f32, norm_y: f32) {
+        self.look_target_yaw = norm_x.clamp(-1.0, 1.0) * 0.055;
+        self.look_target_pitch = -norm_y.clamp(-1.0, 1.0) * 0.035;
+    }
+
+    /// 更新当前悬停命中的 3D 卡片，驱动双槽平滑推近/回落物理弹簧。
+    ///
+    /// 切换悬停卡片时，旧卡平滑退回原位、新卡同时沿法线轻盈跃起，彻底消除硬跳感。
+    pub fn set_hover(&mut self, hovered: Option<usize>) {
+        self.hover_driven = true;
+        if hovered == self.hover_index {
+            return;
+        }
+        // 把正在抬起的旧卡移交至退场槽，保证跨卡划过时双卡交叉柔滑过渡
+        if self.hover_index.is_some() && self.hover_amount > 0.01 {
+            self.hover_prev_index = self.hover_index;
+            self.hover_prev_amount = self.hover_amount;
+            self.hover_prev_vel = self.hover_vel;
+        }
+        // 若新悬停的正是刚刚还在退场的旧卡，顺势接管它的当前进度避免顿挫
+        if hovered.is_some() && hovered == self.hover_prev_index {
+            self.hover_index = hovered;
+            self.hover_amount = self.hover_prev_amount;
+            self.hover_vel = self.hover_prev_vel;
+            self.hover_prev_index = None;
+            self.hover_prev_amount = 0.0;
+            self.hover_prev_vel = 0.0;
+        } else {
+            self.hover_index = hovered;
+            self.hover_amount = 0.0;
+            self.hover_vel = 0.0;
+        }
+    }
+
+    /// 查询某张作品卡片当前的平滑悬停推近权重（`0.0..=1.0`，微弹时可略超 1.0）。
+    pub fn hover_weight(&self, index: usize) -> f32 {
+        if self.focus.is_some() {
+            return 0.0;
+        }
+        let mut w = 0.0f32;
+        if self.hover_index == Some(index) {
+            w = w.max(self.hover_amount);
+        }
+        if self.hover_prev_index == Some(index) {
+            w = w.max(self.hover_prev_amount);
+        }
+        w.clamp(0.0, 1.15)
+    }
+
+    pub fn set_formation(&mut self, next: Formation) {
+        if self.formation != next {
+            self.formation_prev = self.formation;
+            self.formation = next;
+            self.formation_blend = 0.0;
+            self.formation_vel = 0.0;
+            self.focus = None;
+            self.zoom_target = 0.0;
+        }
+    }
+
     pub fn wheel(&mut self, scroll_delta: f32, count: usize) {
+        self.auto_orbit = false;
+        self.scroll_vel = 0.0;
         self.scroll_target -= scroll_delta / 900.0;
         self.clamp_scroll(count);
     }
 
     pub fn step(&mut self, by: i32, count: usize) {
-        self.scroll_target += by as f32;
-        self.clamp_scroll(count);
+        self.auto_orbit = false;
+        self.scroll_vel = 0.0;
+        self.scroll_target = (self.scroll_target.round() + by as f32).clamp(0.0, (count.saturating_sub(1)) as f32);
+        if self.focus.is_some() && count > 0 {
+            self.focus = Some(self.scroll_target.round() as usize);
+        }
     }
 
     pub fn clamp_scroll(&mut self, count: usize) {
@@ -190,13 +401,26 @@ impl Carousel {
         self.scroll_target = self.scroll_target.clamp(0.0, max.max(0.0));
     }
 
-    /// 松手后偏转回中：画面自己站稳，而不是停在歪着的角度。
+    /// 松手后偏转回中：标记进入回正态，由 [`Self::advance`] 按真实 `dt` 物理弹簧回正。
     pub fn settle(&mut self) {
-        self.lean *= 0.86;
-        self.tilt *= 0.86;
+        self.want_settle = true;
+    }
+
+    /// 显式按真实 `dt` 推进视角偏转回正（帧率无关临界阻尼弹簧），返回是否仍在回正。
+    pub fn settle_dt(&mut self, dt: f32) -> bool {
+        let dt = sanitize_dt(dt);
+        let mut moving = false;
+        moving |= step_critically_damped(&mut self.lean, &mut self.lean_vel, 0.0, 11.0, dt);
+        moving |= step_critically_damped(&mut self.tilt, &mut self.tilt_vel, 0.0, 11.0, dt);
+        if !moving {
+            self.want_settle = false;
+        }
+        moving
     }
 
     pub fn focus_on(&mut self, index: usize) {
+        self.auto_orbit = false;
+        self.scroll_vel = 0.0;
         self.focus = Some(index);
         self.zoom_target = 1.0;
         self.scroll_target = index as f32;
@@ -207,22 +431,185 @@ impl Carousel {
         self.zoom_target = 0.0;
     }
 
-    /// 每帧推进平滑。返回是否还在动。
+    /// 帧率无关的核心动效推进（自动将 `dt` 钳位在 `[0.001, 0.05]`）。返回是否仍在运动。
     pub fn advance(&mut self, dt: f32) -> bool {
-        let k = 1.0 - (-dt * 9.0).exp();
+        if !dt.is_finite() || dt <= 0.0 {
+            return self.is_animating();
+        }
+        let dt = sanitize_dt(dt);
+        self.last_dt = dt;
         let mut moving = false;
-        moving |= Carousel::approach(&mut self.scroll, self.scroll_target, k);
-        moving |= Carousel::approach(&mut self.zoom, self.zoom_target, k);
+
+        // 1. 轮播角度相位：临界阻尼二阶弹簧（起步丝滑、收刹利落、零眩晕来回晃）
+        moving |= step_critically_damped(
+            &mut self.scroll,
+            &mut self.scroll_spring_vel,
+            self.scroll_target,
+            12.5,
+            dt,
+        );
+
+        // 2. 一镜到底推镜：电影滑轨临界阻尼二阶弹簧，严格钳位在 [0, 1]
+        moving |= step_critically_damped(
+            &mut self.zoom,
+            &mut self.zoom_vel,
+            self.zoom_target.clamp(0.0, 1.0),
+            11.5,
+            dt,
+        );
+        self.zoom = self.zoom.clamp(0.0, 1.0);
+
+        // 3. 三维阵型形变：丝绒临界阻尼二阶弹簧，严格钳位在 [0, 1]
+        if self.formation_blend < 1.0 || self.formation_vel.abs() >= 0.002 {
+            moving |= step_critically_damped(
+                &mut self.formation_blend,
+                &mut self.formation_vel,
+                1.0,
+                9.5,
+                dt,
+            );
+            self.formation_blend = self.formation_blend.clamp(0.0, 1.0);
+        }
+
+        // 4. 人眼微视差：帧率无关平滑指数阻尼
+        let k_look = exp_damp(10.5, dt);
+        moving |= Self::approach(&mut self.look_yaw, self.look_target_yaw, k_look);
+        moving |= Self::approach(&mut self.look_pitch, self.look_target_pitch, k_look);
+
+        // 5. 松手偏转回正：帧率无关临界阻尼弹簧
+        if self.want_settle {
+            moving |= self.settle_dt(dt);
+        }
+
+        // 6. 悬停法线跃起 / 回落双槽物理弹簧
+        if self.hover_driven {
+            let hover_target = if self.hover_index.is_some() && self.focus.is_none() {
+                1.0
+            } else {
+                0.0
+            };
+            moving |= step_damped_spring(
+                &mut self.hover_amount,
+                &mut self.hover_vel,
+                hover_target,
+                320.0,
+                28.0,
+                dt,
+            );
+            if self.hover_amount < 0.0 {
+                self.hover_amount = 0.0;
+            }
+            if hover_target == 0.0 && self.hover_amount == 0.0 {
+                self.hover_index = None;
+            }
+
+            if self.hover_prev_index.is_some() || self.hover_prev_amount > 0.0 {
+                moving |= step_critically_damped(
+                    &mut self.hover_prev_amount,
+                    &mut self.hover_prev_vel,
+                    0.0,
+                    14.0,
+                    dt,
+                );
+                self.hover_prev_amount = self.hover_prev_amount.clamp(0.0, 1.15);
+                if self.hover_prev_amount <= 0.0005 && self.hover_prev_vel.abs() < 0.002 {
+                    self.hover_prev_index = None;
+                    self.hover_prev_amount = 0.0;
+                    self.hover_prev_vel = 0.0;
+                }
+            }
+        }
+
         moving
     }
 
-    /// 一屏大约放几张 —— 用它把相机对准整排的中点。
-    ///
-    /// ★ 这个数直接决定整排落在画面左右哪一边。
-    ///   第一版写死 3.0：五张图实际中点索引是 (5-1)/2 = 2，
-    ///   相机看向偏右一格的位置，整排就被推到右边、最后一张被切掉。
-    fn visible_span(&self) -> f32 {
-        2.0
+    /// 带物理惯性飞轮、柔和磁吸落槽与平滑往返巡展的帧推进（供立体展厅实时交互用）。
+    pub fn advance_interactive(&mut self, dt: f32, count: usize, dragging: bool) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return self.is_animating();
+        }
+        let dt = sanitize_dt(dt);
+        let mut moving = false;
+
+        if dragging {
+            self.want_settle = false;
+        } else {
+            self.want_settle = true;
+            if self.focus.is_none() {
+                let max = count.saturating_sub(1) as f32;
+                if self.auto_orbit && count > 1 {
+                    // 平滑往返巡展：到达两端时轻柔反向，彻底消除尽头硬跳回 0 的割裂感
+                    self.scroll_vel = 0.0;
+                    if self.orbit_dir == 0.0 {
+                        self.orbit_dir = 1.0;
+                    }
+                    self.scroll_target += dt * 0.28 * self.orbit_dir;
+                    if self.scroll_target >= max {
+                        self.scroll_target = max;
+                        self.orbit_dir = -1.0;
+                    } else if self.scroll_target <= 0.0 {
+                        self.scroll_target = 0.0;
+                        self.orbit_dir = 1.0;
+                    }
+                    moving = true;
+                } else if count > 0 {
+                    // 物理惯性飞轮：解析指数摩擦积分，确保 30Hz / 60Hz / 144Hz 滑行总距离数学相等
+                    const FRICTION: f32 = 4.6;
+                    if self.scroll_vel.abs() > 0.55 {
+                        let decay = (-FRICTION * dt).exp();
+                        let travel = self.scroll_vel * (1.0 - decay) / FRICTION;
+                        self.scroll_target += travel;
+                        self.scroll_vel *= decay;
+                        if self.scroll_target < 0.0 || self.scroll_target > max {
+                            self.scroll_target = self.scroll_target.clamp(0.0, max.max(0.0));
+                            self.scroll_vel *= -0.22;
+                        }
+                        moving = true;
+                    } else {
+                        // 柔和磁吸接管期：把余速与当前位置丝滑落槽到最近作品卡片正中
+                        let projected = self.scroll_target + self.scroll_vel * 0.12;
+                        let nearest = projected.round().clamp(0.0, max.max(0.0));
+                        let snap_k = exp_damp(9.5, dt);
+                        let vel_decay = (-9.0 * dt).exp();
+                        self.scroll_vel *= vel_decay;
+                        if self.scroll_vel.abs() < 0.01 {
+                            self.scroll_vel = 0.0;
+                        }
+                        let snapping = Self::approach(&mut self.scroll_target, nearest, snap_k);
+                        moving |= snapping || self.scroll_vel.abs() >= 0.01;
+                    }
+                }
+            }
+        }
+
+        moving |= self.advance(dt);
+        moving
+    }
+
+    /// 一体化交互推进：同步更新悬停目标并驱动全部物理弹簧与惯性飞轮。
+    pub fn advance_interactive_with_hover(
+        &mut self,
+        dt: f32,
+        count: usize,
+        dragging: bool,
+        hovered: Option<usize>,
+    ) -> bool {
+        self.set_hover(hovered);
+        self.advance_interactive(dt, count, dragging)
+    }
+
+    fn is_animating(&self) -> bool {
+        (self.scroll - self.scroll_target).abs() >= 0.0005
+            || self.scroll_spring_vel.abs() >= 0.002
+            || self.scroll_vel.abs() >= 0.01
+            || (self.zoom - self.zoom_target).abs() >= 0.0005
+            || self.zoom_vel.abs() >= 0.002
+            || self.formation_blend < 0.9995
+            || self.formation_vel.abs() >= 0.002
+            || (self.look_yaw - self.look_target_yaw).abs() >= 0.0005
+            || (self.look_pitch - self.look_target_pitch).abs() >= 0.0005
+            || (self.want_settle && (self.lean.abs() >= 0.0005 || self.tilt.abs() >= 0.0005))
+            || self.auto_orbit
     }
 
     fn approach(current: &mut f32, target: f32, rate: f32) -> bool {
@@ -233,6 +620,198 @@ impl Carousel {
         } else {
             *current += delta * rate;
             true
+        }
+    }
+
+    /// 按单一阵型计算某张作品的理想 3D 位姿。
+    fn formation_tile(&self, formation: Formation, index: usize, count: usize, half: Vec2) -> Tile {
+        match formation {
+            Formation::Ring => {
+                let angle = (index as f32 - self.scroll) * ANGLE_STEP;
+                Tile {
+                    center: Vec3::new(
+                        angle.sin() * RING_RADIUS,
+                        0.0,
+                        (angle.cos() - 1.0) * RING_RADIUS,
+                    ),
+                    half,
+                    yaw: angle,
+                }
+            }
+            Formation::Helix => {
+                let delta = index as f32 - self.scroll;
+                let angle = delta * 0.34;
+                let radius = 1080.0;
+                Tile {
+                    center: Vec3::new(
+                        angle.sin() * radius,
+                        (delta * 56.0).clamp(-155.0, 155.0),
+                        (angle.cos() - 1.0) * radius - delta.abs() * 34.0,
+                    ),
+                    half: half * 0.94,
+                    yaw: angle * 0.85,
+                }
+            }
+            Formation::Wall => {
+                let cols = if count <= 4 { count.max(1) } else if count <= 9 { 3 } else { 4 };
+                let rows = (count + cols - 1) / cols;
+                let col = index % cols;
+                let row = index / cols;
+                let cx = col as f32 - (cols as f32 - 1.0) * 0.5;
+                let cy = (rows as f32 - 1.0) * 0.5 - row as f32;
+                let angle = cx * 0.17;
+                let wall_r = 2100.0;
+                Tile {
+                    center: Vec3::new(
+                        angle.sin() * wall_r,
+                        cy * 265.0,
+                        (angle.cos() - 1.0) * wall_r * 0.65,
+                    ),
+                    half: half * 0.84,
+                    yaw: angle * 0.72,
+                }
+            }
+        }
+    }
+
+    /// 升级版三维布局：支持阵型连续形变、每张画的真实画幅比、失重微浮与平滑弹簧悬停跃起。
+    pub fn layout_styled(
+        &self,
+        count: usize,
+        aspects: &[f32],
+        time: f64,
+        hovered: Option<usize>,
+    ) -> Vec<Tile> {
+        let blend = self.formation_blend.clamp(0.0, 1.0);
+        let focus_t = self.zoom.clamp(0.0, 1.0);
+        (0..count)
+            .map(|index| {
+                let aspect = aspects.get(index).copied().unwrap_or(1.25).clamp(0.58, 1.85);
+                // 保持视觉面积均衡：横图偏宽、竖图偏高，都不失衡
+                let base_area = TILE_SIZE.x * TILE_SIZE.y;
+                let h = (base_area / aspect).sqrt().clamp(215.0, 315.0);
+                let w = (h * aspect).clamp(210.0, 420.0);
+                let half = Vec2::new(w * 0.5, h * 0.5);
+
+                let cur = self.formation_tile(self.formation, index, count, half);
+                let mut tile = if blend < 0.999 {
+                    let prev = self.formation_tile(self.formation_prev, index, count, half);
+                    Tile {
+                        center: Vec3::new(
+                            lerp(prev.center.x, cur.center.x, blend),
+                            lerp(prev.center.y, cur.center.y, blend),
+                            lerp(prev.center.z, cur.center.z, blend),
+                        ),
+                        half: Vec2::new(lerp(prev.half.x, cur.half.x, blend), lerp(prev.half.y, cur.half.y, blend)),
+                        yaw: lerp(prev.yaw, cur.yaw, blend),
+                    }
+                } else {
+                    cur
+                };
+
+                // 轻柔失重漂浮（聚焦时自动收敛至静止，便于细看）
+                let float_amp = 6.5 * (1.0 - focus_t);
+                tile.center.y += ((time * 1.35 + index as f64 * 1.15).sin() as f32) * float_amp;
+
+                // 悬停跃起：已接入 `set_hover` 时走双槽平滑物理弹簧，否则兼容旧参数即时响应
+                let hover_w = if self.hover_driven {
+                    self.hover_weight(index)
+                } else if hovered == Some(index) && self.focus.is_none() {
+                    1.0
+                } else {
+                    0.0
+                };
+                if hover_w > 0.001 {
+                    let (sy, cy) = tile.yaw.sin_cos();
+                    let pop = 42.0 * hover_w;
+                    tile.center.x += sy * pop;
+                    tile.center.z += cy * pop;
+                    tile.center.y += 8.0 * hover_w;
+                    tile.half *= 1.0 + 0.045 * hover_w;
+                }
+
+                // 聚焦态时，让当前这张画逐渐回正面向镜头，读图最端正
+                if self.focus == Some(index) && focus_t > 0.001 {
+                    tile.yaw = lerp(tile.yaw, 0.0, focus_t);
+                }
+
+                tile
+            })
+            .collect()
+    }
+
+    /// 由动态布局算出带微视差与一镜到底推镜的透视相机。
+    pub fn camera_styled(
+        &self,
+        viewport: Rect,
+        count: usize,
+        aspects: &[f32],
+        time: f64,
+        hovered: Option<usize>,
+    ) -> Camera {
+        let focal = viewport.width().max(600.0) * 1.05;
+        let tiles = self.layout_styled(count, aspects, time, hovered);
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+        for tile in &tiles {
+            min_x = min_x.min(tile.center.x - tile.half.x);
+            max_x = max_x.max(tile.center.x + tile.half.x);
+            min_y = min_y.min(tile.center.y - tile.half.y);
+            max_y = max_y.max(tile.center.y + tile.half.y);
+            min_z = min_z.min(tile.center.z);
+            max_z = max_z.max(tile.center.z);
+        }
+        if !min_x.is_finite() {
+            return Camera { yaw: self.lean + self.look_yaw, pitch: self.tilt + self.look_pitch, distance: 1800.0, target: Vec3::new(0.0, 0.0, 0.0), focal };
+        }
+        let world_w = (max_x - min_x).max(TILE_SIZE.x * 1.5);
+        let world_h = (max_y - min_y).max(TILE_SIZE.y * 1.5);
+        // 微微上移视线中心（-20），给底部地面星轨与镜面倒影留出呼吸空间
+        let centre = Vec3::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5 - 22.0, (min_z + max_z) * 0.5);
+        let want_px_w = viewport.width().max(400.0) * 0.80;
+        let want_px_h = viewport.height().max(320.0) * 0.68;
+        let dist_w = focal * world_w / want_px_w;
+        let dist_h = focal * world_h / want_px_h;
+        let depth_pad = (max_z - min_z).abs() * 0.38;
+        let distance = dist_w.max(dist_h).max(860.0) + depth_pad;
+
+        let browse = Camera {
+            yaw: self.lean + self.look_yaw,
+            pitch: (self.tilt + self.look_pitch - 0.055).clamp(-0.22, 0.22),
+            distance,
+            target: centre,
+            focal,
+        };
+        if self.zoom <= 0.001 {
+            return browse;
+        }
+        let Some(index) = self.focus else { return browse };
+        let Some(tile) = tiles.get(index) else { return browse };
+        // 聚焦推镜：把画略向左移一点，给右侧浮现的玻璃详情卡片让出构图平衡
+        let tile_w = tile.half.x * 2.0;
+        let tile_h = tile.half.y * 2.0;
+        let dist_focus = (focal * tile_w / (viewport.width().max(400.0) * 0.54))
+            .max(focal * tile_h / (viewport.height().max(320.0) * 0.72))
+            .max(440.0);
+        let focused = Camera {
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: dist_focus,
+            target: Vec3::new(tile.center.x + tile.half.x * 0.42, tile.center.y, tile.center.z),
+            focal,
+        };
+        let t = smoothstep(self.zoom);
+        Camera {
+            yaw: lerp(browse.yaw, focused.yaw, t),
+            pitch: lerp(browse.pitch, focused.pitch, t),
+            distance: lerp(browse.distance, focused.distance, t),
+            target: Vec3::new(
+                lerp(browse.target.x, focused.target.x, t),
+                lerp(browse.target.y, focused.target.y, t),
+                lerp(browse.target.z, focused.target.z, t),
+            ),
+            focal: lerp(browse.focal, focused.focal, t),
         }
     }
 
@@ -325,11 +904,90 @@ impl Carousel {
     }
 }
 
+#[inline]
+fn sanitize_dt(dt: f32) -> f32 {
+    if dt.is_finite() { dt.clamp(MIN_DT, MAX_DT) } else { 1.0 / 60.0 }
+}
+
+#[inline]
+fn exp_damp(lambda: f32, dt: f32) -> f32 {
+    1.0 - (-lambda * dt).exp()
+}
+
+/// 临界阻尼二阶弹簧精确解析解（严格无过冲、数学级帧率无关）。
+///
+/// 满足 `x'' + 2*omega*x' + omega^2*(x - target) = 0`。
+fn step_critically_damped(
+    value: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    omega: f32,
+    dt: f32,
+) -> bool {
+    let e0 = *value - target;
+    if e0.abs() < 0.0005 && velocity.abs() < 0.002 {
+        *value = target;
+        *velocity = 0.0;
+        return false;
+    }
+    let decay = (-omega * dt).exp();
+    let coeff = *velocity + omega * e0;
+    let e1 = (e0 + coeff * dt) * decay;
+    let v1 = (*velocity - omega * coeff * dt) * decay;
+    *value = target + e1;
+    *velocity = v1;
+
+    if e1.abs() < 0.0005 && v1.abs() < 0.002 {
+        *value = target;
+        *velocity = 0.0;
+        false
+    } else {
+        true
+    }
+}
+
+/// 通用二阶阻尼弹簧（半隐式辛欧拉 + `<= 1/120s` 子步防爆炸），用于带轻弹手感的悬停跃起。
+fn step_damped_spring(
+    value: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt: f32,
+) -> bool {
+    if (*value - target).abs() < 0.0005 && velocity.abs() < 0.002 {
+        *value = target;
+        *velocity = 0.0;
+        return false;
+    }
+    let steps = ((dt / MAX_SPRING_SUBSTEP).ceil() as u32).max(1);
+    let sub_dt = dt / steps as f32;
+    for _ in 0..steps {
+        let accel = (target - *value) * stiffness - *velocity * damping;
+        *velocity += accel * sub_dt;
+        *value += *velocity * sub_dt;
+    }
+    if !value.is_finite()
+        || !velocity.is_finite()
+        || ((*value - target).abs() < 0.0005 && velocity.abs() < 0.002)
+    {
+        *value = target;
+        *velocity = 0.0;
+        false
+    } else {
+        true
+    }
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// 点是否落在凸四边形内（点选用）。
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// 点是否落在凸四边形内（点选用）。
 ///
 /// quad 的顺序是 `screen_quad()` 给的 **[左上, 右上, 左下, 右下]** ——
@@ -480,5 +1138,146 @@ mod tests {
         assert!(!point_in_quad(pos2(150.0, 50.0), quad), "右边外面不该命中");
         assert!(!point_in_quad(pos2(50.0, -10.0), quad), "上方外面不该命中");
         assert!(!point_in_quad(pos2(50.0, 150.0), quad), "下方外面不该命中");
+    }
+
+    #[test]
+    fn formation_switch_blends_smoothly_and_converges() {
+        let mut carousel = Carousel::default();
+        carousel.set_formation(Formation::Helix);
+        assert_eq!(carousel.formation, Formation::Helix);
+        assert_eq!(carousel.formation_blend, 0.0);
+        for _ in 0..160 {
+            carousel.advance(1.0 / 60.0);
+        }
+        assert!((carousel.formation_blend - 1.0).abs() < 0.01);
+        let helix = carousel.layout_styled(4, &[1.0, 1.5, 1.0, 0.75], 0.0, None);
+        assert_eq!(helix.len(), 4);
+        assert!((helix[3].center.y - helix[0].center.y).abs() > 30.0, "螺旋星梯应有三维高度错落");
+    }
+
+    #[test]
+    fn reflection_quad_projects_below_the_original_tile() {
+        let camera = Camera::default();
+        let tile = Tile { center: Vec3::new(0.0, 0.0, 0.0), half: Vec2::new(120.0, 100.0), yaw: 0.0 };
+        let main = tile.screen_quad(&camera, viewport()).unwrap();
+        let refl = tile.reflection_quad(&camera, viewport(), FLOOR_Y).unwrap();
+        assert!(refl[0].y > main[2].y, "倒影顶边应落在画框底边下方");
+        assert!(refl[2].y > refl[0].y, "倒影底边应继续向下延伸");
+    }
+
+    #[test]
+    fn framerate_independence_between_60hz_and_144hz() {
+        // 相同物理时长（0.25s）下，60Hz 与 144Hz 的所有动效轨迹应当严格一致
+        let mut c60 = Carousel::default();
+        let mut c144 = Carousel::default();
+        for c in [&mut c60, &mut c144] {
+            c.set_formation(Formation::Helix);
+            c.focus_on(3);
+            c.set_look(0.8, -0.5);
+            c.lean = 0.09;
+            c.settle();
+        }
+        for _ in 0..15 {
+            c60.advance(1.0 / 60.0);
+        }
+        for _ in 0..36 {
+            c144.advance(1.0 / 144.0);
+        }
+        assert!((c60.scroll - c144.scroll).abs() < 0.002, "scroll: {} vs {}", c60.scroll, c144.scroll);
+        assert!((c60.zoom - c144.zoom).abs() < 0.002, "zoom: {} vs {}", c60.zoom, c144.zoom);
+        assert!(
+            (c60.formation_blend - c144.formation_blend).abs() < 0.002,
+            "formation_blend: {} vs {}",
+            c60.formation_blend,
+            c144.formation_blend
+        );
+        assert!(
+            (c60.look_yaw - c144.look_yaw).abs() < 0.002,
+            "look_yaw: {} vs {}",
+            c60.look_yaw,
+            c144.look_yaw
+        );
+        assert!((c60.lean - c144.lean).abs() < 0.002, "lean: {} vs {}", c60.lean, c144.lean);
+    }
+
+    #[test]
+    fn flywheel_decelerates_and_magnetically_snaps_to_nearest_card() {
+        let mut carousel = Carousel::default();
+        // 模拟向左快滑数帧后松手，进入惯性飞轮与磁吸落槽
+        for _ in 0..6 {
+            carousel.drag_with_dt(Vec2::new(-38.0, 0.0), 8, 1.0 / 60.0);
+            carousel.advance_interactive(1.0 / 60.0, 8, true);
+        }
+        assert!(carousel.scroll_vel > 1.0, "松手前应带有正向角速度: {}", carousel.scroll_vel);
+
+        let mut stopped = false;
+        for _ in 0..300 {
+            if !carousel.advance_interactive(1.0 / 60.0, 8, false) {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "惯性飞轮松手后应在有限时间内丝滑停稳");
+        let nearest = carousel.scroll.round();
+        assert!(
+            (carousel.scroll - nearest).abs() < 0.002,
+            "松手后应柔和磁吸到最近卡片整数位: scroll={}",
+            carousel.scroll
+        );
+        assert!(carousel.lean.abs() < 0.001, "松手后偏转应完全回正: lean={}", carousel.lean);
+    }
+
+    #[test]
+    fn huge_dt_is_clamped_without_jump_or_nan() {
+        let mut carousel = Carousel::default();
+        carousel.focus_on(4);
+        // 模拟窗口切回时出现极端大帧间隔 5.0s，应被钳位至 0.05s 避免瞬间跳切
+        let still_moving = carousel.advance(5.0);
+        assert!(still_moving);
+        assert!(carousel.scroll.is_finite() && carousel.zoom.is_finite());
+        assert!(carousel.zoom < 0.6, "钳位后单帧不应直接瞬移到位: zoom={}", carousel.zoom);
+        assert!(carousel.scroll < 2.5, "钳位后单帧不应直接瞬移到位: scroll={}", carousel.scroll);
+    }
+
+    #[test]
+    fn hover_spring_transitions_smoothly_across_cards() {
+        let mut carousel = Carousel::default();
+        carousel.set_hover(Some(1));
+        carousel.advance(1.0 / 60.0);
+        let early = carousel.hover_weight(1);
+        assert!(early > 0.0 && early < 0.5, "悬停首帧应平滑起步而非硬跳: {early}");
+
+        for _ in 0..60 {
+            carousel.advance(1.0 / 60.0);
+        }
+        assert!((carousel.hover_weight(1) - 1.0).abs() < 0.05);
+
+        // 切换到卡 2 时，卡 1 应平滑回落而卡 2 同时平滑跃起
+        carousel.set_hover(Some(2));
+        carousel.advance(1.0 / 60.0);
+        assert!(carousel.hover_weight(1) > 0.2, "离开卡 1 应柔和回落而非瞬间清零");
+        assert!(carousel.hover_weight(2) > 0.0, "新悬停卡 2 应同步开始跃起");
+
+        for _ in 0..90 {
+            carousel.advance(1.0 / 60.0);
+        }
+        assert!(carousel.hover_weight(1) < 0.01);
+        assert!((carousel.hover_weight(2) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn auto_orbit_reverses_smoothly_at_ends_instead_of_snapping() {
+        let mut carousel = Carousel::default();
+        carousel.auto_orbit = true;
+        carousel.scroll = 2.95;
+        carousel.scroll_target = 2.95;
+        for _ in 0..30 {
+            carousel.advance_interactive(1.0 / 60.0, 4, false);
+        }
+        assert!(
+            carousel.scroll_target >= 2.0 && carousel.scroll_target <= 3.0,
+            "巡展到达末端应柔和折返而不是硬跳回 0: target={}",
+            carousel.scroll_target
+        );
     }
 }

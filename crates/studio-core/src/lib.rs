@@ -6,6 +6,7 @@ pub mod comfy_workflow;
 pub mod danfang;
 pub mod gallery_service;
 pub mod gif_info;
+pub mod html_anim_service;
 pub mod image_adapters;
 pub mod image_gen_config;
 pub mod import_upload;
@@ -19,6 +20,9 @@ mod sha256;
 pub mod ssrf_download;
 pub mod test_route;
 pub mod vault;
+pub mod video_adapters;
+pub mod video_hw;
+pub mod video_presets;
 pub mod video_service;
 pub mod workspace_save;
 pub mod zip_bundle;
@@ -138,6 +142,47 @@ impl StudioCore {
         let image = store.latest_selection_image(session_id)?;
         Some((image.media_type.to_owned(), image.bytes.clone()))
     }
+
+    /// 缓存最近一次合法推送的完整画布 JSON（含 Canva 富节点属性），供桌面端与 Agent 双向同步拉取。
+    pub fn save_canvas_raw_state(&self, session_id: &str, raw: Value) {
+        if let Ok(mut cache) = self.canvas_raw.lock() {
+            cache.insert(session_id.to_owned(), raw);
+        }
+    }
+
+    /// 读取指定画布会话最近一次完整状态快照。
+    pub fn canvas_raw_state(&self, session_id: &str) -> Option<Value> {
+        self.canvas_raw.lock().ok()?.get(session_id)
+    }
+}
+
+/// 内存中最多保留的画布原始状态会话数，防止任意 sessionId 撑爆内存。
+const MAX_CANVAS_RAW_SESSIONS: usize = 32;
+
+#[derive(Default)]
+struct CanvasRawCache {
+    entries: std::collections::VecDeque<(String, Value)>,
+}
+
+impl CanvasRawCache {
+    fn insert(&mut self, session_id: String, raw: Value) {
+        if let Some(pos) = self.entries.iter().position(|(id, _)| id == &session_id) {
+            self.entries.remove(pos);
+        } else {
+            while self.entries.len() >= MAX_CANVAS_RAW_SESSIONS {
+                self.entries.pop_front();
+            }
+        }
+        self.entries.push_back((session_id, raw));
+    }
+
+    fn get(&self, session_id: &str) -> Option<Value> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, value)| value.clone())
+    }
 }
 
 pub struct StudioCore {
@@ -153,6 +198,8 @@ pub struct StudioCore {
     /// 持久化会让「新会话」变成「恢复上次」，那不是用户想要的。
     /// 用 Mutex 而不是无锁：客户端推送来自多个 HTTP 请求，写要串行。
     canvas: Mutex<crate::canvas_state::CanvasStateStore>,
+    /// 最近一次合法画布推送的完整 JSON 镜像（供 Agent / 桌面端双向共创拉取，上限 32 会话）。
+    canvas_raw: Mutex<CanvasRawCache>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -160,6 +207,8 @@ pub struct StudioCore {
 enum ImageJobPayload {
     Generate(ImageGenerateRequest),
     Edit(ImageEditRequest),
+    VideoGenerate(studio_api::VideoGenerateRequest),
+    HtmlAnimation(studio_api::HtmlAnimationRenderRequest),
 }
 
 /// 一次图像请求要用到的全部 provider 侧状态。provider 决定打哪个适配器 ——
@@ -401,7 +450,7 @@ impl StudioCore {
         std::fs::create_dir_all(&data_dir)?;
         let conn = Connection::open(data_dir.join("studio.sqlite3"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            r#"PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS profiles (
                id TEXT PRIMARY KEY NOT NULL,
@@ -435,7 +484,9 @@ impl StudioCore {
                title TEXT NOT NULL,
                project_json TEXT NOT NULL,
                updated_at TEXT NOT NULL
-             );",
+             );
+             UPDATE jobs SET state = trim(state, '"') WHERE state LIKE '"%"';
+            "#,
         )?;
         Ok(Self {
             data_dir,
@@ -446,6 +497,7 @@ impl StudioCore {
             provider_credential_override: _test_provider_credential
                 .map(|credential| Mutex::new(Some(credential))),
             canvas: Mutex::new(crate::canvas_state::CanvasStateStore::new()),
+            canvas_raw: Mutex::new(CanvasRawCache::default()),
         })
     }
 
@@ -602,29 +654,45 @@ impl StudioCore {
             .lock()
             .map_err(|_| CoreError::InvalidProfile("profile store lock poisoned".into()))?;
         let mut stmt = db.prepare("SELECT id, label, provider, base_url, model, text_model, models_json FROM profiles ORDER BY label, id")?;
+        // ★ 一行坏数据不该毁掉整个列表。
+        //
+        //   2026-12-01 实测踩到：我用脚本手工往 profiles 表塞了一行，
+        //   `models_json` 写成了 `{"image": [...]}`（数组）而不是
+        //   `{"模型名": {能力对象}}`。于是这一行反序列化失败，
+        //   错误一路冒泡出去 —— **GET /profiles 整个回 500**，
+        //   界面上一条渠道都看不到，用户完全无法自救（他没有别的入口能改这行）。
+        //
+        //   这里改成：解析失败就**跳过这一行并打印**，其余渠道照常列出。
+        //   代价是那一行在界面上消失（而不是让整个功能消失）；
+        //   收益是用户还能看见别的渠道、还能新建、还能覆盖掉坏的那条。
         let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
             let models_json: String = row.get(6)?;
-            let models: BTreeMap<String, ModelCapability> = serde_json::from_str(&models_json)
-                .map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        6,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-            Ok((
-                row.get::<_, String>(0)?,
+            let models: BTreeMap<String, ModelCapability> = match serde_json::from_str(&models_json) {
+                Ok(models) => models,
+                Err(error) => {
+                    eprintln!(
+                        "跳过渠道 {id}：models_json 解析失败（{error}），该行不会出现在列表里"
+                    );
+                    return Ok(None);
+                }
+            };
+            Ok(Some((
+                id,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 models,
-            ))
+            )))
         })?;
         let mut profiles = Vec::new();
         for row in rows {
-            let (id, label, provider, base_url, model, text_model, models) = row?;
+            // 上面解析失败的行会返回 None —— 跳过它，别让一行坏数据毁掉整个列表。
+            let Some((id, label, provider, base_url, model, text_model, models)) = row? else {
+                continue;
+            };
             let credential_configured = self.provider_credential_configured(&id);
             // 选择器的候选 = 配置里的默认模型在前 + 能力表里的 + 端点发现的。
             //
@@ -1001,6 +1069,8 @@ impl StudioCore {
             "image/jpeg" => "jpg",
             "image/webp" => "webp",
             "image/gif" => "gif",
+            "video/mp4" => "mp4",
+            "video/webm" => "webm",
             _ => return Ok(None),
         };
         Ok(Some((
@@ -1063,6 +1133,11 @@ impl StudioCore {
         let count = match &payload {
             ImageJobPayload::Generate(request) => request.count.unwrap_or(1).clamp(1, 4),
             ImageJobPayload::Edit(_) => 1,
+            ImageJobPayload::VideoGenerate(_) | ImageJobPayload::HtmlAnimation(_) => {
+                return Err(CoreError::InvalidProfile(
+                    "video/animation jobs must run via their dedicated runners".into(),
+                ));
+            }
         };
         // ★ 多张生成改成「并发 2 + 每张独立成败」，照 dsh-image-gen 的 runPool。
         //
@@ -1091,6 +1166,9 @@ impl StudioCore {
                     match payload_ref {
                         ImageJobPayload::Generate(request) => self.generate_image_once(request).await,
                         ImageJobPayload::Edit(request) => self.edit_image_once(request).await,
+                        ImageJobPayload::VideoGenerate(_) | ImageJobPayload::HtmlAnimation(_) => {
+                            Err(ApiError::invalid("unsupported payload in image runner"))
+                        }
                     }
                     .map_err(|error| (index, error))
                     // 成功也要带上 index 才能保序，所以这里统一包一层。
@@ -1177,6 +1255,244 @@ impl StudioCore {
                 receipt.state = JobState::Failed;
                 receipt.progress_percent = None;
                 receipt.error = Some(error);
+            }
+        }
+        receipt.updated_at = Utc::now().to_rfc3339();
+        self.save_job(&receipt)?;
+        Ok(receipt)
+    }
+
+    /// 入队一个云端 API 视频生成任务（支持文生视频及图库首尾帧图生视频）。
+    pub fn enqueue_video_generate_job(
+        &self,
+        request_id: Uuid,
+        request: &studio_api::VideoGenerateRequest,
+    ) -> Result<(JobReceipt, bool), CoreError> {
+        request
+            .validate()
+            .map_err(|err| CoreError::InvalidProfile(err.message))?;
+        self.enqueue_payload(request_id, &ImageJobPayload::VideoGenerate(request.clone()))
+    }
+
+    /// 入队一个 HTML/CSS/Canvas 代码动画渲染任务。
+    pub fn enqueue_html_animation_job(
+        &self,
+        request_id: Uuid,
+        request: &studio_api::HtmlAnimationRenderRequest,
+    ) -> Result<(JobReceipt, bool), CoreError> {
+        request
+            .validate()
+            .map_err(|err| CoreError::InvalidProfile(err.message))?;
+        self.enqueue_payload(request_id, &ImageJobPayload::HtmlAnimation(request.clone()))
+    }
+
+    /// 读取图库资产用于首尾帧参考图输入（限 16 MiB）。
+    fn load_video_frame_input(
+        &self,
+        job_id_str: Option<&str>,
+        asset_id_str: Option<&str>,
+    ) -> Result<Option<crate::video_adapters::VideoFrameInput>, ApiError> {
+        let (Some(jid), Some(aid)) = (job_id_str, asset_id_str) else {
+            return Ok(None);
+        };
+        let job_id = Uuid::parse_str(jid).map_err(|_| ApiError::invalid("invalid frame jobId"))?;
+        let asset_id = Uuid::parse_str(aid).map_err(|_| ApiError::invalid("invalid frame assetId"))?;
+        let (path, media_type) = self
+            .image_asset_path(job_id, asset_id)
+            .map_err(|_| internal_provider_error())?
+            .ok_or_else(|| ApiError {
+                code: ApiErrorCode::JobNotFound,
+                message: format!("Reference frame asset {asset_id} was not found"),
+                retryable: false,
+            })?;
+        let bytes = std::fs::read(&path).map_err(|_| ApiError::invalid("failed to read reference frame"))?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(ApiError::invalid("reference frame exceeds 16 MiB limit"));
+        }
+        Ok(Some(crate::video_adapters::VideoFrameInput { media_type, bytes }))
+    }
+
+    /// 执行云端 API 视频生成任务，实时写入进度并在成功后可选自动挂入视频工程时间线。
+    pub async fn run_video_generate_job(
+        &self,
+        job_id: Uuid,
+        video_service: Option<&crate::video_service::VideoService>,
+    ) -> Result<JobReceipt, CoreError> {
+        let mut receipt = match self.get_job(job_id)? {
+            Some(value) => value,
+            None => return Err(CoreError::InvalidProfile("job disappeared before execution".into())),
+        };
+        if receipt.state != JobState::Queued {
+            return Ok(receipt);
+        }
+        let ImageJobPayload::VideoGenerate(request) = self.image_job_payload(job_id)? else {
+            return Err(CoreError::InvalidProfile("job payload is not video_generate".into()));
+        };
+        receipt.state = JobState::Running;
+        receipt.progress_percent = Some(5);
+        receipt.updated_at = Utc::now().to_rfc3339();
+        self.save_job(&receipt)?;
+
+        let result: Result<ArtifactRef, ApiError> = async {
+            let pctx = self.image_provider_context(&request.profile_id, request.model.as_deref(), false)?;
+            let config = self.image_gen_config();
+            let allow_http_loopback = pctx.base_url.scheme() == "http";
+            let vctx = crate::video_adapters::VideoProviderContext {
+                provider: pctx.provider,
+                base_url: pctx.base_url.as_str().trim_end_matches('/').to_owned(),
+                api_key: crate::video_adapters::Zeroizing::new(pctx.api_key),
+                model: pctx.model,
+                timeout_ms: config.effective_video_timeout_ms(),
+                allow_http_loopback,
+            };
+            let first = self.load_video_frame_input(
+                request.first_frame_job_id.as_deref(),
+                request.first_frame_asset_id.as_deref(),
+            )?;
+            let last = self.load_video_frame_input(
+                request.last_frame_job_id.as_deref(),
+                request.last_frame_asset_id.as_deref(),
+            )?;
+            let asset_id = Uuid::new_v4();
+            let asset_dir = self.data_dir.join("assets").join(job_id.to_string());
+            std::fs::create_dir_all(&asset_dir).map_err(|_| internal_provider_error())?;
+            let raw_dest = asset_dir.join(format!("{asset_id}.download"));
+            let outcome = crate::video_adapters::generate_cloud_video(
+                &vctx,
+                &request,
+                first.as_ref(),
+                last.as_ref(),
+                &raw_dest,
+                |pct, _| {
+                    if let Ok(Some(mut cur)) = self.get_job(job_id) {
+                        if cur.state == JobState::Running {
+                            cur.progress_percent = Some(pct.clamp(5, 96));
+                            cur.updated_at = Utc::now().to_rfc3339();
+                            let _ = self.save_job(&cur);
+                        }
+                    }
+                },
+            )
+            .await
+            .map_err(ApiError::from)?;
+
+            let ext = if outcome.media_type == "video/webm" { "webm" } else { "mp4" };
+            let final_path = asset_dir.join(format!("{asset_id}.{ext}"));
+            std::fs::rename(&raw_dest, &final_path).map_err(|_| internal_provider_error())?;
+
+            if let (Some(vs), Some(project_id)) = (video_service, request.attach_to_project_id.as_deref()) {
+                let clip_name = format!("AI视频-{}", &asset_id.to_string()[..8]);
+                if let Ok(media) = vs.register_external_video_file(&final_path, &clip_name) {
+                    let _ = vs.add_clip(project_id, &media.media_id);
+                }
+            }
+            Ok(ArtifactRef {
+                asset_id: asset_id.to_string(),
+                media_type: outcome.media_type,
+                bytes: outcome.bytes,
+                width: outcome.width,
+                height: outcome.height,
+                saved_to: Some(final_path.to_string_lossy().into_owned()),
+                save_error: None,
+            })
+        }
+        .await;
+
+        match result {
+            Ok(artifact) => {
+                receipt.state = JobState::Succeeded;
+                receipt.progress_percent = Some(100);
+                receipt.artifacts.push(artifact);
+            }
+            Err(error) => {
+                receipt.state = JobState::Failed;
+                receipt.progress_percent = None;
+                receipt.error = Some(error);
+            }
+        }
+        receipt.updated_at = Utc::now().to_rfc3339();
+        self.save_job(&receipt)?;
+        Ok(receipt)
+    }
+
+    /// 同步执行 HTML 代码动画渲染任务（供 Server 在 `spawn_blocking` 中调用），实时回写进度并可选自动挂入视频工程。
+    pub fn run_html_animation_job_blocking(
+        &self,
+        job_id: Uuid,
+        video_service: Option<&crate::video_service::VideoService>,
+    ) -> Result<JobReceipt, CoreError> {
+        let mut receipt = match self.get_job(job_id)? {
+            Some(value) => value,
+            None => return Err(CoreError::InvalidProfile("job disappeared before execution".into())),
+        };
+        if receipt.state != JobState::Queued {
+            return Ok(receipt);
+        }
+        let ImageJobPayload::HtmlAnimation(request) = self.image_job_payload(job_id)? else {
+            return Err(CoreError::InvalidProfile("job payload is not html_animation".into()));
+        };
+        receipt.state = JobState::Running;
+        receipt.progress_percent = Some(4);
+        receipt.updated_at = Utc::now().to_rfc3339();
+        self.save_job(&receipt)?;
+
+        let asset_id = Uuid::new_v4();
+        let ext = if request.resolved_format() == "webm" { "webm" } else { "mp4" };
+        let media_type = if ext == "webm" { "video/webm" } else { "video/mp4" };
+        let asset_dir = self.data_dir.join("assets").join(job_id.to_string());
+        if let Err(err) = std::fs::create_dir_all(&asset_dir) {
+            receipt.state = JobState::Failed;
+            receipt.error = Some(ApiError {
+                code: ApiErrorCode::InternalError,
+                message: format!("Failed to create asset directory: {err}"),
+                retryable: false,
+            });
+            receipt.updated_at = Utc::now().to_rfc3339();
+            self.save_job(&receipt)?;
+            return Ok(receipt);
+        }
+        let final_path = asset_dir.join(format!("{asset_id}.{ext}"));
+        let svc = crate::html_anim_service::HtmlAnimService::new(self.data_dir.clone());
+        match svc.render_to_file(&request, &final_path, |pct| {
+            if let Ok(Some(mut cur)) = self.get_job(job_id) {
+                if cur.state == JobState::Running {
+                    cur.progress_percent = Some(pct.clamp(5, 96));
+                    cur.updated_at = Utc::now().to_rfc3339();
+                    let _ = self.save_job(&cur);
+                }
+            }
+        }) {
+            Ok(out) => {
+                if let (Some(vs), Some(project_id)) = (video_service, request.attach_to_project_id.as_deref()) {
+                    let clip_name = request
+                        .title
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("HTML代码动画");
+                    if let Ok(media) = vs.register_external_video_file(&final_path, clip_name) {
+                        let _ = vs.add_clip(project_id, &media.media_id);
+                    }
+                }
+                receipt.state = JobState::Succeeded;
+                receipt.progress_percent = Some(100);
+                receipt.artifacts.push(ArtifactRef {
+                    asset_id: asset_id.to_string(),
+                    media_type: media_type.to_owned(),
+                    bytes: out.bytes,
+                    width: Some(out.width),
+                    height: Some(out.height),
+                    saved_to: Some(final_path.to_string_lossy().into_owned()),
+                    save_error: None,
+                });
+            }
+            Err(message) => {
+                receipt.state = JobState::Failed;
+                receipt.progress_percent = None;
+                receipt.error = Some(ApiError {
+                    code: ApiErrorCode::UpstreamError,
+                    message,
+                    retryable: false,
+                });
             }
         }
         receipt.updated_at = Utc::now().to_rfc3339();
@@ -1337,24 +1653,47 @@ impl StudioCore {
                 "未配置工作区（workspaceRoot / CREATIVE_STUDIO_WORKSPACE）".into(),
             ));
         };
-        // 复用 gallery 那份取原始字节的实现 —— 它已经处理了扩展名与路径拼法，
-        // 在这里重写一遍必然会和它漂移。
-        // GalleryError 与 CoreError 是两套错误类型，这里显式转一次：
-        // 加 `From` 会让两个模块的错误语义被抹平，而这里只是「取不到原图」一件事。
-        let Some((bytes, media_type)) = self
-            .original_asset_bytes(job_id, asset_id)
-            .map_err(|error| CoreError::InvalidProfile(format!("读取作品原图失败：{error}")))?
-        else {
+        let located = match self
+            .original_asset_file(job_id, asset_id)
+            .map_err(|error| CoreError::InvalidProfile(format!("定位作品原文件失败：{error}")))?
+        {
+            Some(found) => Some(found),
+            None => self
+                .original_video_export_file(job_id, asset_id)
+                .map_err(|error| {
+                    CoreError::InvalidProfile(format!("定位视频导出文件失败：{error}"))
+                })?,
+        };
+        let Some((source_path, media_type)) = located else {
             return Ok(None);
         };
-        let path = crate::workspace_save::save_image_to_workspace(
-            &root,
-            &config.workspace_folder,
-            &asset_id.to_string(),
-            &media_type,
-            &bytes,
-        )
-        .map_err(|error| CoreError::InvalidProfile(format!("写入工作区失败：{error}")))?;
+        let path = if media_type.starts_with("video/") {
+            // 视频资产可能远大于图片 64 MiB 内存上限：直接流式拷贝 + 同目录原子改名落盘。
+            crate::workspace_save::save_file_to_workspace(
+                &root,
+                &config.workspace_folder,
+                &asset_id.to_string(),
+                &media_type,
+                &source_path,
+            )
+            .map_err(|error| CoreError::InvalidProfile(format!("写入工作区失败：{error}")))?
+        } else {
+            // 图片沿用既有有界读取与保存路径，保持图片行为与校验 100% 不变。
+            let Some((bytes, img_media_type)) = self
+                .original_asset_bytes(job_id, asset_id)
+                .map_err(|error| CoreError::InvalidProfile(format!("读取作品原图失败：{error}")))?
+            else {
+                return Ok(None);
+            };
+            crate::workspace_save::save_image_to_workspace(
+                &root,
+                &config.workspace_folder,
+                &asset_id.to_string(),
+                &img_media_type,
+                &bytes,
+            )
+            .map_err(|error| CoreError::InvalidProfile(format!("写入工作区失败：{error}")))?
+        };
         Ok(Some(strip_verbatim_prefix(&path.to_string_lossy())))
     }
 
@@ -1367,7 +1706,7 @@ impl StudioCore {
             "UPDATE jobs SET state=?2,receipt_json=?3,updated_at=?4 WHERE id=?1",
             params![
                 receipt.job_id.to_string(),
-                serde_json::to_string(&receipt.state)?,
+                receipt.state.as_str(),
                 serde_json::to_string(receipt)?,
                 receipt.updated_at
             ],
@@ -2345,34 +2684,30 @@ async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<V
     Ok(bytes)
 }
 
-async fn read_provider_image(
-    response: reqwest::Response,
-    client: &reqwest::Client,
-    provider_origin: &reqwest::Url,
-    expected_format: Option<OutputFormat>,
-    expected_gif_frames: Option<u8>,
-) -> Result<GeneratedImage, ApiError> {
-    read_provider_image_with(
-        response,
-        client,
-        provider_origin,
-        expected_format,
-        expected_gif_frames,
-        false,
-    )
-    .await
-}
-
-/// `allow_cross_origin`：DashScope / xAI / Seedream / 智谱把成品图放在自己的对象存储域名上，
-/// 与 API 域名不同源 —— 只认同源会把「图其实已经生成好了」判成失败。
-/// 放开的是「哪个域」，没放开「能不能指向内网、能不能带凭据」，这两条仍在下面守着。
 async fn read_provider_image_with(
     response: reqwest::Response,
     client: &reqwest::Client,
     provider_origin: &reqwest::Url,
     expected_format: Option<OutputFormat>,
     expected_gif_frames: Option<u8>,
-    allow_cross_origin: bool,
+    _allow_cross_origin: bool,
+) -> Result<GeneratedImage, ApiError> {
+    read_provider_image(
+        response,
+        client,
+        provider_origin,
+        expected_format,
+        expected_gif_frames,
+    )
+    .await
+}
+
+async fn read_provider_image(
+    response: reqwest::Response,
+    client: &reqwest::Client,
+    provider_origin: &reqwest::Url,
+    expected_format: Option<OutputFormat>,
+    expected_gif_frames: Option<u8>,
 ) -> Result<GeneratedImage, ApiError> {
     if !response.status().is_success() {
         let status = response.status();
@@ -2402,7 +2737,20 @@ async fn read_provider_image_with(
             message: "Provider response did not include an image".into(),
             retryable: false,
         })?;
-    let bytes = if let Some(encoded) = item.get("b64_json").and_then(Value::as_str) {
+    // ★ 2026-12-02 真机踩到：中转站回 `"b64_json": ""` 同时给 `url`。
+    //   原来空串也走 b64 分支，解出 0 字节，再被 validate 当成「超过 64 MiB」报出来 ——
+    //   一条完全误导的错误。空串视为没给，落到 url 分支；
+    //   顺带剥掉偶见的 `data:image/png;base64,` 前缀（有的中转站把 data URL 塞进 b64_json）。
+    let encoded_image = item
+        .get("b64_json")
+        .and_then(Value::as_str)
+        .map(|text| text.trim())
+        .map(|text| match text.strip_prefix("data:") {
+            Some(rest) => rest.split_once(',').map(|(_, payload)| payload).unwrap_or(""),
+            None => text,
+        })
+        .filter(|text| !text.is_empty());
+    let bytes = if let Some(encoded) = encoded_image {
         let decoded_size = encoded.len().saturating_mul(3) / 4;
         if encoded.len() > MAX_IMAGE_BYTES.saturating_mul(4) / 3 + 8 {
             return Err(image_too_large());
@@ -2424,36 +2772,56 @@ async fn read_provider_image_with(
         }
         let url = reqwest::Url::parse(location)
             .map_err(|_| ApiError::invalid("Provider image URL is invalid"))?;
-        // 跨源只对声明了 allow_cross_origin 的适配器开，且目标仍须是 HTTPS 或回环地址 ——
-        // 否则一条被篡改的响应就能把服务端当跳板去拉内网。
-        let same_origin = url.origin() == provider_origin.origin();
-        let cross_origin_allowed = allow_cross_origin && provider_url_may_receive_key(&url);
-        if (!same_origin && !cross_origin_allowed)
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
             return Err(ApiError {
                 code: ApiErrorCode::UpstreamError,
-                message:
-                    "Provider image URL must be same-origin and contain no credentials or fragment"
-                        .into(),
+                message: "Provider image URL must contain no credentials or fragment".into(),
                 retryable: false,
             });
         }
-        let image_response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| provider_unreachable())?;
-        if !image_response.status().is_success() {
-            return Err(ApiError {
-                code: ApiErrorCode::UpstreamError,
-                message: "Provider image URL returned a non-success status".into(),
-                retryable: image_response.status().is_server_error(),
-            });
+        // ★ 2026-12-02 真机踩到：中转站也把成品图放在跨源 CDN / OSS 上，同时回 `"b64_json": ""`。
+        //   - 同源：走原直连（含本机 mock 与回环中转）。
+        //   - 跨源：绝不走直连（防 SSRF 打到内网/回环），强制交给 `ssrf_download::download_public_image`
+        //     （只放公网 HTTPS:443，私网与回环黑名单 + DNS 钉扎）。
+        let same_origin = url.origin() == provider_origin.origin();
+        if same_origin {
+            if !provider_url_may_receive_key(&url) {
+                return Err(ApiError {
+                    code: ApiErrorCode::UpstreamError,
+                    message: "Provider image URL must use HTTPS or loopback HTTP".into(),
+                    retryable: false,
+                });
+            }
+            let image_response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| provider_unreachable())?;
+            if !image_response.status().is_success() {
+                return Err(ApiError {
+                    code: ApiErrorCode::UpstreamError,
+                    message: "Provider image URL returned a non-success status".into(),
+                    retryable: image_response.status().is_server_error(),
+                });
+            }
+            read_limited(image_response, MAX_IMAGE_BYTES).await?
+        } else {
+            let options = crate::ssrf_download::DownloadOptions {
+                max_bytes: MAX_IMAGE_BYTES,
+                timeout_ms: 60_000,
+                allow_http: false,
+                allow_fake_ip_domain: true,
+            };
+            let (downloaded, _content_type) =
+                crate::ssrf_download::download_public_image_with(location, &options)
+                    .await
+                    .map_err(|error| ApiError {
+                        code: ApiErrorCode::UpstreamError,
+                        message: format!("下载上游跨源成品图失败：{error}"),
+                        retryable: false,
+                    })?;
+            downloaded
         }
-        read_limited(image_response, MAX_IMAGE_BYTES).await?
     } else {
         return Err(ApiError {
             code: ApiErrorCode::UnsupportedCapability,
@@ -2477,7 +2845,15 @@ fn validate_provider_image(
     expected_format: Option<OutputFormat>,
     expected_gif_frames: Option<u8>,
 ) -> Result<(Vec<u8>, String, u32, u32), ApiError> {
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.is_empty() {
+        // 空和超大是两回事，别共用一句「超过 64 MiB」。
+        return Err(ApiError {
+            code: ApiErrorCode::UpstreamError,
+            message: "Provider returned an empty image (0 bytes)".into(),
+            retryable: true,
+        });
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
         return Err(image_too_large());
     }
     let mime = sniff_image_mime(&bytes).ok_or_else(|| ApiError {
@@ -3018,6 +3394,34 @@ mod tests {
         std::fs::remove_dir_all(data_dir).ok();
     }
 
+    /// ★ 2026-12-02 真机：中转站回空 b64_json，原来被报成「超过 64 MiB」。
+    /// 这里锁两件事：data URL 塞进 b64_json 也能解；空 b64 且无 url 时报「空图」而不是「超大」。
+    #[tokio::test]
+    async fn data_url_in_b64_is_decoded_and_empty_b64_is_not_reported_as_too_large() {
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(png_bytes()));
+        let body = json!({"data": [{"b64_json": data_url}]}).to_string().into_bytes();
+        let (base_url, _server) = spawn_provider(200, body);
+        let (core, data_dir) = open_mock_core(base_url);
+        let request_id = Uuid::new_v4();
+        let (queued, _) = core.enqueue_image_job(request_id, &request(request_id, Some(OutputFormat::Png), None)).unwrap();
+        let done = core.run_image_job(queued.job_id).await.unwrap();
+        assert_eq!(done.state, JobState::Succeeded, "data URL 应当能解：{:?}", done.error);
+        std::fs::remove_dir_all(data_dir).ok();
+
+        let empty = json!({"data": [{"b64_json": ""}]}).to_string().into_bytes();
+        let (base_url, _server) = spawn_provider(200, empty);
+        let (core, data_dir) = open_mock_core(base_url);
+        let request_id = Uuid::new_v4();
+        let (queued, _) = core.enqueue_image_job(request_id, &request(request_id, Some(OutputFormat::Png), None)).unwrap();
+        let outcome = core.run_image_job(queued.job_id).await;
+        let message = match outcome {
+            Ok(receipt) => receipt.error.map(|error| error.message).unwrap_or_default(),
+            Err(error) => error.to_string(),
+        };
+        assert!(!message.contains("64 MiB"), "空图不该被说成超大：{message}");
+        std::fs::remove_dir_all(data_dir).ok();
+    }
+
     /// 渠道没填能力表时，模型名仍然要能出图。
     ///
     /// 锁的是断点②：dsh-image-gen 从不要求「每个模型先登记能力」，它拿字符串就用。
@@ -3059,7 +3463,7 @@ mod tests {
     ///
     /// # 为什么这条非写不可
     ///
-    /// 2026-12-01 我用 Python 直接打 api2.ssll.asia 验证过「中转站能出图」，
+    /// 曾用脚本直接对上游兼容接口验证过「中转站能出图」，
     /// 但那是**绕过应用**的：请求是我拼的、响应是我解的。
     /// 应用里的 `generate_openai_image_with` 一次都没被执行过 ——
     /// 它编译通过、有 mock 测试，却从没在真上游跑过。
@@ -3092,21 +3496,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("studio-core-live-{}", Uuid::new_v4()));
         let core = StudioCore::open_at_for_test(&dir).unwrap();
 
-        // 真实中转站 + 真实模型名（2026-12-01 从 /models 拉到的那 7 个之一）
+        let base_url = std::env::var("STUDIO_LIVE_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://api.example.com/v1".into());
         let profile = ProfileUpsertRequest {
-            label: "SSLL 中转站".into(),
+            label: "兼容中转站".into(),
             provider: "openai-compat".into(),
-            base_url: "https://api2.ssll.asia/v1".into(),
+            base_url,
             model: "gpt-image-2.6-sunburst".into(),
             text_model: None,
             models: BTreeMap::new(),
         };
-        core.upsert_profile("live-ssll", profile).expect("渠道该能保存");
-        core.store_provider_credential("live-ssll", &secret)
+        core.upsert_profile("live-compat", profile).expect("渠道该能保存");
+        core.store_provider_credential("live-compat", &secret)
             .expect("密钥该能写入");
 
         let mut generate = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
-        generate.profile_id = "live-ssll".into();
+        generate.profile_id = "live-compat".into();
         generate.model = Some("gpt-image-2.6-sunburst".into());
         generate.prompt = "a single small red circle centered on a plain white background".into();
         generate.size = "1024x1024".into();
@@ -3179,20 +3586,24 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("studio-core-gif-{}", Uuid::new_v4()));
         let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let base_url = std::env::var("STUDIO_LIVE_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://api.example.com/v1".into());
         let profile = ProfileUpsertRequest {
-            label: "SSLL 中转站".into(),
+            label: "兼容中转站".into(),
             provider: "openai-compat".into(),
-            base_url: "https://api2.ssll.asia/v1".into(),
+            base_url,
             model: "gpt-image-2.6-sunburst".into(),
             text_model: None,
             models: BTreeMap::new(),
         };
-        core.upsert_profile("gif-ssll", profile).expect("渠道该能保存");
-        core.store_provider_credential("gif-ssll", &secret)
+        core.upsert_profile("gif-compat", profile).expect("渠道该能保存");
+        core.store_provider_credential("gif-compat", &secret)
             .expect("密钥该能写入");
 
         let mut generate = request(Uuid::new_v4(), Some(OutputFormat::Gif), Some(4));
-        generate.profile_id = "gif-ssll".into();
+        generate.profile_id = "gif-compat".into();
         generate.model = Some("gpt-image-2.6-sunburst".into());
         generate.prompt = "a small red ball bouncing, four frames".into();
         generate.size = "1024x1024".into();
@@ -3604,25 +4015,32 @@ mod tests {
         let _ = server.join().unwrap();
         drop(core);
 
-        let body = json!({"data": [{"url": "https://elsewhere.invalid/image.png"}]})
-            .to_string()
-            .into_bytes();
-        let (base_url, server) = spawn_provider(200, body);
-        let (other_core, other_dir) = open_mock_core(base_url);
-        let request_id = Uuid::new_v4();
-        let request = request(request_id, Some(OutputFormat::Png), None);
-        assert!(
-            other_core
+        for blocked_url in [
+            "http://127.0.0.1:47321/secret.png",
+            "https://192.168.1.1/secret.png",
+            "https://elsewhere.invalid/image.png",
+        ] {
+            let body = json!({"data": [{"url": blocked_url}]})
+                .to_string()
+                .into_bytes();
+            let (base_url, server) = spawn_provider(200, body);
+            let (other_core, other_dir) = open_mock_core(base_url);
+            let request_id = Uuid::new_v4();
+            let request = request(request_id, Some(OutputFormat::Png), None);
+            let message = other_core
                 .generate_image_once(&request)
                 .await
                 .unwrap_err()
-                .message
-                .contains("same-origin")
-        );
-        let _ = server.join().unwrap();
-        drop(other_core);
+                .message;
+            assert!(
+                message.contains("跨源") || message.contains("SSRF") || message.contains("失败"),
+                "跨源非法或不可达地址必须被安全拒绝：{blocked_url} -> {message}"
+            );
+            let _ = server.join().unwrap();
+            drop(other_core);
+            std::fs::remove_dir_all(other_dir).unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
-        std::fs::remove_dir_all(other_dir).unwrap();
     }
 
     /// 智谱没有图像编辑端点：必须在分派前拦住并说清楚原因，
@@ -4020,8 +4438,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("studio-core-ws-none-{}", Uuid::new_v4()));
         let core = StudioCore::open_at_for_test(&dir).unwrap();
-        // ★ 默认值现在有工作区目录（爀曦 2026-11-30 指定），所以这里要显式清空
-        //   才能测「未配置」这条路径 —— 否则测的就不是它了。
+        // 显式清空 workspace_root 以测试「未配置工作区」路径。
         let mut stored = core.image_gen_config();
         stored.workspace_root = None;
         let artifact = core
@@ -4112,6 +4529,158 @@ mod tests {
         invalid.provider = "midjourney".into();
         let error = core.save_image_gen_config(&invalid).unwrap_err();
         assert!(format!("{error}").contains("midjourney"));
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn canvas_raw_cache_evicts_oldest_sessions_beyond_capacity() {
+        let dir = std::env::temp_dir().join(format!("studio-core-canvas-cap-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        for i in 0..MAX_CANVAS_RAW_SESSIONS {
+            core.save_canvas_raw_state(&format!("s-{i}"), json!({"idx": i}));
+        }
+        // 刷新 s-0，使其成为最新，下一个被淘汰的应为 s-1
+        core.save_canvas_raw_state("s-0", json!({"idx": 1000}));
+        core.save_canvas_raw_state("s-new-1", json!({"idx": 32}));
+        core.save_canvas_raw_state("s-new-2", json!({"idx": 33}));
+
+        assert_eq!(core.canvas_raw_state("s-0"), Some(json!({"idx": 1000})));
+        assert_eq!(core.canvas_raw_state("s-1"), None);
+        assert_eq!(core.canvas_raw_state("s-2"), None);
+        assert_eq!(core.canvas_raw_state("s-3"), Some(json!({"idx": 3})));
+        assert_eq!(core.canvas_raw_state("s-new-1"), Some(json!({"idx": 32})));
+        assert_eq!(core.canvas_raw_state("s-new-2"), Some(json!({"idx": 33})));
+
+        let count = core.canvas_raw.lock().unwrap().entries.len();
+        assert_eq!(count, MAX_CANVAS_RAW_SESSIONS);
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_asset_to_workspace_streams_mp4_and_webm_videos() {
+        let dir = std::env::temp_dir().join(format!("studio-core-save-vid-{}", Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut config = ImageGenConfig::default();
+        config.workspace_root = Some(workspace.to_string_lossy().into_owned());
+        core.save_image_gen_config(&config).unwrap();
+
+        // 1. jobs 表里的视频资产（云端生成 / HTML 动画）
+        for (ext, mime, payload) in [
+            ("mp4", "video/mp4", b"fake-mp4-video-stream".as_slice()),
+            ("webm", "video/webm", b"fake-webm-video-stream".as_slice()),
+        ] {
+            let job_id = Uuid::new_v4();
+            let asset_id = Uuid::new_v4();
+            let now = Utc::now().to_rfc3339();
+            let receipt = JobReceipt {
+                request_id: Uuid::new_v4(),
+                job_id,
+                state: JobState::Succeeded,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                progress_percent: Some(100),
+                error: None,
+                artifacts: vec![ArtifactRef {
+                    asset_id: asset_id.to_string(),
+                    media_type: mime.to_owned(),
+                    bytes: payload.len() as u64,
+                    width: Some(1280),
+                    height: Some(720),
+                    saved_to: None,
+                    save_error: None,
+                }],
+            };
+            {
+                let db = core.db.lock().unwrap();
+                db.execute(
+                    "INSERT INTO jobs(id,request_id,state,payload_json,receipt_json,created_at,updated_at) VALUES(?1,?2,'succeeded','{}',?3,?4,?4)",
+                    params![
+                        job_id.to_string(),
+                        receipt.request_id.to_string(),
+                        serde_json::to_string(&receipt).unwrap(),
+                        now
+                    ],
+                )
+                .unwrap();
+            }
+            let asset_dir = core.data_dir.join("assets").join(job_id.to_string());
+            std::fs::create_dir_all(&asset_dir).unwrap();
+            std::fs::write(asset_dir.join(format!("{asset_id}.{ext}")), payload).unwrap();
+
+            let saved = core
+                .save_asset_to_workspace(job_id, asset_id)
+                .expect("视频另存工作区不应失败")
+                .expect("应返回保存后的路径");
+            assert!(saved.ends_with(&format!(".{ext}")), "路径扩展名不对：{saved}");
+            assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        }
+
+        // 2. video_export_jobs 表里的视频导出产物
+        let export_job = Uuid::new_v4();
+        let export_asset = Uuid::new_v4();
+        let export_bytes = b"nle-exported-mp4-stream";
+        let now = Utc::now().to_rfc3339();
+        let export_receipt = JobReceipt {
+            request_id: Uuid::new_v4(),
+            job_id: export_job,
+            state: JobState::Succeeded,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            progress_percent: Some(100),
+            error: None,
+            artifacts: vec![ArtifactRef {
+                asset_id: export_asset.to_string(),
+                media_type: "video/mp4".to_owned(),
+                bytes: export_bytes.len() as u64,
+                width: Some(1920),
+                height: Some(1080),
+                saved_to: None,
+                save_error: None,
+            }],
+        };
+        {
+            let db = core.db.lock().unwrap();
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS video_export_jobs (
+                   id TEXT PRIMARY KEY NOT NULL,
+                   request_id TEXT NOT NULL UNIQUE,
+                   project_id TEXT NOT NULL,
+                   format TEXT NOT NULL,
+                   state TEXT NOT NULL,
+                   receipt_json TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO video_export_jobs(id,request_id,project_id,format,state,receipt_json,created_at,updated_at) VALUES(?1,?2,'proj','mp4','succeeded',?3,?4,?4)",
+                params![
+                    export_job.to_string(),
+                    export_receipt.request_id.to_string(),
+                    serde_json::to_string(&export_receipt).unwrap(),
+                    now
+                ],
+            )
+            .unwrap();
+        }
+        let exports_dir = core.data_dir.join("video").join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        std::fs::write(exports_dir.join(format!("{export_asset}.mp4")), export_bytes).unwrap();
+
+        let saved_export = core
+            .save_asset_to_workspace(export_job, export_asset)
+            .expect("导出视频另存工作区不应失败")
+            .expect("应返回保存后的路径");
+        assert!(saved_export.ends_with(".mp4"), "路径扩展名不对：{saved_export}");
+        assert_eq!(std::fs::read(&saved_export).unwrap(), export_bytes);
 
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
