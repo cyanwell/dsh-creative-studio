@@ -333,6 +333,10 @@ pub enum ApiCall {
     CanvasGetState { session: String },
     /// 用还没保存的地址和密钥拉一次模型列表
     DiscoverModels { base_url: String, provider: Option<String>, api_key: Option<String> },
+    /// 探测已保存渠道的实际连通性与响应延迟（POST /api/v1/profile-test）
+    TestChannel { profile_id: String },
+    /// 将画板导出的 PNG 字节直接收录到作品图库（POST /api/v1/gallery/import-png）
+    GalleryImportPng { title: String, png_bytes: Vec<u8> },
     /// 从图库删除一张作品（可选同时删工作区本地文件由 Core 决定）
     DeleteAsset { job_id: String, asset_id: String },
     /// 切换某张作品的收藏
@@ -437,6 +441,109 @@ pub enum ApiCall {
     HtmlAnimTemplates,
     HtmlAnimRender {
         payload: Value,
+    },
+    /// Wave 3：从图库图片挂载 V2 画中画/贴纸轨
+    VideoAttachPip {
+        project_id: String,
+        payload: Value,
+    },
+    /// Wave 3：导出视频工程 T1 字幕为标准 SRT
+    VideoExportSrt {
+        project_id: String,
+    },
+    /// Wave 3：拉取云端 TTS 音色目录（临时 API Key 仅本次请求使用）
+    VideoTtsVoices {
+        base_url: String,
+        api_key: String,
+    },
+    /// Wave 3：合成配音并原子挂载至 A1 音轨 + 自动对齐 T1 字幕
+    VideoTtsVoiceover {
+        project_id: String,
+        payload: Value,
+    },
+    /// Wave 3：拉取视频工程 A1 音轨解码后的 48kHz WAV 字节用于实时监听与 VU 电平表
+    VideoFetchAudioWav {
+        media_id: String,
+    },
+    /// Wave 4：导演分镜流水线
+    StoryboardList,
+    StoryboardCreate {
+        payload: Value,
+    },
+    StoryboardUpdate {
+        id: String,
+        payload: Value,
+    },
+    StoryboardDelete {
+        id: String,
+    },
+    StoryboardBindShot {
+        id: String,
+        shot_id: String,
+        job_id: String,
+        asset_id: String,
+    },
+    StoryboardAssemble {
+        id: String,
+    },
+    /// Wave 4：Agent 共创实况舱活动流
+    AgentActivity {
+        limit: usize,
+        since_seq: Option<u64>,
+    },
+    AgentActivityClear,
+    #[allow(dead_code)]
+    MidiTemplates,
+    #[allow(dead_code)]
+    MidiProjects,
+    #[allow(dead_code)]
+    MidiCreate {
+        name: String,
+        bpm: Option<f32>,
+        template_id: Option<String>,
+    },
+    #[allow(dead_code)]
+    MidiSave {
+        project_id: String,
+        payload: Value,
+    },
+    #[allow(dead_code)]
+    MidiEdit {
+        project_id: String,
+        edit: Value,
+    },
+    #[allow(dead_code)]
+    MidiDelete {
+        project_id: String,
+    },
+    #[allow(dead_code)]
+    MidiUndo {
+        project_id: String,
+    },
+    #[allow(dead_code)]
+    MidiRedo {
+        project_id: String,
+    },
+    #[allow(dead_code)]
+    MidiRenderWavJson {
+        project_id: String,
+    },
+    #[allow(dead_code)]
+    MidiSendToVideo {
+        project_id: String,
+        video_project_id: String,
+        start_ms: u64,
+        volume: f32,
+    },
+    #[allow(dead_code)]
+    MidiExportMid {
+        project_id: String,
+        destination: PathBuf,
+    },
+    #[allow(dead_code)]
+    MidiImportMid {
+        name: Option<String>,
+        file: PathBuf,
     },
     JobStatus {
         job_id: String,
@@ -634,6 +741,33 @@ impl ApiClient {
             })),
             true,
         ),
+        ApiCall::TestChannel { profile_id } => {
+            let started = std::time::Instant::now();
+            let mut reply = self.json(
+                Method::POST,
+                "/api/v1/profile-test",
+                Some(json!({ "profileId": profile_id })),
+                true,
+            )?;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Some(data) = reply.body.get_mut("data").and_then(|v| v.as_object_mut()) {
+                data.insert("latencyMs".to_owned(), json!(elapsed_ms));
+                data.insert("profileId".to_owned(), json!(profile_id));
+            }
+            Ok(reply)
+        }
+        ApiCall::GalleryImportPng { title, png_bytes } => {
+            let encoded = encode_base64_standard(&png_bytes);
+            self.json(
+                Method::POST,
+                "/api/v1/gallery/import-png",
+                Some(json!({
+                    "title": title,
+                    "pngBase64": encoded,
+                })),
+                true,
+            )
+        }
         ApiCall::CanvasDigest { session } => self.json(
             Method::GET,
             &format!("/api/v1/agent/canvas/{}/digest", path_segment(&session)),
@@ -815,6 +949,186 @@ impl ApiClient {
                 Some(payload),
                 true,
             ),
+            ApiCall::VideoAttachPip {
+                project_id,
+                payload,
+            } => self.json(
+                Method::POST,
+                &format!(
+                    "/api/v1/video/projects/{}/pip/from-gallery",
+                    path_segment(&project_id)
+                ),
+                Some(payload),
+                true,
+            ),
+            ApiCall::VideoExportSrt { project_id } => self.json(
+                Method::GET,
+                &format!(
+                    "/api/v1/video/projects/{}/srt?format=json",
+                    path_segment(&project_id)
+                ),
+                None,
+                true,
+            ),
+            ApiCall::VideoTtsVoices { base_url, api_key } => self.json(
+                Method::POST,
+                "/api/v1/video/tts/voices",
+                Some(json!({
+                    "baseUrl": base_url,
+                    "apiKey": api_key,
+                })),
+                true,
+            ),
+            ApiCall::VideoTtsVoiceover {
+                project_id,
+                payload,
+            } => self.json(
+                Method::POST,
+                &format!(
+                    "/api/v1/video/projects/{}/tts-voiceover",
+                    path_segment(&project_id)
+                ),
+                Some(payload),
+                true,
+            ),
+            ApiCall::VideoFetchAudioWav { media_id } => self.fetch_video_audio_wav(&media_id),
+            ApiCall::StoryboardList => self.json(Method::GET, "/api/v1/storyboards", None, true),
+            ApiCall::StoryboardCreate { payload } => {
+                self.json(Method::POST, "/api/v1/storyboards", Some(payload), true)
+            }
+            ApiCall::StoryboardUpdate { id, payload } => self.json(
+                Method::PUT,
+                &format!("/api/v1/storyboards/{}", path_segment(&id)),
+                Some(payload),
+                true,
+            ),
+            ApiCall::StoryboardDelete { id } => self.json(
+                Method::DELETE,
+                &format!("/api/v1/storyboards/{}", path_segment(&id)),
+                None,
+                true,
+            ),
+            ApiCall::StoryboardBindShot {
+                id,
+                shot_id,
+                job_id,
+                asset_id,
+            } => self.json(
+                Method::POST,
+                &format!(
+                    "/api/v1/storyboards/{}/shots/{}/bind",
+                    path_segment(&id),
+                    path_segment(&shot_id)
+                ),
+                Some(json!({
+                    "jobId": job_id,
+                    "assetId": asset_id,
+                })),
+                true,
+            ),
+            ApiCall::StoryboardAssemble { id } => self.json(
+                Method::POST,
+                &format!("/api/v1/storyboards/{}/assemble", path_segment(&id)),
+                Some(json!({})),
+                true,
+            ),
+            ApiCall::AgentActivity { limit, since_seq } => {
+                let mut url = format!("/api/v1/activity?limit={}", limit.clamp(1, 200));
+                if let Some(seq) = since_seq {
+                    url.push_str(&format!("&sinceSeq={seq}"));
+                }
+                self.json(Method::GET, &url, None, true)
+            }
+            ApiCall::AgentActivityClear => {
+                self.json(Method::POST, "/api/v1/activity/clear", Some(json!({})), true)
+            }
+            ApiCall::MidiTemplates => self.json(Method::GET, "/api/v1/midi/templates", None, true),
+            ApiCall::MidiProjects => self.json(Method::GET, "/api/v1/midi/projects", None, true),
+            ApiCall::MidiCreate {
+                name,
+                bpm,
+                template_id,
+            } => {
+                let mut payload = serde_json::Map::new();
+                payload.insert("name".to_owned(), json!(name));
+                if let Some(bpm) = bpm {
+                    payload.insert("bpm".to_owned(), json!(bpm));
+                }
+                if let Some(template_id) = template_id.filter(|value| !value.trim().is_empty()) {
+                    payload.insert("templateId".to_owned(), json!(template_id));
+                }
+                self.json(
+                    Method::POST,
+                    "/api/v1/midi/projects",
+                    Some(Value::Object(payload)),
+                    true,
+                )
+            }
+            ApiCall::MidiSave {
+                project_id,
+                payload,
+            } => self.json(
+                Method::PUT,
+                &format!("/api/v1/midi/projects/{}", path_segment(&project_id)),
+                Some(payload),
+                true,
+            ),
+            ApiCall::MidiEdit { project_id, edit } => self.json(
+                Method::POST,
+                &format!("/api/v1/midi/projects/{}/edits", path_segment(&project_id)),
+                Some(edit),
+                true,
+            ),
+            ApiCall::MidiDelete { project_id } => self.json(
+                Method::DELETE,
+                &format!("/api/v1/midi/projects/{}", path_segment(&project_id)),
+                None,
+                true,
+            ),
+            ApiCall::MidiUndo { project_id } => self.json(
+                Method::POST,
+                &format!("/api/v1/midi/projects/{}/undo", path_segment(&project_id)),
+                Some(json!({})),
+                true,
+            ),
+            ApiCall::MidiRedo { project_id } => self.json(
+                Method::POST,
+                &format!("/api/v1/midi/projects/{}/redo", path_segment(&project_id)),
+                Some(json!({})),
+                true,
+            ),
+            ApiCall::MidiRenderWavJson { project_id } => self.json(
+                Method::POST,
+                &format!(
+                    "/api/v1/midi/projects/{}/render-wav?format=json",
+                    path_segment(&project_id)
+                ),
+                Some(json!({})),
+                true,
+            ),
+            ApiCall::MidiSendToVideo {
+                project_id,
+                video_project_id,
+                start_ms,
+                volume,
+            } => self.json(
+                Method::POST,
+                &format!(
+                    "/api/v1/midi/projects/{}/send-to-video",
+                    path_segment(&project_id)
+                ),
+                Some(json!({
+                    "videoProjectId": video_project_id,
+                    "startMs": start_ms,
+                    "volume": volume,
+                })),
+                true,
+            ),
+            ApiCall::MidiExportMid {
+                project_id,
+                destination,
+            } => self.export_midi_file(&project_id, &destination),
+            ApiCall::MidiImportMid { name, file } => self.import_midi_file(name, &file),
             ApiCall::JobStatus { job_id } => self.json(
                 Method::GET,
                 &format!("/api/v1/jobs/{}", path_segment(&job_id)),
@@ -1204,6 +1518,55 @@ impl ApiClient {
         })
     }
 
+    fn fetch_video_audio_wav(&self, media_id: &str) -> Result<ApiReply, ApiError> {
+        const MAX_AUDIO_WAV_BYTES: u64 = 48 * 1024 * 1024;
+        let parsed_id = uuid::Uuid::parse_str(media_id.trim())
+            .map_err(|_| ApiError::local("invalid_media_id", "无效的音频媒体 ID。"))?;
+        let token = self
+            .credentials
+            .pairing_token()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                ApiError::local("credential_unconfigured", "尚未在内存中配置 Core 配对码。")
+            })?;
+        let url = format!(
+            "{}/api/v1/video/media/{}/wav",
+            self.origin,
+            path_segment(&parsed_id.to_string())
+        );
+        let request = self.client.get(url).bearer_auth(token.as_str());
+        let (response, request_id) = self.send(request)?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            return self.read_response(response, &request_id);
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_AUDIO_WAV_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| ApiError::local("audio_download", "无法读取视频音轨 WAV 音频。"))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_AUDIO_WAV_BYTES {
+            return Err(ApiError::local(
+                "audio_too_large",
+                "视频音轨 WAV 为空或超过 48 MiB 限制。",
+            ));
+        }
+        let wav_b64 = encode_base64_standard(&bytes);
+        Ok(ApiReply {
+            http_status: status,
+            body: json!({
+                "data": {
+                    "mediaId": parsed_id.to_string(),
+                    "wavBase64": wav_b64,
+                    "bytes": bytes.len(),
+                }
+            }),
+            request_id: Some(request_id),
+            downloaded_asset: None,
+            thumbnail_preview: None,
+        })
+    }
+
     fn edit_image(
         &self,
         metadata: ImageEditMetadata,
@@ -1255,6 +1618,137 @@ impl ApiClient {
             .multipart(form);
         let (response, request_id) = self.send(request)?;
         self.read_response(response, &request_id)
+    }
+
+    fn export_midi_file(
+        &self,
+        project_id: &str,
+        destination: &std::path::Path,
+    ) -> Result<ApiReply, ApiError> {
+        const MAX_MIDI_EXPORT_BYTES: u64 = 16 * 1024 * 1024;
+        let token = self
+            .credentials
+            .pairing_token()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                ApiError::local(
+                    "credential_unconfigured",
+                    "尚未在内存中配置 Core 配对码。",
+                )
+            })?;
+        let url = format!(
+            "{}/api/v1/midi/projects/{}/export-mid",
+            self.origin,
+            path_segment(project_id)
+        );
+        let request = self.client.get(url).bearer_auth(token.as_str());
+        let (response, request_id) = self.send(request)?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            return self.read_response(response, &request_id);
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_MIDI_EXPORT_BYTES)
+        {
+            return Err(ApiError::local(
+                "midi_too_large",
+                "导出的 MIDI 文件超过 16 MiB 限制。",
+            ));
+        }
+        let staging = destination.with_extension("mid.part");
+        let copied = {
+            let mut file = std::fs::File::create(&staging).map_err(|error| {
+                ApiError::local("midi_write", format!("无法创建导出文件：{error}"))
+            })?;
+            match std::io::copy(&mut response.take(MAX_MIDI_EXPORT_BYTES + 1), &mut file) {
+                Ok(n) => n,
+                Err(error) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&staging);
+                    return Err(ApiError::local(
+                        "midi_write",
+                        format!("下载 MIDI 文件中断：{error}"),
+                    ));
+                }
+            }
+        };
+        if copied == 0 || copied > MAX_MIDI_EXPORT_BYTES {
+            let _ = std::fs::remove_file(&staging);
+            return Err(ApiError::local(
+                "midi_too_large",
+                "Core 返回的 MIDI 文件为空或超过 16 MiB 限制。",
+            ));
+        }
+        if destination.exists() {
+            let _ = std::fs::remove_file(destination);
+        }
+        if let Err(error) = std::fs::rename(&staging, destination) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(ApiError::local(
+                "midi_write",
+                format!("无法保存 MIDI 文件：{error}"),
+            ));
+        }
+        Ok(ApiReply {
+            http_status: status,
+            body: json!({
+                "savedTo": destination
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned(),
+                "bytes": copied,
+            }),
+            request_id: Some(request_id),
+            downloaded_asset: None,
+            thumbnail_preview: None,
+        })
+    }
+
+    fn import_midi_file(
+        &self,
+        name: Option<String>,
+        file: &std::path::Path,
+    ) -> Result<ApiReply, ApiError> {
+        const MAX_MIDI_IMPORT_BYTES: u64 = 4 * 1024 * 1024;
+        let metadata = std::fs::metadata(file)
+            .map_err(|_| ApiError::local("input_unavailable", "无法读取所选 MIDI 文件。"))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(ApiError::local(
+                "invalid_request",
+                "请选择非空 MIDI 文件。",
+            ));
+        }
+        if metadata.len() > MAX_MIDI_IMPORT_BYTES {
+            return Err(ApiError::local(
+                "midi_too_large",
+                "MIDI 文件超过 4 MiB 导入上限。",
+            ));
+        }
+        let bytes = std::fs::read(file).map_err(|_| {
+            ApiError::local("input_unavailable", "无法读取所选 MIDI 文件内容。")
+        })?;
+        let resolved_name = name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                file.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(str::trim)
+                    .filter(|stem| !stem.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "导入 MIDI 工程".to_owned());
+        let mid_base64 = encode_base64_standard(&bytes);
+        self.json(
+            Method::POST,
+            "/api/v1/midi/projects/import-mid",
+            Some(json!({
+                "name": resolved_name,
+                "midBase64": mid_base64,
+            })),
+            true,
+        )
     }
 
     fn read_response(&self, response: reqwest::blocking::Response, request_id: &str) -> Result<ApiReply, ApiError> {
@@ -1363,6 +1857,40 @@ fn path_segment(value: &str) -> String {
     out
 }
 
+/// 纯手工 RFC 4648 标准 Base64 编码器（零外部依赖，供 MIDI 导入使用）。
+#[allow(dead_code)]
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match chunks.remainder() {
+        [b0] => {
+            let n = (*b0 as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = ((*b0 as u32) << 16) | ((*b1 as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
 pub fn response_data(reply: &ApiReply) -> &Value {
     reply.body.get("data").unwrap_or(&reply.body)
 }
@@ -1374,4 +1902,22 @@ pub fn decode_data<T: DeserializeOwned>(reply: &ApiReply) -> Option<T> {
 pub fn decode_job_receipt(reply: &ApiReply) -> Option<JobReceipt> {
     let receipt: JobReceipt = serde_json::from_value(response_data(reply).clone()).ok()?;
     (!receipt.job_id.is_empty()).then_some(receipt)
+}
+
+#[cfg(test)]
+mod midi_api_tests {
+    use super::encode_base64_standard;
+
+    #[test]
+    fn base64_encoder_matches_rfc4648_vectors_and_smf_header() {
+        assert_eq!(encode_base64_standard(b""), "");
+        assert_eq!(encode_base64_standard(b"f"), "Zg==");
+        assert_eq!(encode_base64_standard(b"fo"), "Zm8=");
+        assert_eq!(encode_base64_standard(b"foo"), "Zm9v");
+        assert_eq!(encode_base64_standard(b"foobar"), "Zm9vYmFy");
+        // 标准 MIDI 文件头（MThd, length=6, format=1, tracks=1, ppq=480）
+        // 末两字节 [0x01, 0xE0] -> 6-bit 分组 000000(0='A'), 011110(30='e'), 000000(0='A'), '='
+        let smf_header = [0x4D, 0x54, 0x68, 0x64, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x01, 0xE0];
+        assert_eq!(encode_base64_standard(&smf_header), "TVRoZAAAAAYAAQABAeA=");
+    }
 }

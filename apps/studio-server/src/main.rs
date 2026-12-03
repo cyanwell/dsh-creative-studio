@@ -1,6 +1,8 @@
 mod comfy_routes;
 mod mcp_routes;
+mod midi_routes;
 mod prompt_routes;
+mod storyboard_routes;
 mod video_routes;
 
 use axum::{
@@ -9,7 +11,6 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    routing::delete,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -35,6 +36,9 @@ struct AppState {
     core: Arc<StudioCore>,
     comfy: comfy_routes::ComfyRouteState,
     video: Option<video_routes::VideoRouteState>,
+    midi: Arc<studio_core::midi_service::MidiService>,
+    storyboard: Arc<studio_core::storyboard_service::StoryboardService>,
+    activity: Arc<studio_core::agent_activity::AgentActivityLog>,
     thumbnail_slots: Arc<Semaphore>,
 }
 
@@ -1551,6 +1555,173 @@ fn thumbnail_response(thumbnail: GalleryThumbnail) -> Response {
     response
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GalleryImportPngBody {
+    #[serde(default)]
+    title: String,
+    png_base64: String,
+}
+
+fn decode_base64_standard(input: &str) -> Result<Vec<u8>, ()> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or(())?;
+        let b = val(chunk[1]).ok_or(())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' {
+                return Err(());
+            }
+            break;
+        }
+        let c = val(chunk[2]).ok_or(())?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            break;
+        }
+        let d = val(chunk[3]).ok_or(())?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
+}
+
+/// POST /api/v1/gallery/import-png & /api/v1/agent/gallery/import-png —— 将画板/重绘等生成的 PNG 字节收录入作品图库。
+async fn gallery_import_png(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GalleryImportPngBody>,
+) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {
+    let id = request_id(&headers);
+    let raw = body.png_base64.trim();
+    if raw.is_empty() || raw.len() > 24 * 1024 * 1024 {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "PNG 载荷为空或超过 16 MiB 限制",
+            false,
+        ));
+    }
+    let bytes = decode_base64_standard(raw).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "pngBase64 解码失败",
+            false,
+        )
+    })?;
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "仅接受标准 PNG 图像字节流",
+            false,
+        ));
+    }
+    let title = {
+        let t = body.title.trim();
+        if t.is_empty() {
+            "设计画板导出作品".to_owned()
+        } else {
+            t.chars().take(120).collect()
+        }
+    };
+    let core = state.core.clone();
+    let req_id = Uuid::new_v4();
+    let receipt = tokio::task::spawn_blocking(move || {
+        core.import_gallery_image(req_id, &title, "设计画板", &bytes)
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "收录 PNG 到图库时工作线程异常",
+            false,
+        )
+    })?
+    .map_err(|err| map_core_error(err, id))?;
+    let first = receipt.artifacts.first();
+    let asset_id = first.map(|a| a.asset_id.clone()).unwrap_or_default();
+    let width = first.and_then(|a| a.width);
+    let height = first.and_then(|a| a.height);
+    Ok(success(
+        id,
+        serde_json::json!({
+            "jobId": receipt.job_id.to_string(),
+            "assetId": asset_id,
+            "width": width,
+            "height": height,
+        }),
+    ))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityListQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default, alias = "since_seq")]
+    since_seq: Option<u64>,
+}
+
+/// GET /api/v1/activity & GET /api/v1/agent/activity —— 返回 Agent 共创实况日志。
+async fn list_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ActivityListQuery>,
+) -> Json<SuccessEnvelope<serde_json::Value>> {
+    let id = request_id(&headers);
+    let limit = query.limit.unwrap_or(50);
+    let entries = state.activity.list_recent(limit, query.since_seq);
+    let latest_seq = state.activity.latest_seq();
+    success(
+        id,
+        serde_json::json!({
+            "latestSeq": latest_seq,
+            "entries": entries,
+        }),
+    )
+}
+
+/// POST /api/v1/activity/clear & POST /api/v1/agent/activity/clear —— 清空实况缓存（保留单调序号水位）。
+async fn clear_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<SuccessEnvelope<serde_json::Value>> {
+    let id = request_id(&headers);
+    state.activity.clear();
+    let latest_seq = state.activity.latest_seq();
+    success(
+        id,
+        serde_json::json!({
+            "cleared": true,
+            "latestSeq": latest_seq,
+        }),
+    )
+}
+
 async fn root() -> &'static str {
     "dsh-creative-studio Core API v1"
 }
@@ -1568,7 +1739,10 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/gallery/batch/zip", post(gallery_batch_zip))
+        .route("/api/v1/gallery/import-png", post(gallery_import_png))
         .route("/api/v1/import/images", post(import_images))
+        .route("/api/v1/activity", get(list_activity))
+        .route("/api/v1/activity/clear", post(clear_activity))
         .route(
             "/api/v1/canvas/{session}/state",
             get(canvas_get_state).post(canvas_push),
@@ -1620,7 +1794,10 @@ fn app_router(state: AppState) -> Router {
         .route("/api/v1/agent/gallery/assets/{asset_id}/favorite", post(gallery_toggle_favorite))
         .route("/api/v1/agent/gallery/batch/favorite", post(gallery_batch_favorite))
         .route("/api/v1/agent/gallery/batch/zip", post(gallery_batch_zip))
+        .route("/api/v1/agent/gallery/import-png", post(gallery_import_png))
         .route("/api/v1/agent/import/images", post(import_images))
+        .route("/api/v1/agent/activity", get(list_activity))
+        .route("/api/v1/agent/activity/clear", post(clear_activity))
         .route(
             "/api/v1/agent/canvas/{session}/state",
             get(canvas_get_state).post(canvas_push),
@@ -1648,6 +1825,18 @@ fn app_router(state: AppState) -> Router {
         .route("/mcp", post(mcp_routes::mcp_post).get(mcp_routes::mcp_get))
         .route_layer(middleware::from_fn(authorize_agent));
     let video = state.video.clone();
+    let midi_state = midi_routes::MidiRouteState {
+        core: state.core.clone(),
+        midi: state.midi.clone(),
+        video: video.as_ref().map(|v| v.video.clone()),
+    };
+    let storyboard_state = storyboard_routes::StoryboardRouteState {
+        core: state.core.clone(),
+        storyboard: state.storyboard.clone(),
+        video: video.as_ref().map(|v| v.video.clone()),
+        midi: state.midi.clone(),
+        activity: state.activity.clone(),
+    };
     let router = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
@@ -1657,7 +1846,17 @@ fn app_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
         .with_state::<()>(state.clone())
         .merge(prompt_routes::router(state.core.clone()))
-        .merge(comfy_routes::router_with_state(state.comfy.clone()));
+        .merge(comfy_routes::router_with_state(state.comfy.clone()))
+        .merge(midi_routes::router_with_state(midi_state.clone()))
+        .merge(
+            midi_routes::agent_router_with_state(midi_state)
+                .route_layer(middleware::from_fn(authorize_agent)),
+        )
+        .merge(storyboard_routes::router_with_state(storyboard_state.clone()))
+        .merge(
+            storyboard_routes::agent_router_with_state(storyboard_state)
+                .route_layer(middleware::from_fn(authorize_agent)),
+        );
     match video {
         Some(vstate) => router
             .merge(video_routes::router_with_state(vstate.clone()))
@@ -1683,7 +1882,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(state) => Some(state),
         Err(error) => { tracing::warn!(%error, "Video service is unavailable"); None }
     };
-    let state = AppState { core, comfy, video, thumbnail_slots: Arc::new(Semaphore::new(2)) };
+    let midi = Arc::new(studio_core::midi_service::MidiService::open_at(
+        core.data_dir().to_path_buf(),
+    )?);
+    let storyboard = Arc::new(studio_core::storyboard_service::StoryboardService::open_at(
+        core.data_dir().to_path_buf(),
+    )?);
+    let activity = Arc::new(studio_core::agent_activity::AgentActivityLog::new());
+    let state = AppState {
+        core,
+        comfy,
+        video,
+        midi,
+        storyboard,
+        activity,
+        thumbnail_slots: Arc::new(Semaphore::new(2)),
+    };
     let app = app_router(state);
     let port = std::env::var("CREATIVE_STUDIO_PORT")
         .ok()
@@ -1717,6 +1931,17 @@ mod tests {
             core: core.clone(),
             comfy: comfy_routes::state_from_core(core.clone()),
             video: None,
+            midi: Arc::new(
+                studio_core::midi_service::MidiService::open_at(core.data_dir().to_path_buf())
+                    .unwrap(),
+            ),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(
+                    core.data_dir().to_path_buf(),
+                )
+                .unwrap(),
+            ),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1745,6 +1970,17 @@ mod tests {
             core: core.clone(),
             comfy: comfy_routes::state_from_core(core.clone()),
             video: Some(video_routes::state_from_core(core.clone()).unwrap()),
+            midi: Arc::new(
+                studio_core::midi_service::MidiService::open_at(core.data_dir().to_path_buf())
+                    .unwrap(),
+            ),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(
+                    core.data_dir().to_path_buf(),
+                )
+                .unwrap(),
+            ),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
         };
 
@@ -1812,7 +2048,7 @@ mod tests {
 
         let (_, response) = request(address, "POST", "/mcp", None, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
         let tools = json_body(&response)["result"]["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 13);
+        assert_eq!(tools, 15);
 
         let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"studio_status","arguments":{}}}"#;
         let (_, response) = request(address, "POST", "/mcp", None, call).await;
@@ -2126,6 +2362,17 @@ mod tests {
             core: core.clone(),
             comfy: comfy_routes::state_from_core(core.clone()),
             video: Some(video),
+            midi: Arc::new(
+                studio_core::midi_service::MidiService::open_at(core.data_dir().to_path_buf())
+                    .unwrap(),
+            ),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(
+                    core.data_dir().to_path_buf(),
+                )
+                .unwrap(),
+            ),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2371,6 +2618,573 @@ mod tests {
             serde_json::from_str(export_res["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(export_payload["error"]["code"], "invalid_request");
+
+        server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn request_raw(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let auth = token
+            .map(|value| format!("Authorization: Bearer {value}\r\n"))
+            .unwrap_or_default();
+        let bytes = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(bytes.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let split_at = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(response.len());
+        let header_str = String::from_utf8_lossy(&response[..split_at]).into_owned();
+        let body_bytes = if split_at + 4 <= response.len() {
+            response[split_at + 4..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let status = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, header_str, body_bytes)
+    }
+
+    fn test_png_1x1() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 248,
+            207, 240, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ]
+    }
+
+    fn test_pcm_wav_bytes(sample_rate: u32, channels: u16, duration_ms: u64) -> Vec<u8> {
+        let bits_per_sample: u16 = 16;
+        let bytes_per_sample = (bits_per_sample / 8) as u32;
+        let byte_rate = sample_rate * (channels as u32) * bytes_per_sample;
+        let block_align = channels * (bits_per_sample / 8);
+        let data_bytes = ((byte_rate as u64 * duration_ms) / 1000) as usize;
+        let aligned_data = data_bytes - (data_bytes % (block_align as usize));
+        let riff_size = (36 + aligned_data) as u32;
+        let mut out = Vec::with_capacity(44 + aligned_data);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(aligned_data as u32).to_le_bytes());
+        out.resize(44 + aligned_data, 0u8);
+        out
+    }
+
+    async fn spawn_local_mock_tts_server(
+        wav_bytes: Vec<u8>,
+        fail_secret: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let wav_reply = wav_bytes.clone();
+                let secret_echo = fail_secret.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or_default();
+                    let mut parts = first_line.split_whitespace();
+                    let _method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, content_type, body) = if req_text.contains(&secret_echo) {
+                        (
+                            401u16,
+                            "application/json",
+                            format!(
+                                r#"{{"error":"rejected credential {secret_echo} in upstream"}}"#
+                            )
+                            .into_bytes(),
+                        )
+                    } else if path.ends_with("/voices") {
+                        (
+                            200u16,
+                            "application/json",
+                            serde_json::to_vec(&serde_json::json!({
+                                "voices": [
+                                    { "voice_id": "voice-moon-1", "name": "Moonlight Narrator", "category": "cloned" },
+                                    { "voice_id": "voice-dawn-2", "name": "Dawn Studio", "category": "premade" }
+                                ]
+                            }))
+                            .unwrap(),
+                        )
+                    } else if path.contains("/text-to-speech/") {
+                        (200u16, "audio/wav", wav_reply)
+                    } else {
+                        (404u16, "application/json", b"{\"error\":\"not found\"}".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} MOCK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn wave3_tts_voiceover_srt_pip_and_wav_routes_end_to_end() {
+        let (address, server, core, dir) = start_mock_server_with_video(true).await;
+        let wav_bytes = test_pcm_wav_bytes(24_000, 1, 2200);
+        let ok_key = format!("{}{}", "synthetic-tts-", "ok-99887766");
+        let bad_key = format!("{}{}", "synthetic-tts-", "bad-55443322");
+        let (tts_base, tts_mock) =
+            spawn_local_mock_tts_server(wav_bytes.clone(), bad_key.clone()).await;
+
+        // 1. Bearer 路由需鉴权；Agent 路由免 token 拉取音色列表
+        let voices_body = serde_json::json!({
+            "baseUrl": tts_base,
+            "apiKey": ok_key,
+        })
+        .to_string();
+        let (status, _) =
+            request(address, "POST", "/api/v1/video/tts/voices", None, &voices_body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/tts/voices",
+            None,
+            &voices_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let voices_json = json_body(&resp);
+        assert_eq!(voices_json["data"]["voices"].as_array().unwrap().len(), 2);
+        assert_eq!(voices_json["data"]["voices"][0]["id"], "voice-moon-1");
+
+        // 2. 上游报错严格脱敏，绝不泄露 apiKey
+        let bad_voices_body = serde_json::json!({
+            "baseUrl": tts_base,
+            "apiKey": bad_key,
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/tts/voices",
+            None,
+            &bad_voices_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY.as_u16());
+        assert!(!resp.contains(&bad_key), "response leaked apiKey: {resp}");
+        assert!(resp.contains("[REDACTED]"));
+
+        // 3. POST /api/v1/agent/video/tts/synthesize
+        let synth_body = serde_json::json!({
+            "provider": "eleven_labs_compat",
+            "text": "第一句星河旁白。第二句画中画测试！",
+            "baseUrl": tts_base,
+            "apiKey": ok_key,
+            "voiceName": "moonlight narrator",
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/tts/synthesize",
+            None,
+            &synth_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let synth_json = json_body(&resp);
+        assert_eq!(synth_json["data"]["extension"], "wav");
+        assert_eq!(synth_json["data"]["mimeType"], "audio/wav");
+        assert_eq!(synth_json["data"]["durationMs"], 2200);
+        assert_eq!(synth_json["data"]["resolvedVoiceId"], "voice-moon-1");
+        assert!(!synth_json["data"]["audioBase64"].as_str().unwrap().is_empty());
+        assert_eq!(
+            synth_json["data"]["alignedOverlays"].as_array().unwrap().len(),
+            2
+        );
+
+        // 4. 创建视频工程并执行 TTS 配音 + 字幕原子写入
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/video/projects",
+            None,
+            r#"{"name":"Wave3 配音测试工程"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16());
+        let pid = json_body(&resp)["data"]["id"].as_str().unwrap().to_owned();
+
+        let vo_body = serde_json::json!({
+            "provider": "eleven_labs_compat",
+            "text": "开场旁白第一句。接着第二句字幕！",
+            "baseUrl": tts_base,
+            "apiKey": ok_key,
+            "voiceId": "voice-moon-1",
+            "startMs": 500,
+            "volume": 0.9,
+            "attachSubtitles": true,
+            "replaceSubtitles": false,
+            "clipName": "主旁白轨"
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/video/projects/{pid}/tts-voiceover"),
+            None,
+            &vo_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16(), "{resp}");
+        let vo_json = json_body(&resp);
+        let media_id = vo_json["data"]["mediaId"].as_str().unwrap().to_owned();
+        assert!(!vo_json["data"]["audioClipId"].as_str().unwrap().is_empty());
+        assert_eq!(vo_json["data"]["subtitleCount"], 2);
+        assert_eq!(vo_json["data"]["resolvedVoiceId"], "voice-moon-1");
+        assert_eq!(
+            vo_json["data"]["project"]["audioClips"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            vo_json["data"]["project"]["audioClips"][0]["startMs"],
+            500
+        );
+        assert_eq!(
+            vo_json["data"]["project"]["overlays"][0]["startMs"],
+            500
+        );
+
+        // 5. GET /srt（纯文本 + ?format=json）
+        let (status, headers, raw_srt) = request_raw(
+            address,
+            "GET",
+            &format!("/api/v1/agent/video/projects/{pid}/srt"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(headers.to_ascii_lowercase().contains("text/plain; charset=utf-8"));
+        let srt_str = String::from_utf8(raw_srt).unwrap();
+        assert!(srt_str.contains("00:00:00,500 -->"), "unexpected srt: {srt_str}");
+        assert!(srt_str.contains("开场旁白第一句"));
+
+        let (status, resp) = request(
+            address,
+            "GET",
+            &format!("/api/v1/agent/video/projects/{pid}/srt?format=json"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(json_body(&resp)["data"]["srt"].as_str().unwrap().contains("开场旁白第一句"));
+
+        // 6. replaceSubtitles=true 替换旧字幕
+        let replace_vo = serde_json::json!({
+            "provider": "eleven_labs_compat",
+            "text": "全新单句覆盖字幕。",
+            "baseUrl": tts_base,
+            "apiKey": ok_key,
+            "voiceId": "voice-moon-1",
+            "replaceSubtitles": true,
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/video/projects/{pid}/tts-voiceover"),
+            None,
+            &replace_vo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let replaced = json_body(&resp);
+        assert_eq!(replaced["data"]["subtitleCount"], 1);
+        assert_eq!(
+            replaced["data"]["project"]["overlays"].as_array().unwrap().len(),
+            1
+        );
+
+        // 7. GET /api/v1/agent/video/media/{media_id}/wav 直接返回 audio/wav 流 + 防非法 ID
+        let (status, headers, wav_out) = request_raw(
+            address,
+            "GET",
+            &format!("/api/v1/agent/video/media/{media_id}/wav"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(headers.to_ascii_lowercase().contains("audio/wav"));
+        assert!(wav_out.len() >= 44 && &wav_out[0..4] == b"RIFF" && &wav_out[8..12] == b"WAVE");
+
+        let (status, _, _) = request_raw(
+            address,
+            "GET",
+            "/api/v1/agent/video/media/not-a-valid-uuid/wav",
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        // 8. POST /api/v1/agent/video/projects/{id}/pip/from-gallery
+        let (gallery_job, _) = core
+            .import_comfy_image(Uuid::new_v4(), "pip-sticker", &test_png_1x1())
+            .unwrap();
+        let pip_default_body = serde_json::json!({
+            "jobId": gallery_job.job_id.to_string(),
+            "assetId": gallery_job.artifacts[0].asset_id,
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/video/projects/{pid}/pip/from-gallery"),
+            None,
+            &pip_default_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16(), "{resp}");
+        let pip_proj = json_body(&resp);
+        let pip0 = &pip_proj["data"]["pipClips"][0];
+        assert_eq!(pip0["startMs"], 0);
+        assert_eq!(pip0["durationMs"], 4000);
+        assert!((pip0["xNorm"].as_f64().unwrap() - 0.68).abs() < 1e-4);
+        assert!((pip0["yNorm"].as_f64().unwrap() - 0.08).abs() < 1e-4);
+        assert!((pip0["scale"].as_f64().unwrap() - 0.28).abs() < 1e-4);
+        assert!((pip0["opacity"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+
+        tts_mock.abort();
+        server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave4_storyboard_routes_mcp_15_tools_and_activity_feed_end_to_end() {
+        let (address, server, core, dir) = start_mock_server_with_video(true).await;
+
+        // 1. Bearer 鉴权检查：/api/v1/storyboards 与 /api/v1/activity
+        let (status, _) = request(address, "GET", "/api/v1/storyboards", None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+        let (status, _) = request(address, "GET", "/api/v1/activity", None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+        let (status, resp) = request(
+            address,
+            "GET",
+            "/api/v1/activity",
+            Some("mock-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert_eq!(json_body(&resp)["data"]["latestSeq"], 0);
+
+        // 种一张真实图库作品供分镜绑定与画中画测试
+        let (gallery_job, _) = core
+            .import_comfy_image(Uuid::new_v4(), "sb-shot-frame", &test_png_1x1())
+            .unwrap();
+        let job_id = gallery_job.job_id.to_string();
+        let asset_id = gallery_job.artifacts[0].asset_id.clone();
+
+        // 2. HTTP Agent 分镜路由 CRUD + bind + assemble + activity 自动记录
+        let create_body = serde_json::json!({
+            "title": "月光分镜实测",
+            "script": "第一镜银月升起。第二镜微风拂窗。第三镜星辰落湖。",
+            "stylePreset": "moonlight_cinema",
+            "bgmTemplateId": "moonlight_nocturne",
+            "targetShots": 3
+        })
+        .to_string();
+        let (status, resp) =
+            request(address, "POST", "/api/v1/agent/storyboards", None, &create_body).await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{resp}");
+        let sb = json_body(&resp)["data"].clone();
+        let sb_id = sb["id"].as_str().unwrap().to_owned();
+        let shot0_id = sb["shots"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(sb["shots"].as_array().unwrap().len(), 3);
+
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/storyboards/{sb_id}/shots/{shot0_id}/bind"),
+            None,
+            &serde_json::json!({ "jobId": job_id, "assetId": asset_id }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert_eq!(json_body(&resp)["data"]["shots"][0]["status"], "asset_ready");
+
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/storyboards/{sb_id}/assemble"),
+            None,
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16(), "{resp}");
+        let assembled = json_body(&resp)["data"].clone();
+        assert_eq!(assembled["assembledClips"], 3);
+        assert_eq!(assembled["bgmAttached"], true);
+        let assembled_vid = assembled["videoProjectId"].as_str().unwrap().to_owned();
+
+        // 验证 assemble 已写入活动实况流
+        let (status, resp) =
+            request(address, "GET", "/api/v1/agent/activity?limit=10", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let act1 = json_body(&resp)["data"].clone();
+        let seq_after_http = act1["latestSeq"].as_u64().unwrap();
+        assert!(seq_after_http >= 1);
+        assert_eq!(act1["entries"][0]["source"], "agent-api");
+        assert_eq!(act1["entries"][0]["tool"], "studio_storyboard");
+        assert_eq!(act1["entries"][0]["action"], "assemble");
+        assert_eq!(act1["entries"][0]["targetId"], assembled_vid);
+
+        // 3. MCP HTTP 腿调用第 15 个工具 studio_storyboard + studio_video_project(attach_pip/export_srt)
+        let mcp_sb_create = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_storyboard",
+                "arguments": {
+                    "action": "create",
+                    "title": "MCP 分镜工程",
+                    "script": "开场星河。主体流动。落幕余韵。",
+                    "targetShots": 3
+                }
+            }
+        })
+        .to_string();
+        let (status, resp) = request(address, "POST", "/mcp", None, &mcp_sb_create).await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let mcp_sb_res = json_body(&resp)["result"].clone();
+        assert_eq!(mcp_sb_res["isError"], false);
+        let mcp_sb_payload: serde_json::Value =
+            serde_json::from_str(mcp_sb_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let mcp_sb_id = mcp_sb_payload["data"]["id"].as_str().unwrap().to_owned();
+
+        let mcp_sb_assemble = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_storyboard",
+                "arguments": { "action": "assemble", "projectId": mcp_sb_id }
+            }
+        })
+        .to_string();
+        let (_, resp) = request(address, "POST", "/mcp", None, &mcp_sb_assemble).await;
+        let mcp_asm_res = json_body(&resp)["result"].clone();
+        assert_eq!(mcp_asm_res["isError"], false);
+        let mcp_asm_payload: serde_json::Value =
+            serde_json::from_str(mcp_asm_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let mcp_vid = mcp_asm_payload["data"]["videoProjectId"].as_str().unwrap().to_owned();
+
+        // MCP studio_video_project: attach_pip + export_srt
+        let mcp_pip = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_video_project",
+                "arguments": {
+                    "action": "attach_pip",
+                    "projectId": mcp_vid,
+                    "jobId": job_id,
+                    "assetId": asset_id,
+                    "label": "MCP 贴纸"
+                }
+            }
+        })
+        .to_string();
+        let (_, resp) = request(address, "POST", "/mcp", None, &mcp_pip).await;
+        let mcp_pip_res = json_body(&resp)["result"].clone();
+        assert_eq!(mcp_pip_res["isError"], false);
+
+        let mcp_srt = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_video_project",
+                "arguments": { "action": "export_srt", "projectId": mcp_vid }
+            }
+        })
+        .to_string();
+        let (_, resp) = request(address, "POST", "/mcp", None, &mcp_srt).await;
+        let mcp_srt_res = json_body(&resp)["result"].clone();
+        assert_eq!(mcp_srt_res["isError"], false);
+        let mcp_srt_payload: serde_json::Value =
+            serde_json::from_str(mcp_srt_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(mcp_srt_payload["data"]["srt"].as_str().unwrap().contains("-->"));
+
+        // 4. 增量查询 sinceSeq + clear 保留单调序号水位
+        let (status, resp) = request(
+            address,
+            "GET",
+            &format!("/api/v1/agent/activity?sinceSeq={seq_after_http}&limit=20"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let delta = json_body(&resp)["data"].clone();
+        let entries = delta["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().all(|e| e["source"] == "mcp-http" && e["ok"] == true));
+        let latest_before_clear = delta["latestSeq"].as_u64().unwrap();
+        assert_eq!(latest_before_clear, seq_after_http + 4);
+
+        let (status, resp) =
+            request(address, "POST", "/api/v1/agent/activity/clear", None, "{}").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let cleared = json_body(&resp)["data"].clone();
+        assert_eq!(cleared["cleared"], true);
+        assert_eq!(cleared["latestSeq"], latest_before_clear);
+
+        let (_, resp) = request(address, "GET", "/api/v1/agent/activity", None, "").await;
+        let after_clear = json_body(&resp)["data"].clone();
+        assert_eq!(after_clear["entries"].as_array().unwrap().len(), 0);
+        assert_eq!(after_clear["latestSeq"], latest_before_clear);
 
         server.abort();
         drop(core);

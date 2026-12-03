@@ -65,6 +65,70 @@ impl From<video_routes::HttpApiError> for ToolError {
     }
 }
 
+impl From<midi_routes::HttpApiError> for ToolError {
+    fn from(error: midi_routes::HttpApiError) -> Self {
+        let code = serde_json::to_value(&error.error.code)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "internal_error".to_owned());
+        Self { code, message: error.error.message }
+    }
+}
+
+impl From<storyboard_routes::HttpApiError> for ToolError {
+    fn from(error: storyboard_routes::HttpApiError) -> Self {
+        let code = serde_json::to_value(&error.error.code)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "internal_error".to_owned());
+        Self { code, message: error.error.message }
+    }
+}
+
+fn map_storyboard_service_tool_error(
+    error: studio_core::storyboard_service::StoryboardServiceError,
+) -> ToolError {
+    ToolError::from(storyboard_routes::map_storyboard_error(error, Uuid::new_v4()))
+}
+
+fn parse_storyboard_id(args: &Value, key: &str) -> Result<String, ToolError> {
+    let raw = required(args, key)?;
+    storyboard_routes::validate_identifier(raw, key)
+        .map_err(|message| ToolError::new("invalid_request", message))
+}
+
+fn map_midi_service_tool_error(error: midi_routes::MidiServiceError) -> ToolError {
+    match error {
+        midi_routes::MidiServiceError::NotFound(message) => ToolError::new(
+            "job_not_found",
+            if message.trim().is_empty() {
+                "MIDI resource was not found".to_owned()
+            } else {
+                message
+            },
+        ),
+        midi_routes::MidiServiceError::InvalidRequest(message) => ToolError::new(
+            "invalid_request",
+            if message.trim().is_empty() {
+                "MIDI request is invalid".to_owned()
+            } else {
+                message
+            },
+        ),
+        midi_routes::MidiServiceError::Io(_)
+        | midi_routes::MidiServiceError::Db(_)
+        | midi_routes::MidiServiceError::Json(_) => {
+            ToolError::new("internal_error", "MIDI service operation failed")
+        }
+    }
+}
+
+fn parse_midi_project_id(args: &Value) -> Result<String, ToolError> {
+    let raw = required(args, "projectId")?;
+    midi_routes::validate_identifier(raw, "projectId")
+        .map_err(|message| ToolError::new("invalid_request", message))
+}
+
 fn map_video_service_tool_error(error: video_routes::VideoServiceError) -> ToolError {
     let code = match &error {
         video_routes::VideoServiceError::ProjectNotFound
@@ -142,6 +206,48 @@ fn optional_u32_arg(args: &Value, key: &str) -> Result<Option<u32>, ToolError> {
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| ToolError::new("invalid_request", format!("{key} 必须是正整数")))?;
     Ok(Some(parsed))
+}
+
+fn optional_u64_arg(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = value
+        .as_u64()
+        .ok_or_else(|| ToolError::new("invalid_request", format!("{key} 必须是非负整数")))?;
+    Ok(Some(parsed))
+}
+
+fn optional_f32_arg(args: &Value, key: &str) -> Result<Option<f32>, ToolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let num = value
+        .as_f64()
+        .ok_or_else(|| ToolError::new("invalid_request", format!("{key} 必须是数字")))?;
+    if !num.is_finite() {
+        return Err(ToolError::new("invalid_request", format!("{key} 必须是有限数字")));
+    }
+    Ok(Some(num as f32))
+}
+
+fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let b = value
+        .as_bool()
+        .ok_or_else(|| ToolError::new("invalid_request", format!("{key} 必须是布尔值")))?;
+    Ok(Some(b))
 }
 
 struct ToolOutput {
@@ -618,17 +724,87 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<ToolOut
                     Ok(ToolOutput::data(json!({ "deleted": deleted })))
                 }
                 "attach_gallery" => {
-                    let pid = required(args, "projectId")?;
+                    let pid = parse_video_project_id(args)?;
                     let attach = video_routes::AttachGalleryClipRequest {
                         job_id: required(args, "jobId")?.to_owned(),
                         asset_id: required(args, "assetId")?.to_owned(),
-                        duration_ms: args.get("durationMs").and_then(Value::as_u64),
+                        duration_ms: optional_u64_arg(args, "durationMs")?,
                         ken_burns: args.get("kenBurns").cloned().and_then(|v| serde_json::from_value(v).ok()),
                     };
-                    let project = video_routes::attach_gallery_clip_inner(video, pid, attach, Uuid::new_v4())
+                    let project = video_routes::attach_gallery_clip_inner(video, &pid, attach, Uuid::new_v4())
                         .await
                         .map_err(ToolError::from)?;
                     Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "attach_pip" => {
+                    let pid = parse_video_project_id(args)?;
+                    let pip_req = video_routes::AttachGalleryPipRequest {
+                        job_id: required(args, "jobId")?.to_owned(),
+                        asset_id: required(args, "assetId")?.to_owned(),
+                        start_ms: optional_u64_arg(args, "startMs")?,
+                        end_ms: optional_u64_arg(args, "endMs")?,
+                        duration_ms: optional_u64_arg(args, "durationMs")?,
+                        x: optional_f32_arg(args, "x")?,
+                        y: optional_f32_arg(args, "y")?,
+                        scale: optional_f32_arg(args, "scale")?,
+                        opacity: optional_f32_arg(args, "opacity")?,
+                        label: str_arg(args, "label").map(str::to_owned),
+                    };
+                    let project = video_routes::attach_gallery_pip_inner(video, &pid, pip_req, Uuid::new_v4())
+                        .await
+                        .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "export_srt" => {
+                    let pid = parse_video_project_id(args)?;
+                    let svc = video.video.clone();
+                    let pid_clone = pid.clone();
+                    let project = tokio::task::spawn_blocking(move || svc.get_project(&pid_clone))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "导出字幕任务异常结束"))?
+                        .map_err(map_video_service_tool_error)?;
+                    let srt = studio_core::video_service::export_overlays_to_srt(&project.overlays);
+                    Ok(ToolOutput::data(json!({
+                        "projectId": pid,
+                        "srt": srt,
+                        "subtitleCount": project.overlays.len(),
+                    })))
+                }
+                "tts_voiceover" => {
+                    let pid = parse_video_project_id(args)?;
+                    let provider_val = args
+                        .get("provider")
+                        .cloned()
+                        .ok_or_else(|| ToolError::new("invalid_request", "缺少参数 provider"))?;
+                    let provider: studio_core::tts_service::TtsProviderKind =
+                        serde_json::from_value(provider_val).map_err(|_| {
+                            ToolError::new(
+                                "invalid_request",
+                                "provider 必须是 eleven_labs_compat | open_ai_speech | windows_sapi",
+                            )
+                        })?;
+                    let text = required(args, "text")?.to_owned();
+                    let req = video_routes::TtsVoiceoverRequest {
+                        provider,
+                        text,
+                        base_url: str_arg(args, "baseUrl").map(str::to_owned),
+                        api_key: str_arg(args, "apiKey").map(str::to_owned),
+                        voice_id: str_arg(args, "voiceId").map(str::to_owned),
+                        voice_name: str_arg(args, "voiceName").map(str::to_owned),
+                        model_id: str_arg(args, "modelId").map(str::to_owned),
+                        speed: optional_f32_arg(args, "speed")?,
+                        stability: optional_f32_arg(args, "stability")?,
+                        similarity_boost: optional_f32_arg(args, "similarityBoost")?,
+                        start_ms: optional_u64_arg(args, "startMs")?,
+                        volume: optional_f32_arg(args, "volume")?,
+                        attach_subtitles: optional_bool_arg(args, "attachSubtitles")?,
+                        replace_subtitles: optional_bool_arg(args, "replaceSubtitles")?,
+                        clip_name: str_arg(args, "clipName").map(str::to_owned),
+                    };
+                    let outcome = video_routes::tts_voiceover_inner(video, &pid, req, Uuid::new_v4())
+                        .await
+                        .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(serde_json::to_value(outcome).unwrap_or(Value::Null)))
                 }
                 "edit" => {
                     let pid = required(args, "projectId")?.to_owned();
@@ -726,6 +902,330 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<ToolOut
                 .map_err(|e| ToolError::new("invalid_request", e.to_string()))?;
             Ok(ToolOutput::data(serde_json::to_value(compiled).unwrap_or(Value::Null)))
         }
+        "studio_midi_project" => {
+            let action = required(args, "action")?;
+            match action {
+                "templates" => {
+                    let midi = state.midi.clone();
+                    let templates = tokio::task::spawn_blocking(move || midi.list_templates())
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "MIDI 模板列表任务异常结束"))?;
+                    Ok(ToolOutput::data(json!({ "templates": templates })))
+                }
+                "list" => {
+                    let midi = state.midi.clone();
+                    let projects = tokio::task::spawn_blocking(move || midi.list_projects())
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "MIDI 工程列表任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "projects": projects })))
+                }
+                "create" => {
+                    let mut body = serde_json::Map::new();
+                    if let Some(raw_name) = args.get("name").filter(|v| !v.is_null()) {
+                        let Some(name_str) = raw_name.as_str() else {
+                            return Err(ToolError::new("invalid_request", "name 必须是字符串"));
+                        };
+                        let trimmed = name_str.trim();
+                        if trimmed.chars().count() > 120 {
+                            return Err(ToolError::new("invalid_request", "工程名称不能超过 120 字"));
+                        }
+                        if !trimmed.is_empty() {
+                            body.insert("name".to_owned(), json!(trimmed));
+                        }
+                    }
+                    if let Some(raw_bpm) = args.get("bpm").filter(|v| !v.is_null()) {
+                        let Some(bpm) = raw_bpm.as_f64() else {
+                            return Err(ToolError::new("invalid_request", "bpm 必须是数字"));
+                        };
+                        if !bpm.is_finite() || !(30.0..=300.0).contains(&bpm) {
+                            return Err(ToolError::new("invalid_request", "bpm 必须在 30-300 之间"));
+                        }
+                        body.insert("bpm".to_owned(), raw_bpm.clone());
+                    }
+                    if let Some(raw_tpl) = args.get("templateId").filter(|v| !v.is_null()) {
+                        let Some(tpl_str) = raw_tpl.as_str() else {
+                            return Err(ToolError::new("invalid_request", "templateId 必须是字符串"));
+                        };
+                        let trimmed = tpl_str.trim();
+                        if trimmed.is_empty() || trimmed.len() > 128 {
+                            return Err(ToolError::new("invalid_request", "templateId 长度须在 1-128 之间"));
+                        }
+                        body.insert("templateId".to_owned(), json!(trimmed));
+                    }
+                    let req: midi_routes::MidiProjectCreateRequest =
+                        serde_json::from_value(Value::Object(body)).map_err(|error| {
+                            ToolError::new("invalid_request", format!("创建 MIDI 工程参数不合法：{error}"))
+                        })?;
+                    let midi = state.midi.clone();
+                    let project = tokio::task::spawn_blocking(move || midi.create_project(req))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "创建 MIDI 工程任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "get" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let midi = state.midi.clone();
+                    let project = tokio::task::spawn_blocking(move || midi.get_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "读取 MIDI 工程任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "edit" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let edit_val = args
+                        .get("edit")
+                        .cloned()
+                        .ok_or_else(|| ToolError::new("invalid_request", "缺少参数 edit"))?;
+                    let edit: midi_routes::MidiEdit = serde_json::from_value(edit_val)
+                        .map_err(|e| ToolError::new("invalid_request", format!("edit 操作不合法：{e}")))?;
+                    let midi = state.midi.clone();
+                    let project = tokio::task::spawn_blocking(move || midi.edit_project(&pid, edit))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "编辑 MIDI 工程任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "undo" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let midi = state.midi.clone();
+                    let project = tokio::task::spawn_blocking(move || midi.undo_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "撤销 MIDI 工程编辑任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "redo" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let midi = state.midi.clone();
+                    let project = tokio::task::spawn_blocking(move || midi.redo_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "重做 MIDI 工程编辑任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "render_wav" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let midi = state.midi.clone();
+                    let rendered = tokio::task::spawn_blocking(move || midi.render_wav(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "合成 MIDI WAV 任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    let wav_bytes = rendered.wav_bytes.len();
+                    let wav_base64 = midi_routes::base64_encode(&rendered.wav_bytes);
+                    Ok(ToolOutput::data(json!({
+                        "wavBase64": wav_base64,
+                        "wavBytes": wav_bytes,
+                        "sampleRate": rendered.sample_rate,
+                        "channels": rendered.channels,
+                        "durationMs": rendered.duration_ms,
+                        "beatMarkersMs": rendered.beat_markers_ms,
+                    })))
+                }
+                "send_to_video" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let video_project_id = midi_routes::validate_identifier(
+                        required(args, "videoProjectId")?,
+                        "videoProjectId",
+                    )
+                    .map_err(|message| ToolError::new("invalid_request", message))?;
+                    let start_ms = match args.get("startMs") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_u64()
+                                .ok_or_else(|| ToolError::new("invalid_request", "startMs 必须是非负整数"))?,
+                        ),
+                    };
+                    let volume = match args.get("volume") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => {
+                            let num = v
+                                .as_f64()
+                                .ok_or_else(|| ToolError::new("invalid_request", "volume 必须是数字"))?;
+                            if !num.is_finite() || !(0.0..=2.0).contains(&num) {
+                                return Err(ToolError::new("invalid_request", "volume 必须在 0.0-2.0 之间"));
+                            }
+                            Some(num as f32)
+                        }
+                    };
+                    let outcome = midi_routes::send_to_video_inner(
+                        state.midi.clone(),
+                        state.video.as_ref().map(|v| v.video.clone()),
+                        pid,
+                        midi_routes::SendToVideoRequest {
+                            video_project_id,
+                            start_ms,
+                            volume,
+                        },
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(serde_json::to_value(outcome).unwrap_or(Value::Null)))
+                }
+                "export_mid" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let midi = state.midi.clone();
+                    let bytes = tokio::task::spawn_blocking(move || midi.export_smf(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "导出 SMF MIDI 任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({
+                        "midBase64": midi_routes::base64_encode(&bytes),
+                        "bytes": bytes.len(),
+                        "mediaType": "audio/midi",
+                    })))
+                }
+                "import_mid" => {
+                    let mid_base64 = required(args, "midBase64")?.to_owned();
+                    let name = match args.get("name") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => {
+                            let Some(s) = v.as_str() else {
+                                return Err(ToolError::new("invalid_request", "name 必须是字符串"));
+                            };
+                            if s.trim().chars().count() > 120 {
+                                return Err(ToolError::new("invalid_request", "工程名称不能超过 120 字"));
+                            }
+                            Some(s.trim().to_owned()).filter(|s| !s.is_empty())
+                        }
+                    };
+                    let project = midi_routes::import_mid_inner(
+                        state.midi.clone(),
+                        midi_routes::ImportMidRequest { name, mid_base64 },
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "delete" => {
+                    let pid = parse_midi_project_id(args)?;
+                    let midi = state.midi.clone();
+                    let deleted = tokio::task::spawn_blocking(move || midi.delete_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "删除 MIDI 工程任务异常结束"))?
+                        .map_err(map_midi_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "deleted": deleted })))
+                }
+                other => Err(ToolError::new("invalid_request", format!("不支持的 MIDI 工程动作：{other}"))),
+            }
+        }
+        "studio_storyboard" => {
+            let action = required(args, "action")?;
+            match action {
+                "list" => {
+                    let sb = state.storyboard.clone();
+                    let storyboards = tokio::task::spawn_blocking(move || sb.list_projects())
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "分镜工程列表任务异常结束"))?
+                        .map_err(map_storyboard_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "storyboards": storyboards })))
+                }
+                "create" => {
+                    let title = required(args, "title")?.to_owned();
+                    let script = required(args, "script")?.to_owned();
+                    let req = studio_core::storyboard_service::StoryboardCreateRequest {
+                        title,
+                        script,
+                        style_preset: str_arg(args, "stylePreset").map(str::to_owned),
+                        width: optional_u32_arg(args, "width")?,
+                        height: optional_u32_arg(args, "height")?,
+                        fps: optional_u32_arg(args, "fps")?,
+                        bgm_template_id: str_arg(args, "bgmTemplateId").map(str::to_owned),
+                        target_shots: optional_u32_arg(args, "targetShots")?.map(|n| n as usize),
+                    };
+                    let sb = state.storyboard.clone();
+                    let project = tokio::task::spawn_blocking(move || sb.create_from_script(req))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "创建分镜工程任务异常结束"))?
+                        .map_err(map_storyboard_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "get" => {
+                    let pid = parse_storyboard_id(args, "projectId")?;
+                    let sb = state.storyboard.clone();
+                    let project = tokio::task::spawn_blocking(move || sb.get_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "读取分镜工程任务异常结束"))?
+                        .map_err(map_storyboard_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "update" => {
+                    let pid = parse_storyboard_id(args, "projectId")?;
+                    let shots = match args.get("shots") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            serde_json::from_value(v.clone()).map_err(|err| {
+                                ToolError::new("invalid_request", format!("shots 格式不合法：{err}"))
+                            })?,
+                        ),
+                    };
+                    let req = studio_core::storyboard_service::StoryboardUpdateRequest {
+                        title: str_arg(args, "title").map(str::to_owned),
+                        script: str_arg(args, "script").map(str::to_owned),
+                        style_preset: str_arg(args, "stylePreset").map(str::to_owned),
+                        bgm_template_id: args
+                            .get("bgmTemplateId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        shots,
+                    };
+                    let sb = state.storyboard.clone();
+                    let project =
+                        tokio::task::spawn_blocking(move || sb.update_project(&pid, req))
+                            .await
+                            .map_err(|_| {
+                                ToolError::new("internal_error", "更新分镜工程任务异常结束")
+                            })?
+                            .map_err(map_storyboard_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "bind_shot" => {
+                    let pid = parse_storyboard_id(args, "projectId")?;
+                    let shot_id = parse_storyboard_id(args, "shotId")?;
+                    let job_id = uuid_arg(args, "jobId")?.to_string();
+                    let asset_id = uuid_arg(args, "assetId")?.to_string();
+                    let sb = state.storyboard.clone();
+                    let project = tokio::task::spawn_blocking(move || {
+                        sb.bind_shot_asset(&pid, &shot_id, job_id, asset_id)
+                    })
+                    .await
+                    .map_err(|_| ToolError::new("internal_error", "分镜绑定素材任务异常结束"))?
+                    .map_err(map_storyboard_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "assemble" => {
+                    let pid = parse_storyboard_id(args, "projectId")?;
+                    let outcome = storyboard_routes::assemble_inner(
+                        state.core.clone(),
+                        state.storyboard.clone(),
+                        state.video.as_ref().map(|v| v.video.clone()),
+                        state.midi.clone(),
+                        pid,
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(serde_json::to_value(outcome).unwrap_or(Value::Null)))
+                }
+                "delete" => {
+                    let pid = parse_storyboard_id(args, "projectId")?;
+                    let sb = state.storyboard.clone();
+                    let deleted = tokio::task::spawn_blocking(move || sb.delete_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "删除分镜工程任务异常结束"))?
+                        .map_err(map_storyboard_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "deleted": deleted })))
+                }
+                other => Err(ToolError::new(
+                    "invalid_request",
+                    format!("不支持的分镜工程动作：{other}"),
+                )),
+            }
+        }
         other => Err(ToolError::new("unknown_tool", format!("没有这个工具：{other}"))),
     }
 }
@@ -759,6 +1259,27 @@ fn strip_template_html(root: &mut Value) -> bool {
     stripped
 }
 
+fn strip_oversized_audio_base64(root: &mut Value) -> bool {
+    let Some(data) = root.get_mut("data").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut stripped = false;
+    for field in ["wavBase64", "midBase64", "audioBase64"] {
+        let oversized_len = data
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| s.len() > 200)
+            .map(str::len);
+        if let Some(len) = oversized_len {
+            data.remove(field);
+            data.insert(format!("{field}Omitted"), json!(true));
+            data.insert(format!("{field}Chars"), json!(len));
+            stripped = true;
+        }
+    }
+    stripped
+}
+
 fn prune_value(value: &mut Value, max_str_chars: usize, max_array_len: usize) {
     match value {
         Value::Array(arr) => {
@@ -773,8 +1294,16 @@ fn prune_value(value: &mut Value, max_str_chars: usize, max_array_len: usize) {
             let drop_keys: Vec<String> = map
                 .iter()
                 .filter_map(|(k, v)| {
-                    if matches!(k.as_str(), "html" | "rawHtml" | "jpegBase64" | "base64")
-                        && v.as_str().is_some_and(|s| s.len() > 200)
+                    if matches!(
+                        k.as_str(),
+                        "html"
+                            | "rawHtml"
+                            | "jpegBase64"
+                            | "base64"
+                            | "wavBase64"
+                            | "midBase64"
+                            | "audioBase64"
+                    ) && v.as_str().is_some_and(|s| s.len() > 200)
                     {
                         Some(k.clone())
                     } else {
@@ -831,6 +1360,13 @@ fn serialize_tool_payload(payload: &Value) -> String {
 
     let mut working = payload.clone();
     if strip_template_html(&mut working) {
+        mark_truncated(&mut working);
+        if let Some(encoded) = try_encode_under_limit(&working) {
+            return encoded;
+        }
+    }
+
+    if strip_oversized_audio_base64(&mut working) {
         mark_truncated(&mut working);
         if let Some(encoded) = try_encode_under_limit(&working) {
             return encoded;
@@ -914,6 +1450,200 @@ fn tool_result(output: Result<ToolOutput, ToolError>) -> Value {
     json!({"content": content, "isError": is_error})
 }
 
+fn resolve_mcp_action(tool: &str, args: &Value) -> String {
+    if let Some(action) = str_arg(args, "action") {
+        return action.to_owned();
+    }
+    match tool {
+        "studio_status" => "status",
+        "studio_describe" => "describe",
+        "studio_generate_image" => "generate",
+        "studio_edit_image" => "edit",
+        "studio_job_status" => "status",
+        "studio_gallery" => "list",
+        "studio_save_to_workspace" => "save",
+        "studio_inspiration" => "search",
+        "studio_generate_video" => "generate",
+        "studio_render_html_animation" => "render",
+        "studio_prompt_compile" => "compile",
+        _ => "invoke",
+    }
+    .to_owned()
+}
+
+fn resolve_mcp_target(
+    tool: &str,
+    action: &str,
+    args: &Value,
+    data: Option<&Value>,
+) -> (Option<String>, Option<String>) {
+    let data_str = |key: &str| {
+        data.and_then(|d| d.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let arg_str = |key: &str| str_arg(args, key).map(str::to_owned);
+
+    match tool {
+        "studio_gallery" | "studio_generate_image" | "studio_edit_image"
+        | "studio_save_to_workspace" | "studio_job_status" => {
+            let tid = data_str("jobId")
+                .or_else(|| arg_str("jobId"))
+                .or_else(|| arg_str("assetId"));
+            (Some("gallery".to_owned()), tid)
+        }
+        "studio_canvas_design" => {
+            let session = arg_str("session").unwrap_or_else(|| "default".to_owned());
+            (Some("canvas".to_owned()), Some(session))
+        }
+        "studio_video_project" => {
+            let tid = arg_str("projectId")
+                .or_else(|| data_str("id"))
+                .or_else(|| data.and_then(|d| d.get("project")).and_then(|p| p.get("id")).and_then(Value::as_str).map(str::to_owned));
+            (Some("video".to_owned()), tid)
+        }
+        "studio_generate_video" | "studio_render_html_animation" => {
+            let tid = arg_str("attachToProjectId").or_else(|| data_str("jobId"));
+            (Some("video".to_owned()), tid)
+        }
+        "studio_midi_project" => {
+            if action == "send_to_video" {
+                let tid = arg_str("videoProjectId")
+                    .or_else(|| data.and_then(|d| d.get("videoProject")).and_then(|p| p.get("id")).and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| arg_str("projectId"));
+                (Some("video".to_owned()), tid)
+            } else {
+                let tid = arg_str("projectId").or_else(|| data_str("id"));
+                (Some("midi".to_owned()), tid)
+            }
+        }
+        "studio_storyboard" => {
+            if action == "assemble" {
+                if let Some(vid) = data_str("videoProjectId") {
+                    return (Some("video".to_owned()), Some(vid));
+                }
+            }
+            let tid = arg_str("projectId")
+                .or_else(|| data_str("id"))
+                .or_else(|| data.and_then(|d| d.get("storyboard")).and_then(|s| s.get("id")).and_then(Value::as_str).map(str::to_owned));
+            (Some("storyboard".to_owned()), tid)
+        }
+        _ => (None, None),
+    }
+}
+
+fn build_mcp_summary(
+    tool: &str,
+    action: &str,
+    args: &Value,
+    output: &Result<ToolOutput, ToolError>,
+) -> String {
+    let base = match (tool, action) {
+        ("studio_status", _) => "检查 Creative Studio Core 运行状态".to_owned(),
+        ("studio_describe", _) => "查询渠道列表与画幅能力配置".to_owned(),
+        ("studio_generate_image", _) => "提交云端图像生成任务".to_owned(),
+        ("studio_edit_image", _) => "提交参考图编辑任务".to_owned(),
+        ("studio_job_status", _) => "查询异步任务进度与产物".to_owned(),
+        ("studio_gallery", _) => "浏览作品图库列表".to_owned(),
+        ("studio_save_to_workspace", _) => "将作品另存到工作区目录".to_owned(),
+        ("studio_inspiration", _) => "检索内置灵感提示词库".to_owned(),
+        ("studio_generate_video", _) => "提交云端视频生成任务".to_owned(),
+        ("studio_render_html_animation", "list_templates") => "查看内置 HTML 代码动画模板".to_owned(),
+        ("studio_render_html_animation", _) => "提交 HTML 代码动画逐帧渲染任务".to_owned(),
+        ("studio_canvas_design", "digest") => "读取设计画布摘要".to_owned(),
+        ("studio_canvas_design", "get") => "读取设计画布完整状态".to_owned(),
+        ("studio_canvas_design", "push") => "向无限设计画布推送排版节点".to_owned(),
+        ("studio_prompt_compile", _) => "编译提示词工坊模板".to_owned(),
+        ("studio_video_project", "list") => "列举视频剪辑工程".to_owned(),
+        ("studio_video_project", "create") => {
+            let name = str_arg(args, "name").unwrap_or("未命名视频工程");
+            format!("创建视频剪辑工程「{name}」")
+        }
+        ("studio_video_project", "get") => "读取视频剪辑工程详情".to_owned(),
+        ("studio_video_project", "delete") => "删除视频剪辑工程".to_owned(),
+        ("studio_video_project", "attach_gallery") => "向视频工程 V1 轨道导入图库素材".to_owned(),
+        ("studio_video_project", "attach_pip") => "向视频工程 V2 画中画轨道添加图库贴纸".to_owned(),
+        ("studio_video_project", "edit") => {
+            let op = args
+                .get("edit")
+                .and_then(|e| e.get("operation"))
+                .and_then(Value::as_str)
+                .unwrap_or("edit");
+            format!("对视频工程执行 {op} 剪辑编辑")
+        }
+        ("studio_video_project", "undo") => "撤回视频工程上一次编辑".to_owned(),
+        ("studio_video_project", "redo") => "重做视频工程编辑".to_owned(),
+        ("studio_video_project", "export_srt") => "导出视频工程 SRT 字幕".to_owned(),
+        ("studio_video_project", "tts_voiceover") => "合成 TTS 配音并写入视频工程音轨与字幕轨".to_owned(),
+        ("studio_video_project", "export") => "触发视频工程导出任务".to_owned(),
+        ("studio_midi_project", "templates") => "查看内置 MIDI 编曲风格模板".to_owned(),
+        ("studio_midi_project", "list") => "列举 MIDI 编曲工程".to_owned(),
+        ("studio_midi_project", "create") => {
+            let name = str_arg(args, "name").unwrap_or("新 MIDI 工程");
+            format!("创建 MIDI 编曲工程「{name}」")
+        }
+        ("studio_midi_project", "get") => "读取 MIDI 编曲工程详情".to_owned(),
+        ("studio_midi_project", "edit") => {
+            let op = args
+                .get("edit")
+                .and_then(|e| e.get("operation"))
+                .and_then(Value::as_str)
+                .unwrap_or("edit");
+            format!("对 MIDI 工程执行 {op} 编曲操作")
+        }
+        ("studio_midi_project", "undo") => "撤回 MIDI 工程编辑".to_owned(),
+        ("studio_midi_project", "redo") => "重做 MIDI 工程编辑".to_owned(),
+        ("studio_midi_project", "render_wav") => "本地合成 MIDI 配乐 WAV".to_owned(),
+        ("studio_midi_project", "send_to_video") => "将 MIDI 配乐合成并注入视频工程 A1 音轨".to_owned(),
+        ("studio_midi_project", "export_mid") => "导出标准 SMF MIDI 文件".to_owned(),
+        ("studio_midi_project", "import_mid") => "导入外部 SMF MIDI 文件".to_owned(),
+        ("studio_midi_project", "delete") => "删除 MIDI 编曲工程".to_owned(),
+        ("studio_storyboard", "list") => "列举剧本分镜工程".to_owned(),
+        ("studio_storyboard", "create") => {
+            let title = str_arg(args, "title").unwrap_or("未命名分镜");
+            format!("从剧本拆镜创建分镜工程「{title}」")
+        }
+        ("studio_storyboard", "get") => "读取分镜工程详情".to_owned(),
+        ("studio_storyboard", "update") => "更新分镜脚本与镜头参数".to_owned(),
+        ("studio_storyboard", "bind_shot") => "为分镜镜头绑定图库素材".to_owned(),
+        ("studio_storyboard", "assemble") => "将分镜工程一键装配成视频工程".to_owned(),
+        ("studio_storyboard", "delete") => "删除分镜工程".to_owned(),
+        _ => format!("调用 {tool} ({action})"),
+    };
+
+    match output {
+        Ok(out) if !out.is_error => base,
+        Ok(_) => format!("{base}（任务未成功）"),
+        Err(err) => format!("{base}（失败：{}）", err.message),
+    }
+}
+
+fn record_mcp_activity(
+    state: &AppState,
+    tool: &str,
+    args: &Value,
+    output: &Result<ToolOutput, ToolError>,
+    duration_ms: u64,
+) {
+    let action = resolve_mcp_action(tool, args);
+    let ok = matches!(output, Ok(out) if !out.is_error);
+    let data = output.as_ref().ok().map(|out| &out.data);
+    let (target_kind, target_id) = resolve_mcp_target(tool, &action, args, data);
+    let summary = build_mcp_summary(tool, &action, args, output);
+    state.activity.record(
+        "mcp-http",
+        tool,
+        action,
+        summary,
+        target_kind,
+        target_id,
+        ok,
+        duration_ms,
+    );
+}
+
 async fn handle_message(state: &AppState, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned().filter(|id| !id.is_null());
     let Some(method) = message.get("method").and_then(Value::as_str).filter(|_| message.get("jsonrpc") == Some(&json!("2.0"))) else {
@@ -941,7 +1671,11 @@ async fn handle_message(state: &AppState, message: &Value) -> Option<Value> {
                 .is_some_and(|tools| tools.iter().any(|tool| tool.get("name").and_then(Value::as_str) == Some(name.as_str())));
             if known {
                 let args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-                Ok(tool_result(call_tool(state, &name, &args).await))
+                let started = std::time::Instant::now();
+                let output = call_tool(state, &name, &args).await;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                record_mcp_activity(state, &name, &args, &output, elapsed_ms);
+                Ok(tool_result(output))
             } else {
                 Err((-32602, format!("Unknown tool: {name}")))
             }
@@ -1037,7 +1771,9 @@ mod tests {
                 "studio_render_html_animation",
                 "studio_video_project",
                 "studio_canvas_design",
-                "studio_prompt_compile"
+                "studio_prompt_compile",
+                "studio_midi_project",
+                "studio_storyboard"
             ]
         );
         assert!(tools.as_array().unwrap().iter().all(|tool| tool["inputSchema"]["type"] == "object"));
@@ -1152,5 +1888,217 @@ mod tests {
             );
         }
         assert!(parse_video_project_id(&json!({"projectId": "p".repeat(129)})).is_err());
+    }
+
+    #[test]
+    fn midi_project_tool_schema_guard_and_audio_truncation() {
+        let tools = tool_definitions();
+        let midi_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "studio_midi_project")
+            .expect("studio_midi_project must exist in shared tools.json");
+        let actions: Vec<&str> = midi_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "templates",
+                "list",
+                "create",
+                "get",
+                "edit",
+                "undo",
+                "redo",
+                "render_wav",
+                "send_to_video",
+                "export_mid",
+                "import_mid",
+                "delete"
+            ]
+        );
+        let edit_desc = midi_tool["inputSchema"]["properties"]["edit"]["description"]
+            .as_str()
+            .unwrap();
+        for op in [
+            "set_meta",
+            "add_track",
+            "update_track",
+            "remove_track",
+            "add_notes",
+            "update_note",
+            "remove_notes",
+            "clear_track",
+            "replace_tracks",
+        ] {
+            assert!(edit_desc.contains(op), "midi edit description missing {op}");
+        }
+        for inst in [
+            "moonlight_piano",
+            "celesta_box",
+            "warm_pad",
+            "electric_piano",
+            "pluck_harp",
+            "synth_bass",
+            "string_ensemble",
+            "drum_kit",
+        ] {
+            assert!(edit_desc.contains(inst), "midi edit description missing instrument {inst}");
+        }
+
+        assert_eq!(parse_midi_project_id(&json!({"projectId": "midi-1"})).unwrap(), "midi-1");
+        for bad in ["", "   ", ".", "..", "../secret", "a/b", "a\\b", "a?b", "a#b", "a..b"] {
+            assert!(parse_midi_project_id(&json!({"projectId": bad})).is_err());
+        }
+
+        // 超过 60KB 的 wavBase64 应精准剥离大字段并保留节拍与采样率元数据
+        let huge_wav = "A".repeat(80_000);
+        let payload = json!({
+            "ok": true,
+            "data": {
+                "wavBase64": huge_wav,
+                "wavBytes": 60_000,
+                "sampleRate": 44100,
+                "channels": 2,
+                "durationMs": 4000,
+                "beatMarkersMs": [0, 500, 1000, 1500, 2000, 2500, 3000, 3500],
+            }
+        });
+        let text = serialize_tool_payload(&payload);
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES);
+        let parsed: Value = serde_json::from_str(&text).expect("must be valid JSON");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["data"]["sampleRate"], 44100);
+        assert_eq!(parsed["data"]["durationMs"], 4000);
+        assert_eq!(parsed["data"]["beatMarkersMs"].as_array().unwrap().len(), 8);
+        assert_eq!(parsed["data"]["wavBase64Omitted"], true);
+        assert!(parsed["data"].get("wavBase64").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_http_leg_drives_studio_midi_project_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("studio-mcp-midi-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let state = AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: Some(video_routes::state_from_core(core.clone()).unwrap()),
+            midi: Arc::new(midi_routes::MidiService::open_at(dir.clone()).unwrap()),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(dir.clone()).unwrap(),
+            ),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
+        };
+
+        let tpl_out = call_tool(&state, "studio_midi_project", &json!({ "action": "templates" }))
+            .await
+            .unwrap();
+        let tpl_id = tpl_out.data["templates"][0]["id"].as_str().unwrap().to_owned();
+
+        let created = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "create", "name": "MCP 编曲实测", "bpm": 100, "templateId": tpl_id }),
+        )
+        .await
+        .unwrap();
+        let pid = created.data["id"].as_str().unwrap().to_owned();
+
+        let edited = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({
+                "action": "edit",
+                "projectId": pid,
+                "edit": { "operation": "set_meta", "bpm": 128 }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.data["bpm"], 128.0);
+
+        let undone = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "undo", "projectId": pid }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(undone.data["bpm"], 100.0);
+
+        let redone = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "redo", "projectId": pid }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(redone.data["bpm"], 128.0);
+
+        // render_wav 返回后经过 tool_result 60KB 保护仍为合法 JSON 且保留节拍点
+        let wav_call = tool_result(
+            call_tool(&state, "studio_midi_project", &json!({ "action": "render_wav", "projectId": pid })).await,
+        );
+        assert_eq!(wav_call["isError"], false);
+        let wav_text = wav_call["content"][0]["text"].as_str().unwrap();
+        assert!(wav_text.len() <= MAX_TOOL_TEXT_BYTES);
+        let wav_parsed: Value = serde_json::from_str(wav_text).unwrap();
+        assert_eq!(wav_parsed["ok"], true);
+        assert!(wav_parsed["data"]["durationMs"].as_u64().unwrap() > 0);
+        assert!(wav_parsed["data"]["beatMarkersMs"].is_array());
+
+        // export_mid & import_mid 往返
+        let exp = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "export_mid", "projectId": pid }),
+        )
+        .await
+        .unwrap();
+        let mid_b64 = exp.data["midBase64"].as_str().unwrap().to_owned();
+        assert!(!mid_b64.is_empty());
+
+        let imp = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "import_mid", "name": "MCP 导入曲", "midBase64": mid_b64 }),
+        )
+        .await
+        .unwrap();
+        let imp_id = imp.data["id"].as_str().unwrap().to_owned();
+        assert_eq!(imp.data["name"], "MCP 导入曲");
+
+        // path traversal guard
+        let bad = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "get", "projectId": "../escape" }),
+        )
+        .await;
+        assert!(bad.is_err());
+
+        let del = call_tool(
+            &state,
+            "studio_midi_project",
+            &json!({ "action": "delete", "projectId": imp_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(del.data["deleted"], true);
+
+        drop(state);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

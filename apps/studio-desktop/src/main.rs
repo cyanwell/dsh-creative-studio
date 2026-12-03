@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_drawer;
 mod api;
 mod app;
+mod audio_engine;
 mod brand;
 mod canvas;
 mod design_board;
 mod gallery3d;
+mod inpaint_mask;
+mod midi_studio;
 mod motion;
+mod storyboard_studio;
 mod theme;
 mod video_preview;
 mod video_studio;

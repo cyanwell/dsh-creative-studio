@@ -21,9 +21,10 @@ use std::{
 };
 use studio_api::{
     ApiError, ApiErrorCode, CapabilityStatus, ErrorEnvelope, HtmlAnimationRenderRequest,
-    HtmlAnimationTemplate, JobReceipt, KenBurnsMotion, SuccessEnvelope, VideoCanvasSpec,
-    VideoGenerateRequest,
+    HtmlAnimationTemplate, JobReceipt, KenBurnsMotion, SuccessEnvelope, VideoAudioClip,
+    VideoCanvasSpec, VideoGenerateRequest, VideoPipClip, VideoTextOverlay,
 };
+use studio_core::tts_service::{TtsError, TtsProviderKind, TtsSynthesizeRequest, TtsVoiceInfo};
 pub use studio_core::video_service::{
     AddVideoClipRequest, ProjectPreviewStrip, VideoConfig, VideoEdit, VideoExportRequest,
     VideoHardwareInfo, VideoMediaRef, VideoProject, VideoProjectCreateRequest, VideoService,
@@ -304,6 +305,50 @@ fn map_video_error(error: VideoServiceError, id: Uuid) -> HttpApiError {
     }
 }
 
+fn redact_tts_message(raw: &str, api_key: Option<&str>) -> String {
+    let mut sanitized = studio_core::redact::redact_secrets(raw, &[api_key]);
+    if let Some(secret) = api_key.map(str::trim).filter(|s| s.chars().count() >= 4) {
+        if sanitized.contains(secret) {
+            sanitized = sanitized.replace(secret, studio_core::redact::REDACTED);
+        }
+    }
+    sanitized
+}
+
+fn map_tts_error(error: TtsError, api_key: Option<&str>, id: Uuid) -> HttpApiError {
+    let safe = redact_tts_message(&error.to_string(), api_key);
+    match error {
+        TtsError::InvalidRequest(_) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            safe,
+            false,
+        ),
+        TtsError::Unavailable(_) => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            id,
+            ApiErrorCode::UnsupportedCapability,
+            safe,
+            true,
+        ),
+        TtsError::Upstream(_) => HttpApiError::new(
+            StatusCode::BAD_GATEWAY,
+            id,
+            ApiErrorCode::UpstreamError,
+            safe,
+            true,
+        ),
+        TtsError::Io(_) => HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "TTS I/O operation failed",
+            false,
+        ),
+    }
+}
+
 /// Opens the video service using Studio data/video.json and optional environment overrides.
 /// Supported environment overrides are STUDIO_FFMPEG, STUDIO_FFPROBE, FFMPEG_PATH and FFPROBE_PATH.
 pub fn state_from_core(core: Arc<StudioCore>) -> Result<VideoRouteState, VideoRouteInitError> {
@@ -368,6 +413,15 @@ pub fn router_with_state(state: VideoRouteState) -> Router {
             "/api/v1/video/projects/{id}/clips/from-gallery",
             post(attach_gallery_clip),
         )
+        .route(
+            "/api/v1/video/projects/{id}/pip/from-gallery",
+            post(attach_gallery_pip),
+        )
+        .route("/api/v1/video/projects/{id}/srt", get(export_project_srt))
+        .route(
+            "/api/v1/video/projects/{id}/tts-voiceover",
+            post(tts_voiceover),
+        )
         .route("/api/v1/video/projects/{id}/frame", get(project_frame))
         .route(
             "/api/v1/video/projects/{id}/preview/strip",
@@ -376,7 +430,13 @@ pub fn router_with_state(state: VideoRouteState) -> Router {
         .route("/api/v1/video/projects/{id}/export", post(export_project))
         .route("/api/v1/video/hardware", get(video_hardware))
         .route("/api/v1/video/presets", get(list_director_presets))
+        .route("/api/v1/video/tts/voices", post(tts_voices))
+        .route("/api/v1/video/tts/synthesize", post(tts_synthesize))
         .route("/api/v1/video/media", post(import_media))
+        .route(
+            "/api/v1/video/media/{media_id}/wav",
+            get(decode_media_wav),
+        )
         .route("/api/v1/video/audio", post(import_audio))
         .route("/api/v1/video/config", post(update_video_config))
         .route("/api/v1/video/generate", post(generate_video))
@@ -417,6 +477,18 @@ pub fn agent_router_with_state(state: VideoRouteState) -> Router {
             "/api/v1/agent/video/projects/{id}/clips/from-gallery",
             post(attach_gallery_clip),
         )
+        .route(
+            "/api/v1/agent/video/projects/{id}/pip/from-gallery",
+            post(attach_gallery_pip),
+        )
+        .route(
+            "/api/v1/agent/video/projects/{id}/srt",
+            get(export_project_srt),
+        )
+        .route(
+            "/api/v1/agent/video/projects/{id}/tts-voiceover",
+            post(tts_voiceover),
+        )
         .route("/api/v1/agent/video/projects/{id}/frame", get(project_frame))
         .route(
             "/api/v1/agent/video/projects/{id}/preview/strip",
@@ -428,6 +500,12 @@ pub fn agent_router_with_state(state: VideoRouteState) -> Router {
         )
         .route("/api/v1/agent/video/hardware", get(video_hardware))
         .route("/api/v1/agent/video/presets", get(list_director_presets))
+        .route("/api/v1/agent/video/tts/voices", post(tts_voices))
+        .route("/api/v1/agent/video/tts/synthesize", post(tts_synthesize))
+        .route(
+            "/api/v1/agent/video/media/{media_id}/wav",
+            get(decode_media_wav),
+        )
         .route("/api/v1/agent/video/generate", post(generate_video))
         .route(
             "/api/v1/agent/video/html-animation/templates",
@@ -729,6 +807,621 @@ async fn attach_gallery_clip(
     let id = request_id(&headers);
     let project = attach_gallery_clip_inner(&state, &project_id, input, id).await?;
     Ok(success(id, project))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TtsVoicesRequest {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl fmt::Debug for TtsVoicesRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TtsVoicesRequest")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsVoicesResponse {
+    pub voices: Vec<TtsVoiceInfo>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsSynthesizeResponse {
+    pub audio_base64: String,
+    pub extension: String,
+    pub mime_type: String,
+    pub duration_ms: u64,
+    pub resolved_voice_id: String,
+    pub aligned_overlays: Vec<VideoTextOverlay>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TtsVoiceoverRequest {
+    pub provider: TtsProviderKind,
+    pub text: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default)]
+    pub voice_name: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub stability: Option<f32>,
+    #[serde(default)]
+    pub similarity_boost: Option<f32>,
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub attach_subtitles: Option<bool>,
+    #[serde(default)]
+    pub replace_subtitles: Option<bool>,
+    #[serde(default)]
+    pub clip_name: Option<String>,
+}
+
+impl fmt::Debug for TtsVoiceoverRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TtsVoiceoverRequest")
+            .field("provider", &self.provider)
+            .field("text_chars", &self.text.chars().count())
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("voice_id", &self.voice_id)
+            .field("voice_name", &self.voice_name)
+            .field("start_ms", &self.start_ms)
+            .field("volume", &self.volume)
+            .field("attach_subtitles", &self.attach_subtitles)
+            .field("replace_subtitles", &self.replace_subtitles)
+            .field("clip_name", &self.clip_name)
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsVoiceoverResponse {
+    pub project: VideoProject,
+    pub media_id: String,
+    pub audio_clip_id: String,
+    pub duration_ms: u64,
+    pub resolved_voice_id: String,
+    pub subtitle_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachGalleryPipRequest {
+    pub job_id: String,
+    pub asset_id: String,
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+    #[serde(default)]
+    pub end_ms: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default, alias = "xNorm")]
+    pub x: Option<f32>,
+    #[serde(default, alias = "yNorm")]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default, alias = "name")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SrtExportQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SrtExportJsonResponse {
+    srt: String,
+}
+
+fn clean_display_label(raw: Option<&str>, fallback: String, max_chars: usize) -> String {
+    let cleaned = raw
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        })
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if cleaned.is_empty() {
+        fallback
+    } else {
+        cleaned.chars().take(max_chars).collect()
+    }
+}
+
+async fn run_tts_synthesize(
+    req: &TtsSynthesizeRequest,
+    ffmpeg_bin: PathBuf,
+    id: Uuid,
+) -> Result<studio_core::tts_service::TtsSynthesizeResult, HttpApiError> {
+    let api_key = req.api_key.clone();
+    let res = if matches!(req.provider, TtsProviderKind::WindowsSapi) {
+        let req_owned = req.clone();
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(studio_core::tts_service::synthesize(
+                &req_owned,
+                Some(&ffmpeg_bin),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "TTS synthesis worker failed",
+                false,
+            )
+        })?
+    } else {
+        studio_core::tts_service::synthesize(req, Some(&ffmpeg_bin)).await
+    };
+    res.map_err(|err| map_tts_error(err, api_key.as_deref(), id))
+}
+
+async fn tts_voices(
+    headers: HeaderMap,
+    Json(input): Json<TtsVoicesRequest>,
+) -> Result<Json<SuccessEnvelope<TtsVoicesResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let voices = studio_core::tts_service::list_voices(&input.base_url, &input.api_key)
+        .await
+        .map_err(|err| map_tts_error(err, Some(&input.api_key), id))?;
+    Ok(success(id, TtsVoicesResponse { voices }))
+}
+
+async fn tts_synthesize(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Json(input): Json<TtsSynthesizeRequest>,
+) -> Result<Json<SuccessEnvelope<TtsSynthesizeResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let ffmpeg_bin = state.video.ffmpeg_bin_path();
+    let synth = run_tts_synthesize(&input, ffmpeg_bin, id).await?;
+    Ok(success(
+        id,
+        TtsSynthesizeResponse {
+            audio_base64: crate::midi_routes::base64_encode(&synth.audio_bytes),
+            extension: synth.extension,
+            mime_type: synth.mime_type,
+            duration_ms: synth.duration_ms,
+            resolved_voice_id: synth.resolved_voice_id,
+            aligned_overlays: synth.aligned_overlays,
+        },
+    ))
+}
+
+pub(crate) async fn tts_voiceover_inner(
+    state: &VideoRouteState,
+    project_id: &str,
+    input: TtsVoiceoverRequest,
+    id: Uuid,
+) -> Result<TtsVoiceoverResponse, HttpApiError> {
+    const MAX_TIMELINE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    let start_ms = input.start_ms.unwrap_or(0);
+    if start_ms > MAX_TIMELINE_MS {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "startMs must be within 7 days",
+            false,
+        ));
+    }
+    let volume = input.volume.unwrap_or(1.0);
+    if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "volume must be finite and between 0.0 and 2.0",
+            false,
+        ));
+    }
+    let attach_subtitles = input.attach_subtitles.unwrap_or(true);
+    let replace_subtitles = input.replace_subtitles.unwrap_or(false);
+    let clip_name_opt = input.clip_name.clone();
+
+    // 先验证目标工程存在，避免无意义消耗外部 TTS 请求。
+    let pid_check = project_id.to_owned();
+    let video_check = state.video.clone();
+    tokio::task::spawn_blocking(move || video_check.get_project(&pid_check))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video project lookup worker failed",
+                false,
+            )
+        })?
+        .map_err(|err| map_video_error(err, id))?;
+
+    let tts_req = TtsSynthesizeRequest {
+        provider: input.provider,
+        text: input.text,
+        base_url: input.base_url,
+        api_key: input.api_key,
+        voice_id: input.voice_id,
+        voice_name: input.voice_name,
+        model_id: input.model_id,
+        speed: input.speed,
+        stability: input.stability,
+        similarity_boost: input.similarity_boost,
+    };
+    let ffmpeg_bin = state.video.ffmpeg_bin_path();
+    let synth = run_tts_synthesize(&tts_req, ffmpeg_bin, id).await?;
+
+    let video = state.video.clone();
+    let project_id_owned = project_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let safe_ext = match synth.extension.as_str() {
+            "wav" | "mp3" | "aac" | "m4a" | "ogg" | "flac" => synth.extension.as_str(),
+            _ => "mp3",
+        };
+        let filename = format!(
+            "tts-voiceover-{}.{safe_ext}",
+            &Uuid::new_v4().to_string()[..8]
+        );
+        // 优先走完整音频探测落盘；离线测试环境缺少 ffprobe 时降级到 import_media 落盘。
+        let media = match video.import_audio_file(&filename, &synth.audio_bytes) {
+            Ok(record) => record,
+            Err(VideoServiceError::ToolUnavailable) => {
+                video.import_media(&filename, io::Cursor::new(synth.audio_bytes.as_slice()))?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let existing = video.get_project(&project_id_owned)?;
+        let mut edits = Vec::new();
+        if replace_subtitles {
+            for ov in existing.overlays {
+                edits.push(VideoEdit::RemoveOverlay { overlay_id: ov.id });
+            }
+        }
+
+        let audio_clip_id = Uuid::new_v4().to_string();
+        let source_duration_ms = media.duration_ms.unwrap_or(synth.duration_ms).max(1);
+        let fallback_label = clean_display_label(
+            Some(&format!("TTS 配音 · {}", synth.resolved_voice_id)),
+            "TTS 配音".to_owned(),
+            180,
+        );
+        let clip_name = clean_display_label(clip_name_opt.as_deref(), fallback_label, 180);
+
+        edits.push(VideoEdit::AddAudio {
+            audio: VideoAudioClip {
+                id: audio_clip_id.clone(),
+                media_id: media.media_id.clone(),
+                name: clip_name,
+                source_duration_ms,
+                start_ms,
+                in_ms: 0,
+                out_ms: source_duration_ms,
+                volume,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+            },
+        });
+
+        let mut subtitle_count = 0usize;
+        if attach_subtitles {
+            for mut ov in synth.aligned_overlays {
+                ov.id = Uuid::new_v4().to_string();
+                ov.start_ms = ov.start_ms.saturating_add(start_ms);
+                ov.end_ms = ov
+                    .end_ms
+                    .saturating_add(start_ms)
+                    .max(ov.start_ms.saturating_add(1));
+                edits.push(VideoEdit::AddOverlay { overlay: ov });
+                subtitle_count += 1;
+            }
+        }
+
+        let project = video.apply_edits(&project_id_owned, edits)?;
+        Ok::<_, VideoServiceError>(TtsVoiceoverResponse {
+            project,
+            media_id: media.media_id,
+            audio_clip_id,
+            duration_ms: source_duration_ms,
+            resolved_voice_id: synth.resolved_voice_id,
+            subtitle_count,
+        })
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "TTS voiceover apply worker failed",
+            false,
+        )
+    })?
+    .map_err(|err| map_video_error(err, id))
+}
+
+async fn tts_voiceover(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(input): Json<TtsVoiceoverRequest>,
+) -> Result<Json<SuccessEnvelope<TtsVoiceoverResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let outcome = tts_voiceover_inner(&state, &project_id, input, id).await?;
+    Ok(success(id, outcome))
+}
+
+pub(crate) async fn attach_gallery_pip_inner(
+    state: &VideoRouteState,
+    project_id: &str,
+    input: AttachGalleryPipRequest,
+    id: Uuid,
+) -> Result<VideoProject, HttpApiError> {
+    const MAX_TIMELINE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    let job_id = Uuid::parse_str(input.job_id.trim()).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "jobId must be a valid UUID",
+            false,
+        )
+    })?;
+    let asset_id = Uuid::parse_str(input.asset_id.trim()).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "assetId must be a valid UUID",
+            false,
+        )
+    })?;
+    let start_ms = input.start_ms.unwrap_or(0);
+    let duration_ms = match input.end_ms {
+        Some(end_ms) => {
+            if end_ms <= start_ms {
+                return Err(HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    id,
+                    ApiErrorCode::InvalidRequest,
+                    "endMs must be greater than startMs",
+                    false,
+                ));
+            }
+            end_ms - start_ms
+        }
+        None => input.duration_ms.unwrap_or(4000),
+    };
+    if start_ms > MAX_TIMELINE_MS
+        || duration_ms == 0
+        || start_ms.saturating_add(duration_ms) > MAX_TIMELINE_MS
+    {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "PiP startMs/endMs must be valid within 7 days",
+            false,
+        ));
+    }
+    let x = input.x.unwrap_or(0.68);
+    let y = input.y.unwrap_or(0.08);
+    let scale = input.scale.unwrap_or(0.28);
+    let opacity = input.opacity.unwrap_or(1.0);
+    if !x.is_finite() || !(0.0..=1.0).contains(&x) || !y.is_finite() || !(0.0..=1.0).contains(&y)
+    {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "x and y must be finite and within 0.0..=1.0",
+            false,
+        ));
+    }
+    if !scale.is_finite() || !(0.05..=2.0).contains(&scale) {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "scale must be finite and between 0.05 and 2.0",
+            false,
+        ));
+    }
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "opacity must be finite and between 0.0 and 1.0",
+            false,
+        ));
+    }
+
+    let located = state
+        .core
+        .image_asset_path(job_id, asset_id)
+        .map_err(|error| map_core_error(error, id))?;
+    let Some((path, media_type)) = located else {
+        return Err(HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            id,
+            ApiErrorCode::JobNotFound,
+            "Gallery image asset not found",
+            false,
+        ));
+    };
+    if !media_type.starts_with("image/") {
+        return Err(HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "Only gallery image assets can be attached as PiP",
+            false,
+        ));
+    }
+
+    let fallback_label = format!("画中画-{}", &asset_id.to_string()[..8]);
+    let label = clean_display_label(input.label.as_deref(), fallback_label, 180);
+    let video = state.video.clone();
+    let project_id_owned = project_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let media = video.register_image_asset(&path, &label)?;
+        let pip = VideoPipClip {
+            id: Uuid::new_v4().to_string(),
+            name: label,
+            media_id: media.media_id,
+            start_ms,
+            duration_ms,
+            x_norm: x,
+            y_norm: y,
+            scale,
+            opacity,
+            keyframes: Vec::new(),
+        };
+        video.edit_project(&project_id_owned, VideoEdit::AddPip { pip })
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "Gallery PiP attach worker failed",
+            false,
+        )
+    })?
+    .map_err(|error| map_video_error(error, id))
+}
+
+async fn attach_gallery_pip(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(input): Json<AttachGalleryPipRequest>,
+) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
+    let id = request_id(&headers);
+    let project = attach_gallery_pip_inner(&state, &project_id, input, id).await?;
+    Ok(success(id, project))
+}
+
+async fn export_project_srt(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<SrtExportQuery>,
+) -> Result<Response, HttpApiError> {
+    let id = request_id(&headers);
+    let as_json = match query.format.as_deref().map(str::trim) {
+        None | Some("") => false,
+        Some(f) if f.eq_ignore_ascii_case("json") => true,
+        Some(f) if f.eq_ignore_ascii_case("srt") || f.eq_ignore_ascii_case("text") => false,
+        Some(_) => {
+            return Err(HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "format must be 'srt' or 'json'",
+                false,
+            ));
+        }
+    };
+    let video = state.video.clone();
+    let project = tokio::task::spawn_blocking(move || video.get_project(&project_id))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video project SRT export worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    let srt = studio_core::video_service::export_overlays_to_srt(&project.overlays);
+    if as_json {
+        return Ok(success(id, SrtExportJsonResponse { srt }).into_response());
+    }
+    let mut response = Response::new(Body::from(srt));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn decode_media_wav(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(media_id): Path<String>,
+) -> Result<Response, HttpApiError> {
+    let id = request_id(&headers);
+    let media_uuid = Uuid::parse_str(media_id.trim()).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "mediaId must be a valid UUID",
+            false,
+        )
+    })?;
+    let video = state.video.clone();
+    let bytes = tokio::task::spawn_blocking(move || video.decode_audio_media_to_wav(media_uuid))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Audio WAV decode worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    let content_length = bytes.len().to_string();
+    let mut response = Response::new(Body::from(bytes));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+    if let Ok(value) = HeaderValue::from_str(&content_length) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn project_frame(

@@ -1,4 +1,4 @@
-// Creative Studio · 宿主无关的全链路工具面（MCP 用，13 工具）
+// Creative Studio · 宿主无关的全链路工具面（MCP 用，15 工具）
 //
 // ★ 为什么另起一套而不是复用 dsh-host-bridge/bridge.js：
 //   bridge.js 绑死了 DSH 的三样东西 —— credentials（配对令牌）、attachments（附件仓）、
@@ -9,7 +9,8 @@
 // ★ 边界（与 Core 的 agent 组一致，不在这里放宽）：
 //   - 不能写渠道 / 密钥（agent 组根本没有那几条路由）
 //   - 覆盖图像生成/编辑、图库/工作区/灵感库、云端视频生成、HTML 代码动画渲染、
-//     多轨视频工程剪辑导出、无限画布设计板协作、提示词工坊编译
+//     多轨视频工程剪辑/画中画/SRT/TTS 配音导出、MIDI 多轨编曲合成与视频配乐联动、
+//     剧本分镜流水线与一键装配成片、无限画布设计板协作、提示词工坊编译
 //   - 出图 / 编辑 / 云端视频生成可能花钱：工具描述里写明，由宿主那一侧的模型决定何时调用
 
 import { readFile, stat } from 'node:fs/promises'
@@ -22,6 +23,8 @@ export const SERVER_NAME = 'creative-studio'
 export const SERVER_VERSION = '0.3.0'
 
 const JSON_LIMIT = 4 * 1024 * 1024
+const MIDI_RENDER_JSON_LIMIT = 32 * 1024 * 1024
+const MIDI_SMF_MAX_BYTES = 4 * 1024 * 1024
 const ASSET_LIMIT = 16 * 1024 * 1024
 const TOTAL_REFERENCE_LIMIT = 48 * 1024 * 1024
 const PREVIEW_LIMIT = 4 * 1024 * 1024
@@ -137,7 +140,7 @@ export function createStudioClient(options = {}) {
 
   function safeSegment(value, label) {
     const text = typeof value === 'string' ? value.trim() : ''
-    if (!text || text.length > 128 || /[\\/?#]/.test(text) || text === '.' || text === '..' || text.includes('..')) {
+    if (!text || text.length > 128 || /[\\/?#\x00-\x1f\x7f]/.test(text) || text === '.' || text === '..' || text.includes('..')) {
       throw new StudioIssue('invalid_request', `${label} 不合法：必须为 1-128 字符的标识符，且不能包含路径分隔符`)
     }
     return encodeURIComponent(text)
@@ -167,6 +170,14 @@ export function createStudioClient(options = {}) {
 
   function projectPath(projectId, suffix = '') {
     return '/api/v1/agent/video/projects/' + safeSegment(projectId, 'projectId') + suffix
+  }
+
+  function midiProjectPath(projectId, suffix = '') {
+    return '/api/v1/agent/midi/projects/' + safeSegment(projectId, 'projectId') + suffix
+  }
+
+  function storyboardPath(projectId, suffix = '') {
+    return '/api/v1/agent/storyboards/' + safeSegment(projectId, 'projectId') + suffix
   }
 
   async function waitJob(receipt, args, defaultWaitSeconds = 170) {
@@ -466,10 +477,33 @@ export function createStudioClient(options = {}) {
         case 'delete':
           return { data: await call('DELETE', projectPath(args.projectId)) }
         case 'attach_gallery': {
+          const path = projectPath(args.projectId, '/clips/from-gallery')
           if (!UUID.test(String(args.jobId))) throw new StudioIssue('invalid_request', 'jobId 必须是 UUID')
           if (!UUID.test(String(args.assetId))) throw new StudioIssue('invalid_request', 'assetId 必须是 UUID')
           const body = { jobId: args.jobId, assetId: args.assetId, ...pick(args, ['durationMs', 'kenBurns']) }
-          return { data: await call('POST', projectPath(args.projectId, '/clips/from-gallery'), { body }) }
+          return { data: await call('POST', path, { body }) }
+        }
+        case 'attach_pip': {
+          const path = projectPath(args.projectId, '/pip/from-gallery')
+          if (!UUID.test(String(args.jobId))) throw new StudioIssue('invalid_request', 'jobId 必须是 UUID')
+          if (!UUID.test(String(args.assetId))) throw new StudioIssue('invalid_request', 'assetId 必须是 UUID')
+          if (args.startMs !== undefined && (!Number.isInteger(args.startMs) || args.startMs < 0 || args.startMs > 604800000)) {
+            throw new StudioIssue('invalid_request', 'startMs 必须是 0-604800000 之间的整数')
+          }
+          if (args.endMs !== undefined && (!Number.isInteger(args.endMs) || args.endMs <= (args.startMs ?? 0) || args.endMs > 604800000)) {
+            throw new StudioIssue('invalid_request', 'endMs 必须是大于 startMs 且不超过 604800000 的整数')
+          }
+          for (const [k, min, max] of [['x', 0, 1], ['y', 0, 1], ['scale', 0.05, 2], ['opacity', 0, 1]]) {
+            if (args[k] !== undefined && (typeof args[k] !== 'number' || !Number.isFinite(args[k]) || args[k] < min || args[k] > max)) {
+              throw new StudioIssue('invalid_request', `${k} 必须是 ${min}-${max} 之间的有限数字`)
+            }
+          }
+          const body = {
+            jobId: args.jobId,
+            assetId: args.assetId,
+            ...pick(args, ['startMs', 'endMs', 'durationMs', 'x', 'y', 'scale', 'opacity', 'label']),
+          }
+          return { data: await call('POST', path, { body }) }
         }
         case 'edit': {
           if (!isObject(args.edit) || typeof args.edit.operation !== 'string' || !args.edit.operation.trim()) {
@@ -481,6 +515,46 @@ export function createStudioClient(options = {}) {
           return { data: await call('POST', projectPath(args.projectId, '/undo')) }
         case 'redo':
           return { data: await call('POST', projectPath(args.projectId, '/redo')) }
+        case 'export_srt': {
+          const path = projectPath(args.projectId, '/srt?format=json')
+          const rawRes = await call('GET', path, { accept: 'application/json, text/plain', raw: true })
+          if (rawRes.mediaType.includes('application/json')) {
+            let envelope
+            try {
+              envelope = JSON.parse(rawRes.bytes.toString('utf8'))
+            } catch {
+              throw new StudioIssue('invalid_response', 'Core 返回的不是有效 JSON')
+            }
+            const inner = isObject(envelope) && 'data' in envelope ? envelope.data : envelope
+            return { data: { projectId: String(args.projectId).trim(), ...(isObject(inner) ? inner : { srt: String(inner ?? '') }) } }
+          }
+          return { data: { projectId: String(args.projectId).trim(), srt: rawRes.bytes.toString('utf8') } }
+        }
+        case 'tts_voiceover': {
+          const path = projectPath(args.projectId, '/tts-voiceover')
+          if (!['eleven_labs_compat', 'open_ai_speech', 'windows_sapi'].includes(args.provider)) {
+            throw new StudioIssue('invalid_request', 'provider 必须是 eleven_labs_compat | open_ai_speech | windows_sapi')
+          }
+          if (typeof args.text !== 'string' || !args.text.trim()) {
+            throw new StudioIssue('invalid_request', 'action=tts_voiceover 必须提供非空 text')
+          }
+          if (args.startMs !== undefined && (!Number.isInteger(args.startMs) || args.startMs < 0 || args.startMs > 604800000)) {
+            throw new StudioIssue('invalid_request', 'startMs 必须是 0-604800000 之间的整数')
+          }
+          if (args.volume !== undefined && (typeof args.volume !== 'number' || !Number.isFinite(args.volume) || args.volume < 0 || args.volume > 2)) {
+            throw new StudioIssue('invalid_request', 'volume 必须是 0.0-2.0 之间的有限数字')
+          }
+          const body = {
+            provider: args.provider,
+            text: args.text,
+            ...pick(args, [
+              'baseUrl', 'apiKey', 'voiceId', 'voiceName', 'modelId', 'speed',
+              'stability', 'similarityBoost', 'startMs', 'volume',
+              'attachSubtitles', 'replaceSubtitles', 'clipName',
+            ]),
+          }
+          return { data: await call('POST', path, { body }) }
+        }
         case 'export': {
           const format = args.format || 'mp4'
           if (!['mp4', 'webm'].includes(format)) {
@@ -490,7 +564,7 @@ export function createStudioClient(options = {}) {
           return receiptResult(await waitJob(receipt, args, 300), false)
         }
         default:
-          throw new StudioIssue('invalid_request', 'action 必须是 list | create | get | delete | attach_gallery | edit | undo | redo | export')
+          throw new StudioIssue('invalid_request', 'action 必须是 list | create | get | delete | attach_gallery | attach_pip | edit | undo | redo | export_srt | tts_voiceover | export')
       }
     },
     async studio_canvas_design(args) {
@@ -532,6 +606,189 @@ export function createStudioClient(options = {}) {
       if (hasDraft) body.draft = args.draft
       return { data: await call('POST', '/api/v1/agent/prompt/compile', { body }) }
     },
+    async studio_midi_project(args) {
+      switch (args.action) {
+        case 'templates':
+          return { data: await call('GET', '/api/v1/agent/midi/templates') }
+        case 'list':
+          return { data: await call('GET', '/api/v1/agent/midi/projects') }
+        case 'create': {
+          const body = {}
+          if (args.name !== undefined && args.name !== null) {
+            if (typeof args.name !== 'string') {
+              throw new StudioIssue('invalid_request', 'name 必须是字符串')
+            }
+            const trimmed = args.name.trim()
+            if (Array.from(trimmed).length > 120) {
+              throw new StudioIssue('invalid_request', '工程名称不能超过 120 字')
+            }
+            if (trimmed) body.name = trimmed
+          }
+          if (args.bpm !== undefined && args.bpm !== null) {
+            if (typeof args.bpm !== 'number' || !Number.isFinite(args.bpm) || args.bpm < 30 || args.bpm > 300) {
+              throw new StudioIssue('invalid_request', 'bpm 必须是 30-300 之间的有限数字')
+            }
+            body.bpm = args.bpm
+          }
+          if (args.templateId !== undefined && args.templateId !== null) {
+            if (typeof args.templateId !== 'string' || !args.templateId.trim() || args.templateId.trim().length > 128) {
+              throw new StudioIssue('invalid_request', 'templateId 必须是 1-128 字符的非空字符串')
+            }
+            body.templateId = args.templateId.trim()
+          }
+          return { data: await call('POST', '/api/v1/agent/midi/projects', { body }) }
+        }
+        case 'get':
+          return { data: await call('GET', midiProjectPath(args.projectId)) }
+        case 'edit': {
+          const path = midiProjectPath(args.projectId, '/edits')
+          if (!isObject(args.edit) || typeof args.edit.operation !== 'string' || !args.edit.operation.trim()) {
+            throw new StudioIssue('invalid_request', 'action=edit 必须提供含 operation 字段的 edit 对象')
+          }
+          return { data: await call('POST', path, { body: args.edit }) }
+        }
+        case 'undo':
+          return { data: await call('POST', midiProjectPath(args.projectId, '/undo')) }
+        case 'redo':
+          return { data: await call('POST', midiProjectPath(args.projectId, '/redo')) }
+        case 'render_wav': {
+          const path = midiProjectPath(args.projectId, '/render-wav?format=json')
+          const data = await call('POST', path, { limit: MIDI_RENDER_JSON_LIMIT })
+          return { data }
+        }
+        case 'send_to_video': {
+          const path = midiProjectPath(args.projectId, '/send-to-video')
+          safeSegment(args.videoProjectId, 'videoProjectId')
+          const body = { videoProjectId: args.videoProjectId.trim() }
+          if (args.startMs !== undefined && args.startMs !== null) {
+            if (!Number.isInteger(args.startMs) || args.startMs < 0 || args.startMs > 604800000) {
+              throw new StudioIssue('invalid_request', 'startMs 必须是 0-604800000 之间的整数')
+            }
+            body.startMs = args.startMs
+          }
+          if (args.volume !== undefined && args.volume !== null) {
+            if (typeof args.volume !== 'number' || !Number.isFinite(args.volume) || args.volume < 0 || args.volume > 2) {
+              throw new StudioIssue('invalid_request', 'volume 必须是 0.0-2.0 之间的有限数字')
+            }
+            body.volume = args.volume
+          }
+          return { data: await call('POST', path, { body }) }
+        }
+        case 'export_mid': {
+          const path = midiProjectPath(args.projectId, '/export-mid?format=json')
+          const rawRes = await call('GET', path, {
+            accept: 'application/json, audio/midi',
+            raw: true,
+            limit: 8 * 1024 * 1024,
+          })
+          if (rawRes.mediaType.includes('application/json')) {
+            let envelope
+            try {
+              envelope = JSON.parse(rawRes.bytes.toString('utf8'))
+            } catch {
+              throw new StudioIssue('invalid_response', 'Core 返回的不是有效 JSON')
+            }
+            return { data: isObject(envelope) && 'data' in envelope ? envelope.data : envelope }
+          }
+          return {
+            data: {
+              midBase64: rawRes.bytes.toString('base64'),
+              bytes: rawRes.bytes.length,
+              mediaType: rawRes.mediaType || 'audio/midi',
+            },
+          }
+        }
+        case 'import_mid': {
+          if (typeof args.midBase64 !== 'string' || !args.midBase64.trim()) {
+            throw new StudioIssue('invalid_request', 'action=import_mid 必须提供非空 midBase64 字符串')
+          }
+          const compact = args.midBase64.replace(/\s+/g, '')
+          const estimatedBytes = Math.floor((compact.length * 3) / 4)
+          if (estimatedBytes > MIDI_SMF_MAX_BYTES) {
+            throw new StudioIssue('invalid_request', 'midBase64 解码后超过 4 MiB 上限')
+          }
+          const body = { midBase64: compact }
+          if (args.name !== undefined && args.name !== null) {
+            if (typeof args.name !== 'string') {
+              throw new StudioIssue('invalid_request', 'name 必须是字符串')
+            }
+            const trimmed = args.name.trim()
+            if (Array.from(trimmed).length > 120) {
+              throw new StudioIssue('invalid_request', '工程名称不能超过 120 字')
+            }
+            if (trimmed) body.name = trimmed
+          }
+          return { data: await call('POST', '/api/v1/agent/midi/projects/import-mid', { body, limit: 8 * 1024 * 1024 }) }
+        }
+        case 'delete':
+          return { data: await call('DELETE', midiProjectPath(args.projectId)) }
+        default:
+          throw new StudioIssue('invalid_request', 'action 必须是 templates | list | create | get | edit | undo | redo | render_wav | send_to_video | export_mid | import_mid | delete')
+      }
+    },
+    async studio_storyboard(args) {
+      switch (args.action) {
+        case 'list':
+          return { data: await call('GET', '/api/v1/agent/storyboards') }
+        case 'create': {
+          if (typeof args.title !== 'string' || !args.title.trim()) {
+            throw new StudioIssue('invalid_request', 'action=create 必须提供非空 title')
+          }
+          if (Array.from(args.title.trim()).length > 120) {
+            throw new StudioIssue('invalid_request', 'title 不能超过 120 字')
+          }
+          if (typeof args.script !== 'string' || !args.script.trim()) {
+            throw new StudioIssue('invalid_request', 'action=create 必须提供非空 script')
+          }
+          if (args.width !== undefined && (!Number.isInteger(args.width) || args.width < 64 || args.width > 3840 || args.width % 2 !== 0)) {
+            throw new StudioIssue('invalid_request', 'width 必须是 64-3840 之间的偶数')
+          }
+          if (args.height !== undefined && (!Number.isInteger(args.height) || args.height < 64 || args.height > 3840 || args.height % 2 !== 0)) {
+            throw new StudioIssue('invalid_request', 'height 必须是 64-3840 之间的偶数')
+          }
+          if (args.fps !== undefined && (!Number.isInteger(args.fps) || args.fps < 10 || args.fps > 60)) {
+            throw new StudioIssue('invalid_request', 'fps 必须是 10-60 之间的整数')
+          }
+          if (args.targetShots !== undefined && (!Number.isInteger(args.targetShots) || args.targetShots < 1 || args.targetShots > 24)) {
+            throw new StudioIssue('invalid_request', 'targetShots 必须是 1-24 之间的整数')
+          }
+          const body = {
+            title: args.title.trim(),
+            script: args.script,
+            ...pick(args, ['stylePreset', 'width', 'height', 'fps', 'bgmTemplateId', 'targetShots']),
+          }
+          return { data: await call('POST', '/api/v1/agent/storyboards', { body }) }
+        }
+        case 'get':
+          return { data: await call('GET', storyboardPath(args.projectId)) }
+        case 'update': {
+          const path = storyboardPath(args.projectId)
+          if (args.shots !== undefined && !Array.isArray(args.shots)) {
+            throw new StudioIssue('invalid_request', 'shots 必须是数组')
+          }
+          const body = { ...pick(args, ['title', 'script', 'stylePreset', 'shots']) }
+          if (args.bgmTemplateId !== undefined) body.bgmTemplateId = args.bgmTemplateId
+          return { data: await call('PUT', path, { body }) }
+        }
+        case 'bind_shot': {
+          const pid = safeSegment(args.projectId, 'projectId')
+          const sid = safeSegment(args.shotId, 'shotId')
+          if (!UUID.test(String(args.jobId))) throw new StudioIssue('invalid_request', 'jobId 必须是 UUID')
+          if (!UUID.test(String(args.assetId))) throw new StudioIssue('invalid_request', 'assetId 必须是 UUID')
+          return {
+            data: await call('POST', `/api/v1/agent/storyboards/${pid}/shots/${sid}/bind`, {
+              body: { jobId: args.jobId, assetId: args.assetId },
+            }),
+          }
+        }
+        case 'assemble':
+          return { data: await call('POST', storyboardPath(args.projectId, '/assemble')) }
+        case 'delete':
+          return { data: await call('DELETE', storyboardPath(args.projectId)) }
+        default:
+          throw new StudioIssue('invalid_request', 'action 必须是 list | create | get | update | bind_shot | assemble | delete')
+      }
+    },
   }
 
   /** 统一出口：永远返回 MCP CallToolResult 形状，失败也不抛。 */
@@ -571,6 +828,22 @@ function stripTemplateHtml(root) {
   return stripped
 }
 
+function stripOversizedAudioBase64(root) {
+  const data = root?.data
+  if (!isObject(data)) return false
+  let stripped = false
+  for (const field of ['wavBase64', 'midBase64', 'audioBase64']) {
+    if (typeof data[field] === 'string' && data[field].length > 200) {
+      const len = data[field].length
+      delete data[field]
+      data[`${field}Omitted`] = true
+      data[`${field}Chars`] = len
+      stripped = true
+    }
+  }
+  return stripped
+}
+
 function pruneValue(value, maxStrChars, maxArrayLen) {
   if (typeof value === 'string') {
     return truncateText(value, maxStrChars)
@@ -581,7 +854,7 @@ function pruneValue(value, maxStrChars, maxArrayLen) {
   if (isObject(value)) {
     const out = {}
     for (const [k, v] of Object.entries(value)) {
-      if ((k === 'html' || k === 'rawHtml' || k === 'jpegBase64' || k === 'base64') && typeof v === 'string' && v.length > 200) {
+      if ((k === 'html' || k === 'rawHtml' || k === 'jpegBase64' || k === 'base64' || k === 'wavBase64' || k === 'midBase64' || k === 'audioBase64') && typeof v === 'string' && v.length > 200) {
         continue
       }
       out[k] = pruneValue(v, maxStrChars, maxArrayLen)
@@ -622,6 +895,13 @@ export function serializeToolPayload(payload) {
   }
 
   if (stripTemplateHtml(working)) {
+    working.truncated = true
+    working.hint = TRUNCATION_HINT
+    const encoded = tryEncodeUnderLimit(working)
+    if (encoded) return encoded
+  }
+
+  if (stripOversizedAudioBase64(working)) {
     working.truncated = true
     working.hint = TRUNCATION_HINT
     const encoded = tryEncodeUnderLimit(working)

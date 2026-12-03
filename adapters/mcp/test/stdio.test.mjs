@@ -78,6 +78,105 @@ function fakeCore({ profiles = [] } = {}) {
       const input = JSON.parse(body.toString())
       return json(200, { data: { id: 'proj-1', clips: [{ id: 'clip-1', ...input }] } })
     }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/pip/from-gallery' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, {
+        data: {
+          id: 'proj-1',
+          pipClips: [{
+            id: 'pip-1',
+            name: input.label || '画中画贴纸',
+            mediaId: 'pip-media-1',
+            startMs: input.startMs ?? 0,
+            durationMs: (input.endMs ?? 4000) - (input.startMs ?? 0),
+            xNorm: input.x ?? 0.68,
+            yNorm: input.y ?? 0.08,
+            scale: input.scale ?? 0.28,
+            opacity: input.opacity ?? 1.0,
+          }],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/srt' && req.method === 'GET') {
+      const srtText = '1\n00:00:00,000 --> 00:00:02,000\n月光开场\n'
+      if (url.searchParams.get('format') === 'json') {
+        return json(200, { data: { srt: srtText } })
+      }
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+      return res.end(srtText)
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-raw-srt/srt' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+      return res.end('1\n00:00:01,000 --> 00:00:03,000\n纯文本字幕\n')
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/tts-voiceover' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, {
+        data: {
+          project: {
+            id: 'proj-1',
+            audioClips: [{ id: 'aud-tts-1', startMs: input.startMs ?? 0, volume: input.volume ?? 1.0 }],
+            overlays: input.attachSubtitles === false ? [] : [{ id: 'ov-tts-1', text: input.text, startMs: input.startMs ?? 0, endMs: (input.startMs ?? 0) + 2400 }],
+          },
+          mediaId: 'media-tts-1',
+          audioClipId: 'aud-tts-1',
+          durationMs: 2400,
+          resolvedVoiceId: input.voiceId || input.voiceName || 'voice-mock-1',
+          subtitleCount: input.attachSubtitles === false ? 0 : 1,
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards' && req.method === 'GET') {
+      return json(200, { data: { storyboards: [{ id: 'sb-1', title: '月夜短片', shots: [] }] } })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(201, {
+        data: {
+          id: 'sb-new',
+          title: input.title,
+          script: input.script,
+          stylePreset: input.stylePreset || 'moonlight_cinema',
+          width: input.width ?? 1280,
+          height: input.height ?? 720,
+          fps: input.fps ?? 30,
+          bgmTemplateId: input.bgmTemplateId ?? null,
+          shots: [{ id: 'shot-1', index: 0, title: '片头', status: 'planned', durationMs: 3000 }],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards/sb-1' && req.method === 'GET') {
+      return json(200, { data: { id: 'sb-1', title: '月夜短片', shots: [{ id: 'shot-1', status: 'planned' }] } })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards/sb-1' && req.method === 'PUT') {
+      const input = JSON.parse(body.toString())
+      return json(200, { data: { id: 'sb-1', title: input.title || '月夜短片', stylePreset: input.stylePreset || 'moonlight_cinema', shots: input.shots || [] } })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards/sb-1' && req.method === 'DELETE') {
+      return json(200, { data: { deleted: true } })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards/sb-1/shots/shot-1/bind' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, {
+        data: {
+          id: 'sb-1',
+          shots: [{ id: 'shot-1', galleryJobId: input.jobId, galleryAssetId: input.assetId, status: 'asset_ready' }],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/storyboards/sb-1/assemble' && req.method === 'POST') {
+      return json(200, {
+        data: {
+          storyboard: { id: 'sb-1', linkedVideoProjectId: 'vp-assembled-1' },
+          videoProjectId: 'vp-assembled-1',
+          midiProjectId: 'midi-bgm-1',
+          assembledClips: 3,
+          assembledOverlays: 3,
+          bgmAttached: true,
+          beatMarkersMs: [0, 500, 1000, 1500],
+        },
+      })
+    }
     if (url.pathname === '/api/v1/agent/video/projects/proj-1/edits' && req.method === 'POST') {
       const input = JSON.parse(body.toString())
       return json(200, { data: { id: 'proj-1', applied: input.operation, input } })
@@ -90,6 +189,108 @@ function fakeCore({ profiles = [] } = {}) {
     }
     if (url.pathname === '/api/v1/agent/video/projects/proj-1/export' && req.method === 'POST') {
       return json(202, { status: 'accepted', data: { jobId: EXPORT_JOB, state: 'queued', artifacts: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/templates' && req.method === 'GET') {
+      return json(200, {
+        ok: true,
+        data: {
+          templates: [
+            { id: 'lofi-chill', name: 'Lo-Fi 微醺节拍', bpm: 84, description: '温暖电钢与轻缓鼓组' },
+            { id: 'cyber-pulse', name: '赛博脉冲', bpm: 124, description: '合成主音与驱动贝斯' },
+          ],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects' && req.method === 'GET') {
+      return json(200, { ok: true, data: { projects: [{ id: 'midi-1', name: '夜雨配乐', bpm: 96, tracks: [] }] } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(201, {
+        ok: true,
+        data: {
+          id: 'midi-new',
+          name: input.name || '未命名 MIDI 工程',
+          bpm: input.bpm ?? 120,
+          templateId: input.templateId ?? null,
+          tracks: [],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/import-mid' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(201, {
+        ok: true,
+        data: {
+          id: 'midi-imported',
+          name: input.name || 'Imported SMF',
+          bpm: 120,
+          tracks: [{ id: 't-1', name: 'Track 1', notes: [] }],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1' && req.method === 'GET') {
+      return json(200, { ok: true, data: { id: 'midi-1', name: '夜雨配乐', bpm: 96, tracks: [] } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1' && req.method === 'DELETE') {
+      return json(200, { ok: true, data: { deleted: true } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1/edits' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, { ok: true, data: { id: 'midi-1', applied: input.operation, input } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1/undo' && req.method === 'POST') {
+      return json(200, { ok: true, data: { id: 'midi-1', canUndo: false, canRedo: true, undoCount: 0, redoCount: 1 } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1/redo' && req.method === 'POST') {
+      return json(200, { ok: true, data: { id: 'midi-1', canUndo: true, canRedo: false, undoCount: 1, redoCount: 0 } })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1/render-wav' && req.method === 'POST') {
+      if (url.searchParams.get('format') === 'json') {
+        return json(200, {
+          ok: true,
+          data: {
+            wavBase64: Buffer.from('RIFF....WAVEfmt ').toString('base64'),
+            sampleRate: 44100,
+            channels: 2,
+            durationMs: 4000,
+            beatMarkersMs: [0, 500, 1000, 1500, 2000, 2500, 3000, 3500],
+          },
+        })
+      }
+      res.writeHead(200, { 'content-type': 'audio/wav', 'x-audio-duration-ms': '4000' })
+      return res.end(Buffer.from('RIFF....WAVEfmt '))
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1/send-to-video' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, {
+        ok: true,
+        data: {
+          videoProject: { id: input.videoProjectId, audioClips: [{ id: 'aud-midi-1', startMs: input.startMs ?? 0, volume: input.volume ?? 0.85 }] },
+          audioId: 'aud-midi-1',
+          durationMs: 4000,
+          beatMarkersMs: [0, 500, 1000, 1500],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-1/export-mid' && req.method === 'GET') {
+      if (url.searchParams.get('format') === 'json') {
+        return json(200, {
+          ok: true,
+          data: {
+            midBase64: Buffer.from('MThd\x00\x00\x00\x06\x00\x01\x00\x01\x01\xe0', 'latin1').toString('base64'),
+            bytes: 14,
+            filename: 'midi-1.mid',
+            mediaType: 'audio/midi',
+          },
+        })
+      }
+      res.writeHead(200, { 'content-type': 'audio/midi', 'content-disposition': 'attachment; filename="midi-1.mid"' })
+      return res.end(Buffer.from('MThd\x00\x00\x00\x06\x00\x01\x00\x01\x01\xe0', 'latin1'))
+    }
+    if (url.pathname === '/api/v1/agent/midi/projects/midi-raw/export-mid' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'audio/midi', 'content-disposition': 'attachment; filename="midi-raw.mid"' })
+      return res.end(Buffer.from('MThd\x00\x00\x00\x06\x00\x01\x00\x01\x01\xe0', 'latin1'))
     }
     if (url.pathname === '/api/v1/agent/canvas/default/digest' && req.method === 'GET') {
       return json(200, { data: { digest: 'Canvas default: 2 nodes' } })
@@ -154,7 +355,7 @@ test('sniff by magic bytes', () => {
   assert.equal(sniffImage(Buffer.from('hello world!')), null)
 })
 
-test('every tool has an object input schema and matches 13-tool Creative Studio surface', () => {
+test('every tool has an object input schema and matches 15-tool Creative Studio surface', () => {
   const expected = [
     'studio_status',
     'studio_describe',
@@ -169,6 +370,8 @@ test('every tool has an object input schema and matches 13-tool Creative Studio 
     'studio_video_project',
     'studio_canvas_design',
     'studio_prompt_compile',
+    'studio_midi_project',
+    'studio_storyboard',
   ]
   assert.deepEqual(TOOLS.map((t) => t.name), expected)
   for (const tool of TOOLS) {
@@ -284,7 +487,7 @@ test('stdio speaks JSON-RPC: initialize, tools/list, tools/call, unknown method'
     const byId = Object.fromEntries(replies.map((r) => [r.id, r]))
     assert.equal(byId[1].result.protocolVersion, '2025-06-18')
     assert.equal(byId[1].result.serverInfo.name, 'creative-studio')
-    assert.equal(byId[2].result.tools.length, 13)
+    assert.equal(byId[2].result.tools.length, 15)
     assert.equal(byId[3].result.isError, false)
     assert.equal(JSON.parse(byId[3].result.content[0].text).data.health.ready, true)
     assert.equal(byId[4].error.code, -32601)
@@ -725,4 +928,394 @@ test('waitJob retries up to 2 transient poll failures and fails on the 3rd conse
   assert.equal(errRes.isError, true)
   assert.equal(JSON.parse(errRes.content[0].text).error.code, 'service_unavailable')
   assert.equal(failAttempt, 3)
+})
+
+test('studio_midi_project covers full composition lifecycle, send_to_video, SMF roundtrip, path traversal guard, and 60k truncation', async () => {
+  const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
+  const midiTool = byName.studio_midi_project
+  assert.ok(midiTool, 'studio_midi_project must exist in TOOLS')
+  assert.deepEqual(midiTool.inputSchema.properties.action.enum, [
+    'templates',
+    'list',
+    'create',
+    'get',
+    'edit',
+    'undo',
+    'redo',
+    'render_wav',
+    'send_to_video',
+    'export_mid',
+    'import_mid',
+    'delete',
+  ])
+  const editDesc = midiTool.inputSchema.properties.edit.description
+  for (const op of ['set_meta', 'add_track', 'update_track', 'remove_track', 'add_notes', 'update_note', 'remove_notes', 'clear_track', 'replace_tracks']) {
+    assert.ok(editDesc.includes(op), `studio_midi_project edit.description missing ${op}`)
+  }
+  for (const inst of ['moonlight_piano', 'celesta_box', 'warm_pad', 'electric_piano', 'pluck_harp', 'synth_bass', 'string_ensemble', 'drum_kit']) {
+    assert.ok(editDesc.includes(inst), `studio_midi_project edit.description missing instrument ${inst}`)
+  }
+
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+
+    const tplRes = await client.invoke('studio_midi_project', { action: 'templates' })
+    assert.equal(tplRes.isError, false, tplRes.content[0].text)
+    assert.equal(JSON.parse(tplRes.content[0].text).data.templates[0].id, 'lofi-chill')
+
+    const listRes = await client.invoke('studio_midi_project', { action: 'list' })
+    assert.equal(listRes.isError, false)
+    assert.equal(JSON.parse(listRes.content[0].text).data.projects[0].id, 'midi-1')
+
+    const createRes = await client.invoke('studio_midi_project', {
+      action: 'create',
+      name: '星河主题曲',
+      bpm: 112,
+      templateId: 'lofi-chill',
+    })
+    assert.equal(createRes.isError, false, createRes.content[0].text)
+    const created = JSON.parse(createRes.content[0].text).data
+    assert.equal(created.name, '星河主题曲')
+    assert.equal(created.bpm, 112)
+    assert.equal(created.templateId, 'lofi-chill')
+
+    const getRes = await client.invoke('studio_midi_project', { action: 'get', projectId: 'midi-1' })
+    assert.equal(getRes.isError, false)
+    assert.equal(JSON.parse(getRes.content[0].text).data.id, 'midi-1')
+
+    const editPayload = {
+      operation: 'add_notes',
+      trackId: 't-1',
+      notes: [{ pitch: 60, startTick: 0, durationTick: 480, velocity: 100 }],
+    }
+    const editRes = await client.invoke('studio_midi_project', {
+      action: 'edit',
+      projectId: 'midi-1',
+      edit: editPayload,
+    })
+    assert.equal(editRes.isError, false, editRes.content[0].text)
+    const edited = JSON.parse(editRes.content[0].text).data
+    assert.equal(edited.applied, 'add_notes')
+    assert.deepEqual(edited.input, editPayload)
+
+    const undoRes = await client.invoke('studio_midi_project', { action: 'undo', projectId: 'midi-1' })
+    assert.equal(undoRes.isError, false)
+    assert.equal(JSON.parse(undoRes.content[0].text).data.canRedo, true)
+
+    const redoRes = await client.invoke('studio_midi_project', { action: 'redo', projectId: 'midi-1' })
+    assert.equal(redoRes.isError, false)
+    assert.equal(JSON.parse(redoRes.content[0].text).data.canUndo, true)
+
+    const wavRes = await client.invoke('studio_midi_project', { action: 'render_wav', projectId: 'midi-1' })
+    assert.equal(wavRes.isError, false, wavRes.content[0].text)
+    const wavData = JSON.parse(wavRes.content[0].text).data
+    assert.equal(wavData.sampleRate, 44100)
+    assert.equal(wavData.durationMs, 4000)
+    assert.equal(wavData.beatMarkersMs.length, 8)
+    assert.ok(core.seen.some((r) => r.method === 'POST' && r.url === '/api/v1/agent/midi/projects/midi-1/render-wav?format=json'))
+
+    const sendRes = await client.invoke('studio_midi_project', {
+      action: 'send_to_video',
+      projectId: 'midi-1',
+      videoProjectId: 'proj-1',
+      startMs: 500,
+      volume: 0.75,
+    })
+    assert.equal(sendRes.isError, false, sendRes.content[0].text)
+    const sentData = JSON.parse(sendRes.content[0].text).data
+    assert.equal(sentData.audioId, 'aud-midi-1')
+    assert.equal(sentData.videoProject.id, 'proj-1')
+    assert.equal(sentData.videoProject.audioClips[0].startMs, 500)
+    assert.equal(sentData.videoProject.audioClips[0].volume, 0.75)
+
+    const expJsonRes = await client.invoke('studio_midi_project', { action: 'export_mid', projectId: 'midi-1' })
+    assert.equal(expJsonRes.isError, false, expJsonRes.content[0].text)
+    const expJson = JSON.parse(expJsonRes.content[0].text).data
+    assert.equal(expJson.mediaType, 'audio/midi')
+    assert.equal(expJson.bytes, 14)
+
+    // 兼容只返回 raw audio/midi 字节的服务端实现
+    const expRawRes = await client.invoke('studio_midi_project', { action: 'export_mid', projectId: 'midi-raw' })
+    assert.equal(expRawRes.isError, false, expRawRes.content[0].text)
+    const expRaw = JSON.parse(expRawRes.content[0].text).data
+    assert.equal(expRaw.mediaType, 'audio/midi')
+    assert.equal(expRaw.bytes, 14)
+    assert.equal(Buffer.from(expRaw.midBase64, 'base64').toString('ascii', 0, 4), 'MThd')
+
+    const impRes = await client.invoke('studio_midi_project', {
+      action: 'import_mid',
+      name: '外置钢琴曲',
+      midBase64: expRaw.midBase64,
+    })
+    assert.equal(impRes.isError, false, impRes.content[0].text)
+    assert.equal(JSON.parse(impRes.content[0].text).data.name, '外置钢琴曲')
+
+    const delRes = await client.invoke('studio_midi_project', { action: 'delete', projectId: 'midi-1' })
+    assert.equal(delRes.isError, false)
+    assert.equal(JSON.parse(delRes.content[0].text).data.deleted, true)
+
+    assert.ok(core.seen.every((r) => !r.headers.origin))
+
+    // 防路径穿越 & 参数边界校验必须在发 HTTP 请求前拦截
+    const seenBeforeInvalid = core.seen.length
+    for (const action of ['get', 'edit', 'undo', 'redo', 'render_wav', 'send_to_video', 'export_mid', 'delete']) {
+      for (const badId of [undefined, '', '   ', '.', '..', '../secret', 'a/b', 'a\\b', 'midi..1', 'a?x=1', 'a#frag', 'm'.repeat(129)]) {
+        const res = await client.invoke('studio_midi_project', {
+          action,
+          projectId: badId,
+          videoProjectId: 'proj-1',
+          edit: { operation: 'set_meta', name: 'x' },
+        })
+        assert.equal(res.isError, true, `expected ${action} to reject projectId=${JSON.stringify(badId)}`)
+        assert.equal(JSON.parse(res.content[0].text).error.code, 'invalid_request')
+      }
+    }
+    const badVideoId = await client.invoke('studio_midi_project', {
+      action: 'send_to_video',
+      projectId: 'midi-1',
+      videoProjectId: '../escape',
+    })
+    assert.equal(badVideoId.isError, true)
+    assert.equal(JSON.parse(badVideoId.content[0].text).error.code, 'invalid_request')
+
+    const badBpm = await client.invoke('studio_midi_project', { action: 'create', bpm: 999 })
+    assert.equal(badBpm.isError, true)
+    assert.equal(JSON.parse(badBpm.content[0].text).error.code, 'invalid_request')
+
+    const badVol = await client.invoke('studio_midi_project', {
+      action: 'send_to_video',
+      projectId: 'midi-1',
+      videoProjectId: 'proj-1',
+      volume: 3.5,
+    })
+    assert.equal(badVol.isError, true)
+    assert.equal(JSON.parse(badVol.content[0].text).error.code, 'invalid_request')
+
+    assert.equal(core.seen.length, seenBeforeInvalid, 'invalid MIDI parameters must be rejected before issuing HTTP requests')
+  } finally { core.server.close() }
+
+  // 60KB payload 裁剪保护：超长 wavBase64 必须被安全剥离且保留所有音频元数据与节拍点
+  const hugeWavPayload = serializeToolPayload({
+    ok: true,
+    data: {
+      wavBase64: 'A'.repeat(80000),
+      sampleRate: 44100,
+      channels: 2,
+      durationMs: 8000,
+      beatMarkersMs: Array.from({ length: 16 }, (_, i) => i * 500),
+    },
+  })
+  assert.ok(hugeWavPayload.length <= 60000)
+  const trimmed = JSON.parse(hugeWavPayload)
+  assert.equal(trimmed.ok, true)
+  assert.equal(trimmed.truncated, true)
+  assert.equal(trimmed.data.sampleRate, 44100)
+  assert.equal(trimmed.data.durationMs, 8000)
+  assert.equal(trimmed.data.beatMarkersMs.length, 16)
+  assert.equal(trimmed.data.wavBase64Omitted, true)
+  assert.equal('wavBase64' in trimmed.data, false)
+})
+
+test('studio_video_project supports attach_pip, export_srt, tts_voiceover, and Wave 3 schema ops', async () => {
+  const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
+  const videoTool = byName.studio_video_project
+  const actions = videoTool.inputSchema.properties.action.enum
+  for (const act of ['attach_pip', 'export_srt', 'tts_voiceover']) {
+    assert.ok(actions.includes(act), `studio_video_project action enum missing ${act}`)
+  }
+  const editDesc = videoTool.inputSchema.properties.edit.description
+  for (const op of ['add_pip', 'update_pip', 'remove_pip', 'import_srt']) {
+    assert.ok(editDesc.includes(op), `studio_video_project edit.description missing ${op}`)
+  }
+
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+
+    const pipRes = await client.invoke('studio_video_project', {
+      action: 'attach_pip',
+      projectId: 'proj-1',
+      jobId: JOB,
+      assetId: ASSET,
+      startMs: 500,
+      endMs: 3500,
+      x: 0.72,
+      y: 0.12,
+      scale: 0.3,
+      opacity: 0.9,
+      label: '角标徽章',
+    })
+    assert.equal(pipRes.isError, false, pipRes.content[0].text)
+    const pipData = JSON.parse(pipRes.content[0].text).data
+    assert.equal(pipData.pipClips[0].name, '角标徽章')
+    assert.equal(pipData.pipClips[0].durationMs, 3000)
+
+    const srtJsonRes = await client.invoke('studio_video_project', {
+      action: 'export_srt',
+      projectId: 'proj-1',
+    })
+    assert.equal(srtJsonRes.isError, false, srtJsonRes.content[0].text)
+    const srtJsonData = JSON.parse(srtJsonRes.content[0].text).data
+    assert.match(srtJsonData.srt, /月光开场/)
+
+    const srtRawRes = await client.invoke('studio_video_project', {
+      action: 'export_srt',
+      projectId: 'proj-raw-srt',
+    })
+    assert.equal(srtRawRes.isError, false, srtRawRes.content[0].text)
+    assert.match(JSON.parse(srtRawRes.content[0].text).data.srt, /纯文本字幕/)
+
+    const ttsRes = await client.invoke('studio_video_project', {
+      action: 'tts_voiceover',
+      projectId: 'proj-1',
+      provider: 'eleven_labs_compat',
+      text: '欢迎来到原生创作工坊。',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      apiKey: 'mock-tts-key-00001111',
+      voiceName: 'Moonlight',
+      startMs: 1000,
+      volume: 0.9,
+      attachSubtitles: true,
+      replaceSubtitles: true,
+      clipName: '开场旁白',
+    })
+    assert.equal(ttsRes.isError, false, ttsRes.content[0].text)
+    const ttsData = JSON.parse(ttsRes.content[0].text).data
+    assert.equal(ttsData.audioClipId, 'aud-tts-1')
+    assert.equal(ttsData.subtitleCount, 1)
+    assert.equal(ttsData.project.audioClips[0].startMs, 1000)
+
+    const seenBeforeInvalid = core.seen.length
+    const badRange = await client.invoke('studio_video_project', {
+      action: 'attach_pip',
+      projectId: 'proj-1',
+      jobId: JOB,
+      assetId: ASSET,
+      startMs: 4000,
+      endMs: 2000,
+    })
+    assert.equal(badRange.isError, true)
+    assert.equal(JSON.parse(badRange.content[0].text).error.code, 'invalid_request')
+
+    const badProvider = await client.invoke('studio_video_project', {
+      action: 'tts_voiceover',
+      projectId: 'proj-1',
+      provider: 'unknown_provider',
+      text: 'hello',
+    })
+    assert.equal(badProvider.isError, true)
+    assert.equal(JSON.parse(badProvider.content[0].text).error.code, 'invalid_request')
+
+    const badPath = await client.invoke('studio_video_project', {
+      action: 'export_srt',
+      projectId: '../secret',
+    })
+    assert.equal(badPath.isError, true)
+    assert.equal(core.seen.length, seenBeforeInvalid)
+  } finally { core.server.close() }
+})
+
+test('studio_storyboard drives full 7-action storyboard lifecycle and blocks path traversal', async () => {
+  const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
+  const sbTool = byName.studio_storyboard
+  assert.ok(sbTool, 'studio_storyboard must exist in TOOLS')
+  assert.deepEqual(sbTool.inputSchema.properties.action.enum, [
+    'list',
+    'create',
+    'get',
+    'update',
+    'bind_shot',
+    'assemble',
+    'delete',
+  ])
+
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+
+    const listRes = await client.invoke('studio_storyboard', { action: 'list' })
+    assert.equal(listRes.isError, false)
+    assert.equal(JSON.parse(listRes.content[0].text).data.storyboards[0].id, 'sb-1')
+
+    const createRes = await client.invoke('studio_storyboard', {
+      action: 'create',
+      title: '星尘漫步',
+      script: '第一镜亮灯。第二镜起风。第三镜星落。',
+      stylePreset: 'moonlight_cinema',
+      width: 1280,
+      height: 720,
+      fps: 30,
+      bgmTemplateId: 'moonlight_nocturne',
+      targetShots: 3,
+    })
+    assert.equal(createRes.isError, false, createRes.content[0].text)
+    const created = JSON.parse(createRes.content[0].text).data
+    assert.equal(created.id, 'sb-new')
+    assert.equal(created.title, '星尘漫步')
+
+    const getRes = await client.invoke('studio_storyboard', { action: 'get', projectId: 'sb-1' })
+    assert.equal(getRes.isError, false)
+    assert.equal(JSON.parse(getRes.content[0].text).data.id, 'sb-1')
+
+    const updateRes = await client.invoke('studio_storyboard', {
+      action: 'update',
+      projectId: 'sb-1',
+      title: '月夜短片 · 精修版',
+      stylePreset: 'cyber_pulse',
+    })
+    assert.equal(updateRes.isError, false, updateRes.content[0].text)
+    assert.equal(JSON.parse(updateRes.content[0].text).data.title, '月夜短片 · 精修版')
+
+    const bindRes = await client.invoke('studio_storyboard', {
+      action: 'bind_shot',
+      projectId: 'sb-1',
+      shotId: 'shot-1',
+      jobId: JOB,
+      assetId: ASSET,
+    })
+    assert.equal(bindRes.isError, false, bindRes.content[0].text)
+    assert.equal(JSON.parse(bindRes.content[0].text).data.shots[0].status, 'asset_ready')
+
+    const assembleRes = await client.invoke('studio_storyboard', {
+      action: 'assemble',
+      projectId: 'sb-1',
+    })
+    assert.equal(assembleRes.isError, false, assembleRes.content[0].text)
+    const assembled = JSON.parse(assembleRes.content[0].text).data
+    assert.equal(assembled.videoProjectId, 'vp-assembled-1')
+    assert.equal(assembled.assembledClips, 3)
+    assert.equal(assembled.bgmAttached, true)
+
+    const delRes = await client.invoke('studio_storyboard', {
+      action: 'delete',
+      projectId: 'sb-1',
+    })
+    assert.equal(delRes.isError, false)
+    assert.equal(JSON.parse(delRes.content[0].text).data.deleted, true)
+
+    assert.ok(core.seen.every((r) => !r.headers.origin))
+
+    const seenBeforeInvalid = core.seen.length
+    for (const action of ['get', 'update', 'bind_shot', 'assemble', 'delete']) {
+      const bad = await client.invoke('studio_storyboard', {
+        action,
+        projectId: '../escape',
+        shotId: 'shot-1',
+        jobId: JOB,
+        assetId: ASSET,
+      })
+      assert.equal(bad.isError, true)
+      assert.equal(JSON.parse(bad.content[0].text).error.code, 'invalid_request')
+    }
+    const badShot = await client.invoke('studio_storyboard', {
+      action: 'bind_shot',
+      projectId: 'sb-1',
+      shotId: '../evil',
+      jobId: JOB,
+      assetId: ASSET,
+    })
+    assert.equal(badShot.isError, true)
+    assert.equal(core.seen.length, seenBeforeInvalid)
+  } finally { core.server.close() }
 })

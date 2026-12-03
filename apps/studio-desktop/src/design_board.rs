@@ -5,7 +5,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
@@ -69,6 +70,18 @@ pub enum DesignBoardAction {
         job_id: String,
         asset_id: String,
         label: String,
+    },
+    /// 一键将当前画板渲染为高清 PNG 收录进作品图库。
+    ExportToGallery {
+        title: String,
+        width: u32,
+        height: u32,
+    },
+    /// 一键将当前画板渲染为素材卡片直接加入视频工坊时间轴。
+    SendToVideo {
+        title: String,
+        width: u32,
+        height: u32,
     },
 }
 
@@ -160,6 +173,19 @@ pub fn viewport_center_world(view: &Viewport, stage_rect: Option<Rect>) -> Vec2 
     }
 }
 
+/// 软件光栅化导出允许的最小单边像素。
+pub const BOARD_RENDER_MIN_EDGE: u32 = 256;
+/// 软件光栅化导出允许的最大单边像素。
+pub const BOARD_RENDER_MAX_EDGE: u32 = 2048;
+
+/// 将输出分辨率安全钳位在 `[256..=2048]` 范围内。
+pub fn clamp_board_render_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(BOARD_RENDER_MIN_EDGE, BOARD_RENDER_MAX_EDGE),
+        height.clamp(BOARD_RENDER_MIN_EDGE, BOARD_RENDER_MAX_EDGE),
+    )
+}
+
 /// 决定导出 PNG 时要使用的目标画板 ID：优先使用已选且仍存在的画板，否则取当前选中画板。
 pub fn resolve_export_frame_id(state: &DesignBoardState, doc: &CanvasDoc) -> Option<String> {
     if let Some(fid) = state.selected_frame_id.as_deref() {
@@ -174,6 +200,76 @@ pub fn resolve_export_frame_id(state: &DesignBoardState, doc: &CanvasDoc) -> Opt
     doc.selected_node().and_then(|n| {
         matches!(n.element, DesignElement::Frame { .. }).then_some(n.id)
     })
+}
+
+/// 依据当前设计画板状态与文档内容，推导一键「送入图库 / 送入视频」使用的标题与高清偶数尺寸（钳位在 `[256..=2048]`）。
+pub fn resolve_board_render_target(state: &DesignBoardState, doc: &CanvasDoc) -> (String, u32, u32) {
+    let target_frame = resolve_export_frame_id(state, doc)
+        .and_then(|id| doc.get_node(&id))
+        .or_else(|| {
+            let visible_frames: Vec<CanvasNode> = doc
+                .frames()
+                .into_iter()
+                .filter(|f| f.visible)
+                .collect();
+            (visible_frames.len() == 1).then(|| visible_frames[0].clone())
+        });
+
+    let title = target_frame
+        .as_ref()
+        .and_then(|frame| {
+            let trimmed = frame.label.trim();
+            (!trimmed.is_empty()).then(|| truncate_chars(trimmed, 32))
+        })
+        .or_else(|| {
+            doc.nodes()
+                .into_iter()
+                .filter(|n| n.visible)
+                .filter_map(|n| match n.element {
+                    DesignElement::Text {
+                        content,
+                        font_size,
+                        ..
+                    } => {
+                        let first_line = content
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .map(|line| truncate_chars(line, 24))?;
+                        Some((font_size, first_line))
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, text)| text)
+        })
+        .unwrap_or_else(|| "月光设计画板作品".to_owned());
+
+    let raw_size = target_frame
+        .as_ref()
+        .map(|f| f.size)
+        .or_else(|| doc.content_rect().map(|r| r.size()))
+        .unwrap_or_else(|| state.export_preset.size());
+
+    let raw_w = raw_size.x.max(1.0_f32);
+    let raw_h = raw_size.y.max(1.0_f32);
+    let long_edge = raw_w.max(raw_h);
+    let scale = if long_edge > BOARD_RENDER_MAX_EDGE as f32 {
+        BOARD_RENDER_MAX_EDGE as f32 / long_edge
+    } else if long_edge < 720.0_f32 {
+        1024.0_f32 / long_edge
+    } else {
+        1.0_f32
+    };
+
+    let (clamped_w, clamped_h) = clamp_board_render_size(
+        (raw_w * scale).round().max(1.0_f32) as u32,
+        (raw_h * scale).round().max(1.0_f32) as u32,
+    );
+    // 偶数对齐（256..=2048 范围内保持不越界），兼顾视频工坊时间轴编码兼容性
+    let even_w = (clamped_w & !1).max(BOARD_RENDER_MIN_EDGE);
+    let even_h = (clamped_h & !1).max(BOARD_RENDER_MIN_EDGE);
+    (title, even_w, even_h)
 }
 
 /// 向画布中心放置一个新节点并自动设为当前唯一选中项。
@@ -614,17 +710,17 @@ fn draw_top_toolbar(
 
                 let storyboard_seq = doc.storyboard_image_sequence();
                 let sb_label = if storyboard_seq.is_empty() {
-                    "送入视频".to_owned()
+                    "分镜序列".to_owned()
                 } else {
-                    format!("送入视频({})", storyboard_seq.len())
+                    format!("分镜序列({})", storyboard_seq.len())
                 };
                 if theme::pill_button(
                     ui,
                     &sb_label,
                     !storyboard_seq.is_empty(),
-                    vec2(72.0, 26.0),
+                    vec2(72.0_f32, 26.0_f32),
                 )
-                .on_hover_text("按从上到下、从左到右镜号顺序把画布分镜图送入视频时间线")
+                .on_hover_text("按从上到下、从左到右镜号顺序把画布分镜图批量送入视频时间线")
                 .clicked()
                 {
                     if storyboard_seq.is_empty() {
@@ -640,8 +736,61 @@ fn draw_top_toolbar(
                     }
                 }
 
-                let can_export = !doc.items.is_empty();
-                if theme::primary_button(ui, "导出 PNG", can_export, vec2(84.0, 26.0))
+                let has_visible = doc.items.iter().any(|item| doc.is_visible(&item.id));
+                if moonlight_glass_capsule_button(
+                    ui,
+                    "送入图库",
+                    theme::ACCENT,
+                    has_visible,
+                    vec2(86.0_f32, 26.0_f32),
+                )
+                .on_hover_text("将当前画板一键渲染为高清 PNG 收录进作品图库")
+                .clicked()
+                {
+                    if !has_visible {
+                        state.status_note =
+                            "画布暂无可见图层，请先选择模板或添加设计元素后再送入图库".to_owned();
+                    } else {
+                        let (title, width, height) = resolve_board_render_target(state, doc);
+                        state.status_note = format!(
+                            "正在将「{title}」（{width}×{height}）一键渲染并收录进作品图库…"
+                        );
+                        actions.push(DesignBoardAction::ExportToGallery {
+                            title,
+                            width,
+                            height,
+                        });
+                    }
+                }
+
+                if moonlight_glass_capsule_button(
+                    ui,
+                    "送入视频",
+                    theme::OK,
+                    has_visible,
+                    vec2(86.0_f32, 26.0_f32),
+                )
+                .on_hover_text("将当前画板一键渲染为素材卡片直接加入视频工坊时间轴")
+                .clicked()
+                {
+                    if !has_visible {
+                        state.status_note =
+                            "画布暂无可见图层，请先选择模板或添加元素后再送入视频工坊".to_owned();
+                    } else {
+                        let (title, width, height) = resolve_board_render_target(state, doc);
+                        state.status_note = format!(
+                            "正在将「{title}」（{width}×{height}）渲染为素材卡片送入视频工坊时间轴…"
+                        );
+                        actions.push(DesignBoardAction::SendToVideo {
+                            title,
+                            width,
+                            height,
+                        });
+                    }
+                }
+
+                let can_export = has_visible;
+                if theme::primary_button(ui, "导出 PNG", can_export, vec2(84.0_f32, 26.0_f32))
                     .on_hover_text("将目标画板或当前画布光栅化导出为无损 PNG 图像")
                     .clicked()
                 {
@@ -661,6 +810,106 @@ fn draw_top_toolbar(
             });
         });
     theme::refract_after(ui, inner.response.rect);
+}
+
+/// 精致月光液态玻璃胶囊操作按钮（用于「送入图库 / 送入视频」等一键流转动作）。
+fn moonlight_glass_capsule_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    accent: Color32,
+    active: bool,
+    min_size: Vec2,
+) -> egui::Response {
+    let text_color = if active { theme::INK } else { theme::FAINT };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(theme::text::CAPTION),
+        text_color,
+    );
+    let desired = vec2(
+        min_size.x.max(galley.size().x + 30.0_f32),
+        min_size.y.max(galley.size().y + 10.0_f32),
+    );
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = response.hovered();
+    let hov = theme::hover_progress(ui.ctx(), ("design_moonlight_capsule", response.id), hovered)
+        .clamp(0.0_f32, 1.0_f32);
+    let painter = ui.painter();
+    let radius_u8 = ((rect.height() * 0.5_f32).round() as u8).clamp(10, 16);
+    let radius = CornerRadius::same(radius_u8);
+
+    // 底层微光投影与半透明琉璃胶囊底色
+    if active {
+        let glow_alpha = (28.0_f32 + 26.0_f32 * hov).round() as u8;
+        painter.rect_filled(
+            rect.expand(1.5_f32),
+            CornerRadius::same(radius_u8.saturating_add(2)),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), glow_alpha),
+        );
+        let fill_alpha = (66.0_f32 + 34.0_f32 * hov).round() as u8;
+        painter.rect_filled(
+            rect,
+            radius,
+            Color32::from_rgba_unmultiplied(
+                ((accent.r() as u16 + 44) / 2) as u8,
+                ((accent.g() as u16 + 46) / 2) as u8,
+                ((accent.b() as u16 + 92) / 2) as u8,
+                fill_alpha,
+            ),
+        );
+        theme::paint_top_light(painter, rect, radius_u8, 0.72_f32 + 0.28_f32 * hov);
+        let r_top = (radius_u8 as f32)
+            .min(rect.width() * 0.5_f32)
+            .min(rect.height() * 0.5_f32);
+        if rect.width() > r_top * 2.0_f32 + 2.0_f32 {
+            painter.line_segment(
+                [
+                    pos2(rect.left() + r_top, rect.top() + 1.0_f32),
+                    pos2(rect.right() - r_top, rect.top() + 1.0_f32),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (108.0_f32 + 42.0_f32 * hov) as u8),
+                ),
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    accent.r().saturating_add(42),
+                    accent.g().saturating_add(38),
+                    accent.b().saturating_add(28),
+                    (158.0_f32 + 54.0_f32 * hov) as u8,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_filled(rect, radius, theme::GLASS_LO);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, theme::EDGE), StrokeKind::Inside);
+    }
+
+    // 左侧微型月光星芒点缀 + 右侧居中中文文案
+    let star_center = pos2(rect.left() + 12.0_f32, rect.center().y);
+    let star_col = if active { accent } else { theme::FAINT };
+    theme::sparkle(painter, star_center, 3.6_f32, star_col);
+
+    let text_area_left = rect.left() + 20.0_f32;
+    let text_area_w = (rect.right() - text_area_left - 6.0_f32).max(1.0_f32);
+    let text_x = text_area_left + ((text_area_w - galley.size().x) * 0.5_f32).max(0.0_f32);
+    painter.galley(
+        pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        text_color,
+    );
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
 }
 
 // ─────────────────────────────── 左栏：模板 / 元素 / 图库 ───────────────────────────────
@@ -750,7 +999,7 @@ fn draw_left_templates(
             rect,
             rad,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if hovered {
                     theme::LAVENDER
                 } else {
@@ -826,7 +1075,7 @@ fn paint_template_miniature(painter: &egui::Painter, template: DesignTemplate, r
     painter.rect_stroke(
         rect,
         CornerRadius::same(7),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 212, 255, 68)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 212, 255, 68)),
         StrokeKind::Inside,
     );
     let inner = rect.shrink(5.0);
@@ -853,7 +1102,7 @@ fn paint_template_miniature(painter: &egui::Painter, template: DesignTemplate, r
                         vec2(cell_w, cell_h),
                     );
                     painter.rect_filled(cell, CornerRadius::same(3), Color32::from_rgba_unmultiplied(142, 166, 255, 80));
-                    painter.rect_stroke(cell, CornerRadius::same(3), Stroke::new(0.8, theme::LAVENDER), StrokeKind::Inside);
+                    painter.rect_stroke(cell, CornerRadius::same(3), Stroke::new(0.8_f32, theme::LAVENDER), StrokeKind::Inside);
                 }
             }
         }
@@ -867,7 +1116,7 @@ fn paint_template_miniature(painter: &egui::Painter, template: DesignTemplate, r
                 let y = card.top() + 8.0 + line as f32 * 8.0;
                 painter.line_segment(
                     [pos2(left.right() + 4.0, y), pos2(card.right() - 4.0, y)],
-                    Stroke::new(1.5, theme::DIM),
+                    Stroke::new(1.5_f32, theme::DIM),
                 );
             }
         }
@@ -1060,7 +1309,7 @@ fn draw_left_gallery(
                     rect,
                     rad,
                     Stroke::new(
-                        if hovered { 1.5 } else { 1.0 },
+                        if hovered { 1.5_f32 } else { 1.0_f32 },
                         if hovered { theme::ACCENT } else { theme::EDGE },
                     ),
                     StrokeKind::Inside,
@@ -1202,7 +1451,7 @@ fn draw_center_stage(
             ui.painter().rect_stroke(
                 stage_rect,
                 CornerRadius::same(12),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(214, 210, 255, 42)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(214, 210, 255, 42)),
                 StrokeKind::Inside,
             );
 
@@ -1441,7 +1690,7 @@ fn draw_layer_stack(
                     painter.rect_stroke(
                         row_rect,
                         CornerRadius::same(7),
-                        Stroke::new(1.0, theme::ACCENT),
+                        Stroke::new(1.0_f32, theme::ACCENT),
                         StrokeKind::Inside,
                     );
                 }
@@ -1960,8 +2209,8 @@ fn draw_swatch_row(
                 // 透明斜线标示
                 painter.rect_filled(rect, rad, Color32::from_rgb(24, 26, 46));
                 painter.line_segment(
-                    [rect.left_bottom() + vec2(4.0, -4.0), rect.right_top() + vec2(-4.0, 4.0)],
-                    Stroke::new(1.4, theme::ERR),
+                    [rect.left_bottom() + vec2(4.0_f32, -4.0_f32), rect.right_top() + vec2(-4.0_f32, 4.0_f32)],
+                    Stroke::new(1.4_f32, theme::ERR),
                 );
             } else {
                 painter.rect_filled(
@@ -1974,7 +2223,7 @@ fn draw_swatch_row(
                 rect,
                 rad,
                 Stroke::new(
-                    if selected { 2.0 } else { 1.0 },
+                    if selected { 2.0_f32 } else { 1.0_f32 },
                     if selected {
                         Color32::WHITE
                     } else if resp.hovered() {
@@ -2013,34 +2262,34 @@ fn element_badge(element: &DesignElement) -> (&'static str, Color32) {
 }
 
 fn paint_eye_icon(painter: &egui::Painter, c: Pos2, visible: bool, color: Color32) {
-    let stroke = Stroke::new(1.2, color);
-    painter.line_segment([c + vec2(-6.0, 0.0), c + vec2(-2.0, -3.5)], stroke);
-    painter.line_segment([c + vec2(-2.0, -3.5), c + vec2(2.0, -3.5)], stroke);
-    painter.line_segment([c + vec2(2.0, -3.5), c + vec2(6.0, 0.0)], stroke);
-    painter.line_segment([c + vec2(-6.0, 0.0), c + vec2(-2.0, 3.5)], stroke);
-    painter.line_segment([c + vec2(-2.0, 3.5), c + vec2(2.0, 3.5)], stroke);
-    painter.line_segment([c + vec2(2.0, 3.5), c + vec2(6.0, 0.0)], stroke);
+    let stroke = Stroke::new(1.2_f32, color);
+    painter.line_segment([c + vec2(-6.0_f32, 0.0_f32), c + vec2(-2.0_f32, -3.5_f32)], stroke);
+    painter.line_segment([c + vec2(-2.0_f32, -3.5_f32), c + vec2(2.0_f32, -3.5_f32)], stroke);
+    painter.line_segment([c + vec2(2.0_f32, -3.5_f32), c + vec2(6.0_f32, 0.0_f32)], stroke);
+    painter.line_segment([c + vec2(-6.0_f32, 0.0_f32), c + vec2(-2.0_f32, 3.5_f32)], stroke);
+    painter.line_segment([c + vec2(-2.0_f32, 3.5_f32), c + vec2(2.0_f32, 3.5_f32)], stroke);
+    painter.line_segment([c + vec2(2.0_f32, 3.5_f32), c + vec2(6.0_f32, 0.0_f32)], stroke);
     if visible {
-        painter.circle_filled(c, 1.8, color);
+        painter.circle_filled(c, 1.8_f32, color);
     } else {
-        painter.line_segment([c + vec2(-5.5, 4.5), c + vec2(5.5, -4.5)], stroke);
+        painter.line_segment([c + vec2(-5.5_f32, 4.5_f32), c + vec2(5.5_f32, -4.5_f32)], stroke);
     }
 }
 
 fn paint_lock_icon(painter: &egui::Painter, c: Pos2, locked: bool, color: Color32) {
-    let body = Rect::from_center_size(c + vec2(0.0, 2.0), vec2(8.5, 6.0));
+    let body = Rect::from_center_size(c + vec2(0.0_f32, 2.0_f32), vec2(8.5_f32, 6.0_f32));
     if locked {
         painter.rect_filled(body, CornerRadius::same(1), color);
-        painter.circle_stroke(c + vec2(0.0, -2.0), 2.8, Stroke::new(1.3, color));
+        painter.circle_stroke(c + vec2(0.0_f32, -2.0_f32), 2.8_f32, Stroke::new(1.3_f32, color));
     } else {
-        painter.rect_stroke(body, CornerRadius::same(1), Stroke::new(1.1, color), StrokeKind::Inside);
+        painter.rect_stroke(body, CornerRadius::same(1), Stroke::new(1.1_f32, color), StrokeKind::Inside);
         painter.line_segment(
-            [c + vec2(-2.5, -1.0), c + vec2(-2.5, -4.2)],
-            Stroke::new(1.1, color),
+            [c + vec2(-2.5_f32, -1.0_f32), c + vec2(-2.5_f32, -4.2_f32)],
+            Stroke::new(1.1_f32, color),
         );
         painter.line_segment(
-            [c + vec2(-2.5, -4.2), c + vec2(1.5, -4.2)],
-            Stroke::new(1.1, color),
+            [c + vec2(-2.5_f32, -4.2_f32), c + vec2(1.5_f32, -4.2_f32)],
+            Stroke::new(1.1_f32, color),
         );
     }
 }
@@ -2056,11 +2305,1578 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+// ─────────────────────── 纯 Rust 零新增依赖软件光栅化导出器 ───────────────────────
+
+/// 将当前设计画板全貌软件光栅化为标准 PNG 字节流（纯 Rust 零新增依赖）。
+///
+/// - `out_width` / `out_height` 自动安全钳位到 `[256..=2048]` 范围内；
+/// - 背景使用月夜星光渐变底色，若画板存在 `Frame` 则按 `z` 序叠加画板自身底色；
+/// - 若图片节点对应的 `gallery_id` / `job_id:asset_id` / `asset_id` 命中 `image_sources`，
+///   则使用等比 cover 裁切 + 双线性插值采样 + 圆角裁切绘制，否则绘制月光玻璃占位卡。
+pub fn render_board_to_png(
+    doc: &CanvasDoc,
+    out_width: u32,
+    out_height: u32,
+    image_sources: &HashMap<String, image::RgbaImage>,
+) -> Result<Vec<u8>, String> {
+    render_board_frame_to_png(doc, None, out_width, out_height, image_sources)
+}
+
+/// 将指定画板（`frame_id = Some(id)`）或全画布可见内容（`frame_id = None`）软件光栅化为标准 PNG 字节流。
+pub fn render_board_frame_to_png(
+    doc: &CanvasDoc,
+    frame_id: Option<&str>,
+    out_width: u32,
+    out_height: u32,
+    image_sources: &HashMap<String, image::RgbaImage>,
+) -> Result<Vec<u8>, String> {
+    let canvas = render_board_to_rgba_image(doc, frame_id, out_width, out_height, image_sources)?;
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|err| format!("编码设计画板 PNG 失败：{err}"))?;
+    Ok(bytes.into_inner())
+}
+
+/// 纯矢量 / 无外部原图便捷版本：不传入任何图库贴图，快速将画板渲染为标准 PNG 字节流。
+pub fn render_board_to_png_vector(
+    doc: &CanvasDoc,
+    out_width: u32,
+    out_height: u32,
+) -> Result<Vec<u8>, String> {
+    let empty = HashMap::new();
+    render_board_to_png(doc, out_width, out_height, &empty)
+}
+
+/// 扫描画板中所有可见图片节点，从磁盘图库根目录自动加载关联原图（供 `app.rs` 便捷调用）。
+///
+/// 依次尝试以下路径布局：`{root}/assets/{job_id}/{asset_id}.{ext}`、
+/// `{root}/assets/{asset_id}.{ext}`、`{root}/{job_id}/{asset_id}.{ext}`、`{root}/{asset_id}.{ext}`。
+pub fn load_board_image_sources_from_dir(
+    doc: &CanvasDoc,
+    gallery_root: &Path,
+) -> HashMap<String, image::RgbaImage> {
+    let mut sources: HashMap<String, image::RgbaImage> = HashMap::new();
+    for item in &doc.items {
+        if !doc.is_visible(&item.id) {
+            continue;
+        }
+        let meta = doc.meta_for(item);
+        let DesignElement::Image { job_id, asset_id } = meta.element else {
+            continue;
+        };
+        let (resolved_job, resolved_asset) = if !asset_id.trim().is_empty() {
+            (job_id.trim().to_owned(), asset_id.trim().to_owned())
+        } else if let Some(gid) = item.gallery_id.as_deref() {
+            split_gallery_ref_local(gid)
+        } else {
+            continue;
+        };
+        if resolved_asset.is_empty() {
+            continue;
+        }
+        let primary_key = if resolved_job.is_empty() {
+            resolved_asset.clone()
+        } else {
+            format!("{resolved_job}:{resolved_asset}")
+        };
+        if sources.contains_key(&primary_key) || sources.contains_key(&resolved_asset) {
+            continue;
+        }
+        if let Some(rgba) = try_open_gallery_asset(gallery_root, &resolved_job, &resolved_asset) {
+            if let Some(gid) = item
+                .gallery_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if gid != primary_key {
+                    sources.insert(gid.to_owned(), rgba.clone());
+                }
+            }
+            sources.insert(primary_key, rgba);
+        }
+    }
+    sources
+}
+
+/// 磁盘图库便捷版本：自动从可选 `gallery_root` 目录加载本地原图，并合并可选 `extra_sources` 内存原图后输出标准 PNG。
+pub fn render_board_to_png_from_gallery_dir(
+    doc: &CanvasDoc,
+    out_width: u32,
+    out_height: u32,
+    gallery_root: Option<&Path>,
+    extra_sources: Option<&HashMap<String, image::RgbaImage>>,
+) -> Result<Vec<u8>, String> {
+    let mut merged = gallery_root
+        .map(|root| load_board_image_sources_from_dir(doc, root))
+        .unwrap_or_default();
+    if let Some(extra) = extra_sources {
+        for (key, img) in extra {
+            merged.insert(key.clone(), img.clone());
+        }
+    }
+    render_board_to_png(doc, out_width, out_height, &merged)
+}
+
+fn split_gallery_ref_local(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some((job, asset)) = trimmed.split_once(':') {
+        (job.trim().to_owned(), asset.trim().to_owned())
+    } else {
+        (String::new(), trimmed.to_owned())
+    }
+}
+
+fn try_open_gallery_asset(
+    root: &Path,
+    job_id: &str,
+    asset_id: &str,
+) -> Option<image::RgbaImage> {
+    const EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(16);
+    if !job_id.is_empty() {
+        for ext in EXTS {
+            candidates.push(root.join("assets").join(job_id).join(format!("{asset_id}.{ext}")));
+        }
+        for ext in EXTS {
+            candidates.push(root.join(job_id).join(format!("{asset_id}.{ext}")));
+        }
+    }
+    for ext in EXTS {
+        candidates.push(root.join("assets").join(format!("{asset_id}.{ext}")));
+    }
+    for ext in EXTS {
+        candidates.push(root.join(format!("{asset_id}.{ext}")));
+    }
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(img) = image::open(&path) {
+                return Some(img.to_rgba8());
+            }
+        }
+    }
+    None
+}
+
+fn render_board_to_rgba_image(
+    doc: &CanvasDoc,
+    frame_id: Option<&str>,
+    out_width: u32,
+    out_height: u32,
+    image_sources: &HashMap<String, image::RgbaImage>,
+) -> Result<image::RgbaImage, String> {
+    let (out_w, out_h) = clamp_board_render_size(out_width, out_height);
+    let mut canvas = image::RgbaImage::new(out_w, out_h);
+
+    // 1. 铺设月夜星光渐变底色（深靛夜空 + 长春花蓝/薰衣草双月晕 + 静态微星尘）
+    board_raster_moonlight_backdrop(&mut canvas);
+
+    // 2. 确定世界坐标投影区域（若指定画板则精确取该画板，否则取全部可见节点联合包围盒）
+    let world_bounds = match frame_id {
+        Some(fid) => {
+            let Some(item) = doc.items.iter().find(|i| i.id == fid) else {
+                return Err(format!("未找到指定画板：{fid}"));
+            };
+            item.rect()
+        }
+        None => match doc.content_rect() {
+            Some(bounds) => bounds,
+            None => return Ok(canvas),
+        },
+    };
+
+    let bw = world_bounds.width().max(1.0_f32);
+    let bh = world_bounds.height().max(1.0_f32);
+    let scale = (out_w as f32 / bw).min(out_h as f32 / bh);
+    let offset_x = (out_w as f32 - bw * scale) * 0.5_f32;
+    let offset_y = (out_h as f32 - bh * scale) * 0.5_f32;
+
+    // 3. 按 z 升序遍历所有可见节点并软件光栅化合成
+    let mut order: Vec<usize> = (0..doc.items.len()).collect();
+    order.sort_by_key(|&idx| doc.items[idx].z);
+
+    let out_w_f = out_w as f32;
+    let out_h_f = out_h as f32;
+
+    for idx in order {
+        let item = &doc.items[idx];
+        let meta = doc.meta_for(item);
+        if !meta.visible {
+            continue;
+        }
+        let opacity = meta.opacity.clamp(0.0_f32, 1.0_f32);
+        if opacity <= 0.001_f32 {
+            continue;
+        }
+        let item_rect = item.rect();
+        if !item_rect.intersects(world_bounds) {
+            continue;
+        }
+
+        let x0 = offset_x + (item_rect.left() - world_bounds.left()) * scale;
+        let y0 = offset_y + (item_rect.top() - world_bounds.top()) * scale;
+        let rw = (item_rect.width() * scale).max(1.0_f32);
+        let rh = (item_rect.height() * scale).max(1.0_f32);
+        if x0 + rw < -4.0_f32 || y0 + rh < -4.0_f32 || x0 > out_w_f + 4.0_f32 || y0 > out_h_f + 4.0_f32 {
+            continue;
+        }
+
+        match &meta.element {
+            DesignElement::Frame { bg, .. } => {
+                let fill_c = board_mul_alpha(*bg, opacity);
+                let covers_full = x0 <= 0.5_f32
+                    && y0 <= 0.5_f32
+                    && (x0 + rw) >= out_w_f - 0.5_f32
+                    && (y0 + rh) >= out_h_f - 0.5_f32;
+                if covers_full {
+                    board_raster_filled_rect(&mut canvas, 0.0_f32, 0.0_f32, out_w_f, out_h_f, fill_c);
+                } else {
+                    let rad = (meta.corner_radius * scale).max(0.0_f32);
+                    board_raster_rounded_rect(
+                        &mut canvas,
+                        x0,
+                        y0,
+                        rw,
+                        rh,
+                        rad,
+                        fill_c,
+                        board_mul_alpha([214, 218, 255, 76], opacity),
+                        (1.2_f32 * scale).clamp(1.0_f32, 3.0_f32),
+                    );
+                }
+            }
+            DesignElement::Shape {
+                shape,
+                fill,
+                stroke,
+                stroke_width,
+                corner_radius,
+            } => {
+                let fill_c = board_mul_alpha(*fill, opacity);
+                let stroke_c = board_mul_alpha(*stroke, opacity);
+                let sw = (*stroke_width * scale).max(0.0_f32);
+                match shape {
+                    DesignShape::Rect => {
+                        let rad = (*corner_radius * scale).max(0.0_f32);
+                        board_raster_rounded_rect(
+                            &mut canvas,
+                            x0,
+                            y0,
+                            rw,
+                            rh,
+                            rad,
+                            fill_c,
+                            stroke_c,
+                            sw,
+                        );
+                    }
+                    DesignShape::Pill => {
+                        let rad = rw.min(rh) * 0.5_f32;
+                        board_raster_rounded_rect(
+                            &mut canvas,
+                            x0,
+                            y0,
+                            rw,
+                            rh,
+                            rad,
+                            fill_c,
+                            stroke_c,
+                            sw,
+                        );
+                    }
+                    DesignShape::GlassCard => {
+                        let rad = (*corner_radius * scale).max(4.0_f32);
+                        board_raster_glass_card(
+                            &mut canvas,
+                            x0,
+                            y0,
+                            rw,
+                            rh,
+                            rad,
+                            fill_c,
+                            stroke_c,
+                            sw.max(1.0_f32),
+                            opacity,
+                            scale,
+                        );
+                    }
+                    DesignShape::Circle => {
+                        board_raster_ellipse(&mut canvas, x0, y0, rw, rh, fill_c, stroke_c, sw);
+                    }
+                    DesignShape::Divider => {
+                        let line_h = sw.max(2.0_f32 * scale).clamp(1.2_f32, rh.max(2.0_f32));
+                        let cy = y0 + rh * 0.5_f32;
+                        board_raster_divider_faded(&mut canvas, x0, cy, rw, line_h, fill_c);
+                    }
+                }
+            }
+            DesignElement::Image { job_id, asset_id } => {
+                let rad = (meta.corner_radius * scale).max(0.0_f32);
+                let resolved_img = board_lookup_image_source(
+                    image_sources,
+                    &item.id,
+                    item.gallery_id.as_deref(),
+                    job_id,
+                    asset_id,
+                );
+                if let Some(src_img) = resolved_img {
+                    board_raster_image_cover_bilinear_rounded(
+                        &mut canvas,
+                        src_img,
+                        x0,
+                        y0,
+                        rw,
+                        rh,
+                        rad,
+                        opacity,
+                    );
+                    if rad > 0.5_f32 {
+                        board_raster_rounded_rect(
+                            &mut canvas,
+                            x0,
+                            y0,
+                            rw,
+                            rh,
+                            rad,
+                            [0, 0, 0, 0],
+                            board_mul_alpha([236, 232, 255, 48], opacity),
+                            1.0_f32,
+                        );
+                    }
+                } else {
+                    board_raster_image_glass_placeholder(
+                        &mut canvas,
+                        x0,
+                        y0,
+                        rw,
+                        rh,
+                        rad,
+                        opacity,
+                        scale,
+                        &item.label,
+                    );
+                }
+            }
+            DesignElement::Text {
+                content,
+                font_size,
+                color,
+                align_center,
+                bold,
+            } => {
+                let text = if content.trim().is_empty() {
+                    item.label.as_str()
+                } else {
+                    content.as_str()
+                };
+                let px_font = (*font_size * scale).clamp(8.0_f32, 160.0_f32);
+                let shadow_col = board_mul_alpha([8, 10, 26, 130], opacity);
+                let shift = (1.2_f32 * scale).clamp(1.0_f32, 3.0_f32);
+                board_raster_text_block(
+                    &mut canvas,
+                    text,
+                    x0 + shift,
+                    y0 + shift,
+                    rw,
+                    rh,
+                    px_font,
+                    shadow_col,
+                    *align_center,
+                    *bold,
+                );
+                board_raster_text_block(
+                    &mut canvas,
+                    text,
+                    x0,
+                    y0,
+                    rw,
+                    rh,
+                    px_font,
+                    board_mul_alpha(*color, opacity),
+                    *align_center,
+                    *bold,
+                );
+            }
+            DesignElement::Note { text, color } => {
+                let body = if text.trim().is_empty() {
+                    item.label.as_str()
+                } else {
+                    text.as_str()
+                };
+                let rad = (meta.corner_radius * scale).max(6.0_f32);
+                board_raster_note_card(
+                    &mut canvas,
+                    x0,
+                    y0,
+                    rw,
+                    rh,
+                    rad,
+                    *color,
+                    opacity,
+                    scale,
+                    body,
+                );
+            }
+            DesignElement::Sticker { kind, tint } => {
+                board_raster_sticker(
+                    &mut canvas,
+                    *kind,
+                    x0,
+                    y0,
+                    rw,
+                    rh,
+                    board_mul_alpha(*tint, opacity),
+                );
+            }
+        }
+    }
+
+    Ok(canvas)
+}
+
+fn board_lookup_image_source<'a>(
+    image_sources: &'a HashMap<String, image::RgbaImage>,
+    node_id: &str,
+    gallery_id: Option<&str>,
+    job_id: &str,
+    asset_id: &str,
+) -> Option<&'a image::RgbaImage> {
+    if let Some(gid) = gallery_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(img) = image_sources.get(gid) {
+            return Some(img);
+        }
+        if let Some((_, asset_part)) = gid.split_once(':') {
+            if let Some(img) = image_sources.get(asset_part.trim()) {
+                return Some(img);
+            }
+        }
+    }
+    let j = job_id.trim();
+    let a = asset_id.trim();
+    if !j.is_empty() && !a.is_empty() {
+        let composite = format!("{j}:{a}");
+        if let Some(img) = image_sources.get(&composite) {
+            return Some(img);
+        }
+    }
+    if !a.is_empty() {
+        if let Some(img) = image_sources.get(a) {
+            return Some(img);
+        }
+    }
+    image_sources.get(node_id)
+}
+
+#[inline]
+fn board_mul_alpha(color: [u8; 4], factor: f32) -> [u8; 4] {
+    let a = ((color[3] as f32) * factor.clamp(0.0_f32, 1.0_f32))
+        .round()
+        .clamp(0.0_f32, 255.0_f32) as u8;
+    [color[0], color[1], color[2], a]
+}
+
+#[inline]
+fn board_blend_pixel(dst: &mut image::Rgba<u8>, src: [u8; 4], coverage: f32) {
+    let sa = (src[3] as f32 / 255.0_f32) * coverage.clamp(0.0_f32, 1.0_f32);
+    if sa <= 0.0005_f32 {
+        return;
+    }
+    let da = dst[3] as f32 / 255.0_f32;
+    let out_a = sa + da * (1.0_f32 - sa);
+    if out_a <= 0.0005_f32 {
+        return;
+    }
+    let inv_sa = 1.0_f32 - sa;
+    for ch in 0..3 {
+        let sc = src[ch] as f32;
+        let dc = dst[ch] as f32;
+        let out_c = (sc * sa + dc * da * inv_sa) / out_a;
+        dst[ch] = out_c.round().clamp(0.0_f32, 255.0_f32) as u8;
+    }
+    dst[3] = (out_a * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u8;
+}
+
+#[inline]
+fn board_pixel_bounds(
+    canvas: &image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    pad: f32,
+) -> (u32, u32, u32, u32) {
+    let cw = canvas.width() as f32;
+    let ch = canvas.height() as f32;
+    let min_x = (x0 - pad).floor().clamp(0.0_f32, cw) as u32;
+    let min_y = (y0 - pad).floor().clamp(0.0_f32, ch) as u32;
+    let max_x = (x0 + w + pad).ceil().clamp(0.0_f32, cw) as u32;
+    let max_y = (y0 + h + pad).ceil().clamp(0.0_f32, ch) as u32;
+    (min_x, min_y, max_x, max_y)
+}
+
+#[inline]
+fn board_sdf_rounded_box(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+) -> f32 {
+    let r = radius.min(half_w).min(half_h).max(0.0_f32);
+    let qx = (px - cx).abs() - (half_w - r);
+    let qy = (py - cy).abs() - (half_h - r);
+    let ox = qx.max(0.0_f32);
+    let oy = qy.max(0.0_f32);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0_f32) - r
+}
+
+#[inline]
+fn board_dist_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let apx = px - ax;
+    let apy = py - ay;
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq <= 1e-6_f32 {
+        0.0_f32
+    } else {
+        ((apx * abx + apy * aby) / len_sq).clamp(0.0_f32, 1.0_f32)
+    };
+    let cx = ax + abx * t;
+    let cy = ay + aby * t;
+    ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
+}
+
+/// 渲染月夜星光渐变底色（深靛夜空纵向渐变 + 双柔光月晕 + 确定性星尘微光）。
+fn board_raster_moonlight_backdrop(canvas: &mut image::RgbaImage) {
+    let w = canvas.width();
+    let h = canvas.height();
+    let wf = (w as f32).max(1.0_f32);
+    let hf = (h as f32).max(1.0_f32);
+    let min_dim = wf.min(hf);
+
+    let g1_x = wf * 0.18_f32;
+    let g1_y = hf * 0.14_f32;
+    let g1_r = (min_dim * 0.68_f32).max(1.0_f32);
+
+    let g2_x = wf * 0.84_f32;
+    let g2_y = hf * 0.80_f32;
+    let g2_r = (min_dim * 0.60_f32).max(1.0_f32);
+
+    for y in 0..h {
+        let py = y as f32 + 0.5_f32;
+        let ty = py / hf;
+        // 顶深靛 (14, 17, 44) → 底星幕紫靛 (30, 26, 70)
+        let base_r = 14.0_f32 + 16.0_f32 * ty;
+        let base_g = 17.0_f32 + 9.0_f32 * ty;
+        let base_b = 44.0_f32 + 26.0_f32 * ty;
+        let dy1 = (py - g1_y) / g1_r;
+        let dy2 = (py - g2_y) / g2_r;
+        for x in 0..w {
+            let px = x as f32 + 0.5_f32;
+            let dx1 = (px - g1_x) / g1_r;
+            let f1 = (1.0_f32 - (dx1 * dx1 + dy1 * dy1).sqrt()).clamp(0.0_f32, 1.0_f32);
+            let w1 = f1 * f1 * 0.24_f32;
+
+            let dx2 = (px - g2_x) / g2_r;
+            let f2 = (1.0_f32 - (dx2 * dx2 + dy2 * dy2).sqrt()).clamp(0.0_f32, 1.0_f32);
+            let w2 = f2 * f2 * 0.20_f32;
+
+            let r = (base_r + 114.0_f32 * w1 + 158.0_f32 * w2).clamp(0.0_f32, 255.0_f32) as u8;
+            let g = (base_g + 138.0_f32 * w1 + 124.0_f32 * w2).clamp(0.0_f32, 255.0_f32) as u8;
+            let b = (base_b + 210.0_f32 * w1 + 196.0_f32 * w2).clamp(0.0_f32, 255.0_f32) as u8;
+            canvas.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+
+    // 36 颗确定性微星尘（按固定哈希布置，柔和点缀夜空且无时间抖动）
+    for i in 0..36u32 {
+        let hx = i.wrapping_mul(2_654_435_761) ^ 0x517c_c1b7;
+        let hy = i.wrapping_mul(1_597_334_677) ^ 0x9e37_79b9;
+        let hb = i.wrapping_mul(2_246_822_519) ^ 0x85eb_ca6b;
+        let sx = ((hx & 0xffff) as f32 / 65535.0_f32) * (wf - 8.0_f32) + 4.0_f32;
+        let sy = ((hy & 0xffff) as f32 / 65535.0_f32) * (hf - 8.0_f32) + 4.0_f32;
+        let rad = 0.8_f32 + ((hb & 0xff) as f32 / 255.0_f32) * 1.1_f32;
+        let alpha = 42u8.saturating_add(((hb >> 8) & 0x3f) as u8);
+        let col = if i % 3 == 0 {
+            [188, 174, 255, alpha]
+        } else {
+            [234, 236, 255, alpha]
+        };
+        board_raster_ellipse(
+            canvas,
+            sx - rad,
+            sy - rad,
+            rad * 2.0_f32,
+            rad * 2.0_f32,
+            col,
+            [0, 0, 0, 0],
+            0.0_f32,
+        );
+    }
+}
+
+fn board_raster_filled_rect(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+) {
+    if color[3] == 0 {
+        return;
+    }
+    let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, w, h, 0.0_f32);
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            board_blend_pixel(canvas.get_pixel_mut(x, y), color, 1.0_f32);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn board_raster_rounded_rect(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    fill: [u8; 4],
+    stroke: [u8; 4],
+    stroke_width: f32,
+) {
+    let has_fill = fill[3] > 0;
+    let has_stroke = stroke[3] > 0 && stroke_width > 0.05_f32;
+    if !has_fill && !has_stroke {
+        return;
+    }
+    let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, w, h, 2.0_f32);
+    let cx = x0 + w * 0.5_f32;
+    let cy = y0 + h * 0.5_f32;
+    let hw = w * 0.5_f32;
+    let hh = h * 0.5_f32;
+
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5_f32;
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5_f32;
+            let d = board_sdf_rounded_box(px, py, cx, cy, hw, hh, radius);
+            if d > 1.0_f32 {
+                continue;
+            }
+            let fill_cov = (0.5_f32 - d).clamp(0.0_f32, 1.0_f32);
+            if has_fill && fill_cov > 0.0_f32 {
+                board_blend_pixel(canvas.get_pixel_mut(x, y), fill, fill_cov);
+            }
+            if has_stroke {
+                let inner_cov = (0.5_f32 - (d + stroke_width)).clamp(0.0_f32, 1.0_f32);
+                let stroke_cov = (fill_cov - inner_cov).clamp(0.0_f32, 1.0_f32);
+                if stroke_cov > 0.0_f32 {
+                    board_blend_pixel(canvas.get_pixel_mut(x, y), stroke, stroke_cov);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn board_raster_glass_card(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    fill: [u8; 4],
+    stroke: [u8; 4],
+    stroke_width: f32,
+    opacity: f32,
+    scale: f32,
+) {
+    // 外散柔和阴影
+    let shadow_spread = (5.0_f32 * scale).clamp(2.0_f32, 12.0_f32);
+    board_raster_rounded_rect(
+        canvas,
+        x0 - shadow_spread * 0.4_f32,
+        y0 + shadow_spread * 0.45_f32,
+        w + shadow_spread * 0.8_f32,
+        h + shadow_spread * 0.8_f32,
+        radius + shadow_spread * 0.4_f32,
+        board_mul_alpha([6, 8, 28, 62], opacity),
+        [0, 0, 0, 0],
+        0.0_f32,
+    );
+
+    // 玻璃主体与描边
+    board_raster_rounded_rect(canvas, x0, y0, w, h, radius, fill, stroke, stroke_width);
+
+    // 上半部柔和光泽反光带（上亮下淡，限制在圆角矩形内部）
+    let sheen_h = (h * 0.42_f32).max(2.0_f32);
+    let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, w, sheen_h, 1.0_f32);
+    let cx = x0 + w * 0.5_f32;
+    let cy = y0 + h * 0.5_f32;
+    let hw = w * 0.5_f32;
+    let hh = h * 0.5_f32;
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5_f32;
+        let t = ((py - y0) / sheen_h).clamp(0.0_f32, 1.0_f32);
+        let sheen_cov = (1.0_f32 - t) * (1.0_f32 - t) * 0.14_f32 * opacity;
+        if sheen_cov <= 0.002_f32 {
+            continue;
+        }
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5_f32;
+            let d = board_sdf_rounded_box(px, py, cx, cy, hw, hh, radius);
+            if d < 0.0_f32 {
+                board_blend_pixel(canvas.get_pixel_mut(x, y), [255, 255, 255, 255], sheen_cov);
+            }
+        }
+    }
+
+    // 顶部 1.5px 珠光内高光线
+    let inset = radius.min(w * 0.32_f32);
+    if w > inset * 2.0_f32 + 2.0_f32 {
+        board_raster_segment(
+            canvas,
+            x0 + inset,
+            y0 + (1.2_f32 * scale).clamp(1.0_f32, 2.5_f32),
+            x0 + w - inset,
+            y0 + (1.2_f32 * scale).clamp(1.0_f32, 2.5_f32),
+            (1.3_f32 * scale).clamp(1.0_f32, 2.5_f32),
+            board_mul_alpha([255, 255, 255, 92], opacity),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn board_raster_ellipse(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    fill: [u8; 4],
+    stroke: [u8; 4],
+    stroke_width: f32,
+) {
+    let has_fill = fill[3] > 0;
+    let has_stroke = stroke[3] > 0 && stroke_width > 0.05_f32;
+    if !has_fill && !has_stroke {
+        return;
+    }
+    let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, w, h, 2.0_f32);
+    let cx = x0 + w * 0.5_f32;
+    let cy = y0 + h * 0.5_f32;
+    let rx = (w * 0.5_f32).max(0.5_f32);
+    let ry = (h * 0.5_f32).max(0.5_f32);
+
+    for y in min_y..max_y {
+        let dy = (y as f32 + 0.5_f32 - cy) / ry;
+        let gy = dy / ry;
+        for x in min_x..max_x {
+            let dx = (x as f32 + 0.5_f32 - cx) / rx;
+            let gx = dx / rx;
+            let norm = (dx * dx + dy * dy).sqrt();
+            let grad = (gx * gx + gy * gy).sqrt();
+            // 梯度归一化距离：正圆处处精确，椭圆边界均匀 1px 抗锯齿
+            let dist_px = if grad > 1e-6_f32 {
+                (norm - 1.0_f32) * norm / grad
+            } else {
+                -rx.min(ry)
+            };
+            if dist_px > 1.0_f32 {
+                continue;
+            }
+            let fill_cov = (0.5_f32 - dist_px).clamp(0.0_f32, 1.0_f32);
+            if has_fill && fill_cov > 0.0_f32 {
+                board_blend_pixel(canvas.get_pixel_mut(x, y), fill, fill_cov);
+            }
+            if has_stroke {
+                let inner_cov = (0.5_f32 - (dist_px + stroke_width)).clamp(0.0_f32, 1.0_f32);
+                let stroke_cov = (fill_cov - inner_cov).clamp(0.0_f32, 1.0_f32);
+                if stroke_cov > 0.0_f32 {
+                    board_blend_pixel(canvas.get_pixel_mut(x, y), stroke, stroke_cov);
+                }
+            }
+        }
+    }
+}
+
+/// 圆头抗锯齿线段光栅化原语。
+fn board_raster_segment(
+    canvas: &mut image::RgbaImage,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    width: f32,
+    color: [u8; 4],
+) {
+    if color[3] == 0 || width <= 0.05_f32 {
+        return;
+    }
+    let half_w = width * 0.5_f32;
+    let min_x = ax.min(bx);
+    let max_x = ax.max(bx);
+    let min_y = ay.min(by);
+    let max_y = ay.max(by);
+    let (xs, ys, xe, ye) = board_pixel_bounds(
+        canvas,
+        min_x,
+        min_y,
+        (max_x - min_x).max(1.0_f32),
+        (max_y - min_y).max(1.0_f32),
+        half_w + 1.5_f32,
+    );
+    for y in ys..ye {
+        let py = y as f32 + 0.5_f32;
+        for x in xs..xe {
+            let px = x as f32 + 0.5_f32;
+            let dist = board_dist_point_to_segment(px, py, ax, ay, bx, by);
+            let cov = (half_w + 0.5_f32 - dist).clamp(0.0_f32, 1.0_f32);
+            if cov > 0.0_f32 {
+                board_blend_pixel(canvas.get_pixel_mut(x, y), color, cov);
+            }
+        }
+    }
+}
+
+/// 两端柔和淡出的抗锯齿水平分割线。
+fn board_raster_divider_faded(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    cy: f32,
+    w: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    if color[3] == 0 || w <= 0.5_f32 {
+        return;
+    }
+    let half_h = thickness * 0.5_f32;
+    let (min_x, min_y, max_x, max_y) =
+        board_pixel_bounds(canvas, x0, cy - half_h, w, thickness, 1.0_f32);
+    for y in min_y..max_y {
+        let dy = (y as f32 + 0.5_f32 - cy).abs();
+        let v_cov = (half_h + 0.5_f32 - dy).clamp(0.0_f32, 1.0_f32);
+        if v_cov <= 0.0_f32 {
+            continue;
+        }
+        for x in min_x..max_x {
+            let t = ((x as f32 + 0.5_f32 - x0) / w).clamp(0.0_f32, 1.0_f32);
+            let fade = (t * std::f32::consts::PI).sin().powf(0.45_f32);
+            board_blend_pixel(canvas.get_pixel_mut(x, y), color, v_cov * fade);
+        }
+    }
+}
+
+/// 边法向 SDF 抗锯齿三角形填充。
+fn board_raster_triangle_aa(
+    canvas: &mut image::RgbaImage,
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    color: [u8; 4],
+) {
+    if color[3] == 0 {
+        return;
+    }
+    let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    if cross.abs() < 1e-4_f32 {
+        return;
+    }
+    let sign = cross.signum();
+    let len0 = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1e-4_f32);
+    let len1 = ((c.0 - b.0).powi(2) + (c.1 - b.1).powi(2)).sqrt().max(1e-4_f32);
+    let len2 = ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt().max(1e-4_f32);
+
+    let min_x = a.0.min(b.0).min(c.0);
+    let max_x = a.0.max(b.0).max(c.0);
+    let min_y = a.1.min(b.1).min(c.1);
+    let max_y = a.1.max(b.1).max(c.1);
+    let (xs, ys, xe, ye) =
+        board_pixel_bounds(canvas, min_x, min_y, max_x - min_x, max_y - min_y, 1.5_f32);
+
+    for y in ys..ye {
+        let py = y as f32 + 0.5_f32;
+        for x in xs..xe {
+            let px = x as f32 + 0.5_f32;
+            let d0 = ((px - a.0) * (b.1 - a.1) - (py - a.1) * (b.0 - a.0)) * (-sign) / len0;
+            let d1 = ((px - b.0) * (c.1 - b.1) - (py - b.1) * (c.0 - b.0)) * (-sign) / len1;
+            let d2 = ((px - c.0) * (a.1 - c.1) - (py - c.1) * (a.0 - c.0)) * (-sign) / len2;
+            let sdf_inside = d0.min(d1).min(d2);
+            let cov = (sdf_inside + 0.5_f32).clamp(0.0_f32, 1.0_f32);
+            if cov > 0.0_f32 {
+                board_blend_pixel(canvas.get_pixel_mut(x, y), color, cov);
+            }
+        }
+    }
+}
+
+/// 预乘 Alpha 双线性插值采样（消除半透明图像缩放黑边）。
+#[inline]
+fn board_sample_rgba_bilinear(src: &image::RgbaImage, sx: f32, sy: f32) -> [u8; 4] {
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 1 && sh == 1 {
+        return src.get_pixel(0, 0).0;
+    }
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    let cx = sx.clamp(0.0_f32, max_x);
+    let cy = sy.clamp(0.0_f32, max_y);
+    let x0 = cx.floor() as u32;
+    let y0 = cy.floor() as u32;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let fx = cx - x0 as f32;
+    let fy = cy - y0 as f32;
+
+    let w00 = (1.0_f32 - fx) * (1.0_f32 - fy);
+    let w10 = fx * (1.0_f32 - fy);
+    let w01 = (1.0_f32 - fx) * fy;
+    let w11 = fx * fy;
+
+    let p00 = src.get_pixel(x0, y0).0;
+    let p10 = src.get_pixel(x1, y0).0;
+    let p01 = src.get_pixel(x0, y1).0;
+    let p11 = src.get_pixel(x1, y1).0;
+
+    let a00 = p00[3] as f32 * w00;
+    let a10 = p10[3] as f32 * w10;
+    let a01 = p01[3] as f32 * w01;
+    let a11 = p11[3] as f32 * w11;
+    let out_a = a00 + a10 + a01 + a11;
+    if out_a <= 1e-4_f32 {
+        return [0, 0, 0, 0];
+    }
+
+    let r = (p00[0] as f32 * a00 + p10[0] as f32 * a10 + p01[0] as f32 * a01 + p11[0] as f32 * a11)
+        / out_a;
+    let g = (p00[1] as f32 * a00 + p10[1] as f32 * a10 + p01[1] as f32 * a01 + p11[1] as f32 * a11)
+        / out_a;
+    let b = (p00[2] as f32 * a00 + p10[2] as f32 * a10 + p01[2] as f32 * a01 + p11[2] as f32 * a11)
+        / out_a;
+    [
+        r.round().clamp(0.0_f32, 255.0_f32) as u8,
+        g.round().clamp(0.0_f32, 255.0_f32) as u8,
+        b.round().clamp(0.0_f32, 255.0_f32) as u8,
+        out_a.round().clamp(0.0_f32, 255.0_f32) as u8,
+    ]
+}
+
+/// 等比 cover 裁切 + 双线性插值 + 圆角 SDF 抗锯齿图片贴图绘制。
+#[allow(clippy::too_many_arguments)]
+fn board_raster_image_cover_bilinear_rounded(
+    canvas: &mut image::RgbaImage,
+    src: &image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    opacity: f32,
+) {
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 || rw <= 0.5_f32 || rh <= 0.5_f32 {
+        return;
+    }
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
+    let src_aspect = sw_f / sh_f;
+    let dst_aspect = rw / rh;
+
+    let (crop_x0, crop_y0, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = (sh_f * dst_aspect).clamp(1.0_f32, sw_f);
+        ((sw_f - cw) * 0.5_f32, 0.0_f32, cw, sh_f)
+    } else {
+        let ch = (sw_f / dst_aspect).clamp(1.0_f32, sh_f);
+        (0.0_f32, (sh_f - ch) * 0.5_f32, sw_f, ch)
+    };
+
+    let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, rw, rh, 1.0_f32);
+    let cx = x0 + rw * 0.5_f32;
+    let cy = y0 + rh * 0.5_f32;
+    let hw = rw * 0.5_f32;
+    let hh = rh * 0.5_f32;
+
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5_f32;
+        let v = ((py - y0) / rh).clamp(0.0_f32, 1.0_f32);
+        let sy = crop_y0 + v * crop_h - 0.5_f32;
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5_f32;
+            let d = board_sdf_rounded_box(px, py, cx, cy, hw, hh, radius);
+            let mask = (0.5_f32 - d).clamp(0.0_f32, 1.0_f32);
+            if mask <= 0.001_f32 {
+                continue;
+            }
+            let u = ((px - x0) / rw).clamp(0.0_f32, 1.0_f32);
+            let sx = crop_x0 + u * crop_w - 0.5_f32;
+            let sampled = board_sample_rgba_bilinear(src, sx, sy);
+            board_blend_pixel(canvas.get_pixel_mut(x, y), sampled, mask * opacity);
+        }
+    }
+}
+
+/// 优雅月光玻璃占位卡（当图片节点缺少本地原图源时绘制）。
+#[allow(clippy::too_many_arguments)]
+fn board_raster_image_glass_placeholder(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    opacity: f32,
+    scale: f32,
+    label: &str,
+) {
+    board_raster_glass_card(
+        canvas,
+        x0,
+        y0,
+        rw,
+        rh,
+        radius.max(8.0_f32 * scale),
+        board_mul_alpha([30, 34, 68, 220], opacity),
+        board_mul_alpha([196, 202, 248, 128], opacity),
+        (1.4_f32 * scale).clamp(1.0_f32, 2.5_f32),
+        opacity,
+        scale,
+    );
+
+    // 极淡对角琉璃光丝
+    let pad = (12.0_f32 * scale).min(rw * 0.2_f32).min(rh * 0.2_f32);
+    let guide_col = board_mul_alpha([176, 188, 246, 46], opacity);
+    board_raster_segment(
+        canvas,
+        x0 + pad,
+        y0 + pad,
+        x0 + rw - pad,
+        y0 + rh - pad,
+        (1.0_f32 * scale).clamp(0.8_f32, 1.8_f32),
+        guide_col,
+    );
+    board_raster_segment(
+        canvas,
+        x0 + rw - pad,
+        y0 + pad,
+        x0 + pad,
+        y0 + rh - pad,
+        (1.0_f32 * scale).clamp(0.8_f32, 1.8_f32),
+        guide_col,
+    );
+
+    // 中央迷你相框 + 新月与远山图标
+    let icon_w = (rw * 0.28_f32).clamp(24.0_f32, 86.0_f32).min(rw * 0.65_f32);
+    let icon_h = (icon_w * 0.72_f32).min(rh * 0.45_f32);
+    let ix = x0 + (rw - icon_w) * 0.5_f32;
+    let iy = y0 + (rh - icon_h) * 0.44_f32;
+    let accent = board_mul_alpha([164, 184, 255, 190], opacity);
+    board_raster_rounded_rect(
+        canvas,
+        ix,
+        iy,
+        icon_w,
+        icon_h,
+        (icon_h * 0.16_f32).max(3.0_f32),
+        board_mul_alpha([44, 50, 96, 148], opacity),
+        accent,
+        (1.4_f32 * scale).clamp(1.0_f32, 2.4_f32),
+    );
+    let moon_r = (icon_h * 0.14_f32).max(2.0_f32);
+    board_raster_ellipse(
+        canvas,
+        ix + icon_w * 0.70_f32 - moon_r,
+        iy + icon_h * 0.28_f32 - moon_r,
+        moon_r * 2.0_f32,
+        moon_r * 2.0_f32,
+        board_mul_alpha([236, 224, 255, 215], opacity),
+        [0, 0, 0, 0],
+        0.0_f32,
+    );
+    board_raster_triangle_aa(
+        canvas,
+        (ix + icon_w * 0.14_f32, iy + icon_h * 0.84_f32),
+        (ix + icon_w * 0.42_f32, iy + icon_h * 0.42_f32),
+        (ix + icon_w * 0.68_f32, iy + icon_h * 0.84_f32),
+        board_mul_alpha([142, 166, 255, 170], opacity),
+    );
+    board_raster_triangle_aa(
+        canvas,
+        (ix + icon_w * 0.46_f32, iy + icon_h * 0.84_f32),
+        (ix + icon_w * 0.68_f32, iy + icon_h * 0.52_f32),
+        (ix + icon_w * 0.88_f32, iy + icon_h * 0.84_f32),
+        board_mul_alpha([185, 164, 245, 185], opacity),
+    );
+
+    if !label.trim().is_empty() && rh >= 48.0_f32 {
+        let text_y = iy + icon_h + (8.0_f32 * scale).max(4.0_f32);
+        let avail_h = (y0 + rh - text_y - 6.0_f32).max(0.0_f32);
+        if avail_h >= 10.0_f32 {
+            board_raster_text_block(
+                canvas,
+                label.trim(),
+                x0 + 10.0_f32 * scale,
+                text_y,
+                (rw - 20.0_f32 * scale).max(8.0_f32),
+                avail_h,
+                (13.0_f32 * scale).clamp(8.0_f32, 22.0_f32),
+                board_mul_alpha([214, 218, 246, 210], opacity),
+                true,
+                false,
+            );
+        }
+    }
+}
+
+/// 精致月光玻璃分镜便签卡（含顶部渐变装饰条 + 内嵌文本渲染）。
+#[allow(clippy::too_many_arguments)]
+fn board_raster_note_card(
+    canvas: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    color: [u8; 4],
+    opacity: f32,
+    scale: f32,
+    body: &str,
+) {
+    board_raster_glass_card(
+        canvas,
+        x0,
+        y0,
+        rw,
+        rh,
+        radius,
+        board_mul_alpha(color, opacity),
+        board_mul_alpha([228, 224, 255, 124], opacity),
+        (1.2_f32 * scale).clamp(1.0_f32, 2.5_f32),
+        opacity,
+        scale,
+    );
+
+    // 顶部渐变色条（长春花蓝 → 薰衣草紫）
+    let bar_x = x0 + (radius * 0.65_f32).max(6.0_f32 * scale);
+    let bar_y = y0 + (4.5_f32 * scale).max(3.0_f32);
+    let bar_w = (rw - (bar_x - x0) * 2.0_f32).max(4.0_f32);
+    let bar_h = (4.0_f32 * scale).clamp(2.0_f32, 8.0_f32);
+    let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, bar_x, bar_y, bar_w, bar_h, 0.5_f32);
+    let bcx = bar_x + bar_w * 0.5_f32;
+    let bcy = bar_y + bar_h * 0.5_f32;
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5_f32;
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5_f32;
+            let d = board_sdf_rounded_box(px, py, bcx, bcy, bar_w * 0.5_f32, bar_h * 0.5_f32, bar_h * 0.5_f32);
+            let cov = (0.5_f32 - d).clamp(0.0_f32, 1.0_f32);
+            if cov > 0.0_f32 {
+                let t = ((px - bar_x) / bar_w).clamp(0.0_f32, 1.0_f32);
+                let col = [
+                    (142.0_f32 + 43.0_f32 * t).round() as u8,
+                    (166.0_f32 - 2.0_f32 * t).round() as u8,
+                    (255.0_f32 - 10.0_f32 * t).round() as u8,
+                    (210.0_f32 * opacity).round() as u8,
+                ];
+                board_blend_pixel(canvas.get_pixel_mut(x, y), col, cov);
+            }
+        }
+    }
+
+    let pad = (12.0_f32 * scale).max(6.0_f32);
+    let text_top = bar_y + bar_h + (6.0_f32 * scale).max(4.0_f32);
+    let avail_w = (rw - pad * 2.0_f32).max(8.0_f32);
+    let avail_h = (y0 + rh - text_top - pad * 0.7_f32).max(8.0_f32);
+    board_raster_text_block(
+        canvas,
+        body,
+        x0 + pad,
+        text_top,
+        avail_w,
+        avail_h,
+        (14.0_f32 * scale).clamp(8.0_f32, 26.0_f32),
+        board_mul_alpha([242, 240, 255, 242], opacity),
+        false,
+        false,
+    );
+}
+
+/// 渲染全部 5 类月光矢量贴纸（含抗锯齿线段与箭头）。
+fn board_raster_sticker(
+    canvas: &mut image::RgbaImage,
+    kind: StickerKind,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    tint: [u8; 4],
+) {
+    if tint[3] == 0 {
+        return;
+    }
+    let cx = x0 + w * 0.5_f32;
+    let cy = y0 + h * 0.5_f32;
+    let rx = (w * 0.5_f32).max(1.0_f32);
+    let ry = (h * 0.5_f32).max(1.0_f32);
+    match kind {
+        StickerKind::Sparkle4 => {
+            // 柔和外光晕
+            let halo_r = rx.min(ry) * 0.92_f32;
+            board_raster_ellipse(
+                canvas,
+                cx - halo_r,
+                cy - halo_r,
+                halo_r * 2.0_f32,
+                halo_r * 2.0_f32,
+                board_mul_alpha(tint, 0.22_f32),
+                [0, 0, 0, 0],
+                0.0_f32,
+            );
+            let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, w, h, 1.0_f32);
+            for y in min_y..max_y {
+                let ny = ((y as f32 + 0.5_f32 - cy) / ry).abs();
+                for x in min_x..max_x {
+                    let nx = ((x as f32 + 0.5_f32 - cx) / rx).abs();
+                    let val = nx.powf(0.55_f32) + ny.powf(0.55_f32);
+                    if val <= 1.05_f32 {
+                        let cov = ((1.05_f32 - val) / 0.08_f32).clamp(0.0_f32, 1.0_f32);
+                        board_blend_pixel(canvas.get_pixel_mut(x, y), tint, cov);
+                    }
+                }
+            }
+            let core_r = (rx.min(ry) * 0.16_f32).max(1.5_f32);
+            board_raster_ellipse(
+                canvas,
+                cx - core_r,
+                cy - core_r,
+                core_r * 2.0_f32,
+                core_r * 2.0_f32,
+                [255, 255, 255, tint[3]],
+                [0, 0, 0, 0],
+                0.0_f32,
+            );
+        }
+        StickerKind::CrescentMoon => {
+            let (min_x, min_y, max_x, max_y) = board_pixel_bounds(canvas, x0, y0, w, h, 1.5_f32);
+            let r = rx.min(ry);
+            let cut_cx = cx + r * 0.38_f32;
+            let cut_cy = cy - r * 0.08_f32;
+            let cut_r = r * 0.78_f32;
+            for y in min_y..max_y {
+                let py = y as f32 + 0.5_f32;
+                for x in min_x..max_x {
+                    let px = x as f32 + 0.5_f32;
+                    let d_outer = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r;
+                    let d_inner = cut_r - ((px - cut_cx).powi(2) + (py - cut_cy).powi(2)).sqrt();
+                    let d = d_outer.max(d_inner);
+                    if d <= 1.0_f32 {
+                        let cov = (0.5_f32 - d).clamp(0.0_f32, 1.0_f32);
+                        board_blend_pixel(canvas.get_pixel_mut(x, y), tint, cov);
+                    }
+                }
+            }
+        }
+        StickerKind::Butterfly => {
+            let wing_hi = [
+                tint[0].saturating_add(28),
+                tint[1].saturating_add(24),
+                255,
+                tint[3],
+            ];
+            for side in [-1.0_f32, 1.0_f32] {
+                board_raster_triangle_aa(
+                    canvas,
+                    (cx, cy - ry * 0.12_f32),
+                    (cx + side * rx * 0.96_f32, cy - ry * 0.85_f32),
+                    (cx + side * rx * 0.76_f32, cy + ry * 0.14_f32),
+                    wing_hi,
+                );
+                board_raster_triangle_aa(
+                    canvas,
+                    (cx, cy + ry * 0.08_f32),
+                    (cx + side * rx * 0.70_f32, cy + ry * 0.20_f32),
+                    (cx + side * rx * 0.42_f32, cy + ry * 0.88_f32),
+                    board_mul_alpha(tint, 0.86_f32),
+                );
+            }
+            board_raster_segment(
+                canvas,
+                cx,
+                cy - ry * 0.46_f32,
+                cx,
+                cy + ry * 0.50_f32,
+                (w.min(h) * 0.05_f32).clamp(1.6_f32, 4.0_f32),
+                [250, 248, 255, tint[3]],
+            );
+        }
+        StickerKind::FilmBadge => {
+            board_raster_rounded_rect(
+                canvas,
+                x0,
+                y0,
+                w,
+                h,
+                (w.min(h) * 0.18_f32).max(3.0_f32),
+                [24, 28, 54, tint[3]],
+                tint,
+                (w.min(h) * 0.06_f32).max(1.2_f32),
+            );
+            let hole_w = (w * 0.12_f32).max(2.0_f32);
+            let hole_h = (h * 0.14_f32).max(2.0_f32);
+            for row in 0..3 {
+                let hy = y0 + h * (0.18_f32 + row as f32 * 0.28_f32);
+                board_raster_filled_rect(canvas, x0 + w * 0.08_f32, hy, hole_w, hole_h, tint);
+                board_raster_filled_rect(
+                    canvas,
+                    x0 + w - w * 0.08_f32 - hole_w,
+                    hy,
+                    hole_w,
+                    hole_h,
+                    tint,
+                );
+            }
+            board_raster_triangle_aa(
+                canvas,
+                (cx - rx * 0.18_f32, cy - ry * 0.32_f32),
+                (cx + rx * 0.34_f32, cy),
+                (cx - rx * 0.18_f32, cy + ry * 0.32_f32),
+                tint,
+            );
+        }
+        StickerKind::ArrowRight => {
+            let shaft_h = (h * 0.22_f32).max(2.0_f32);
+            let start_x = x0 + w * 0.08_f32;
+            let head_x = x0 + w * 0.60_f32;
+            let tip_x = x0 + w * 0.94_f32;
+            board_raster_segment(canvas, start_x, cy, head_x, cy, shaft_h, tint);
+            board_raster_triangle_aa(
+                canvas,
+                (head_x - shaft_h * 0.2_f32, y0 + h * 0.14_f32),
+                (tip_x, cy),
+                (head_x - shaft_h * 0.2_f32, y0 + h * 0.86_f32),
+                tint,
+            );
+        }
+    }
+}
+
+/// 纯 Rust 安全文字光栅器：ASCII 走完整 5×7 位图字形，CJK / 其它字符走等比双层圆角字形条块，支持自动折行与对齐。
+#[allow(clippy::too_many_arguments)]
+fn board_raster_text_block(
+    canvas: &mut image::RgbaImage,
+    text: &str,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    font_size: f32,
+    color: [u8; 4],
+    align_center: bool,
+    bold: bool,
+) {
+    if text.trim().is_empty() || color[3] == 0 || w <= 2.0_f32 || h <= 2.0_f32 {
+        return;
+    }
+    let scale = (font_size / 7.0_f32).clamp(1.0_f32, 14.0_f32);
+    let glyph_w = 5.0_f32 * scale;
+    let glyph_h = 7.0_f32 * scale;
+    let advance_ascii = 6.0_f32 * scale;
+    let advance_wide = 7.6_f32 * scale;
+    let line_step = (glyph_h * 1.42_f32).max(10.0_f32);
+
+    // 按显式换行与可用宽度拆行
+    let mut wrapped_lines: Vec<String> = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            wrapped_lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut line_w = 0.0_f32;
+        for ch in raw_line.chars() {
+            let adv = if ch.is_ascii() {
+                advance_ascii
+            } else {
+                advance_wide
+            };
+            if !current.is_empty() && line_w + adv > w {
+                wrapped_lines.push(std::mem::take(&mut current));
+                line_w = 0.0_f32;
+            }
+            current.push(ch);
+            line_w += adv;
+        }
+        if !current.is_empty() {
+            wrapped_lines.push(current);
+        }
+    }
+
+    let max_y = y0 + h;
+    let mut cur_y = y0 + 2.0_f32;
+
+    for line in &wrapped_lines {
+        if cur_y + glyph_h * 0.5_f32 > max_y {
+            break;
+        }
+        let line_width: f32 = line
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    advance_ascii
+                } else {
+                    advance_wide
+                }
+            })
+            .sum::<f32>()
+            .min(w);
+        let mut cur_x = if align_center {
+            x0 + ((w - line_width) * 0.5_f32).max(0.0_f32)
+        } else {
+            x0 + 2.0_f32
+        };
+        let max_x = x0 + w;
+
+        for ch in line.chars() {
+            let adv = if ch.is_ascii() {
+                advance_ascii
+            } else {
+                advance_wide
+            };
+            if cur_x + adv * 0.45_f32 > max_x {
+                break;
+            }
+            if ch.is_ascii() {
+                if let Some(rows) = board_bitmap_5x7(ch.to_ascii_uppercase()) {
+                    let px_w = (scale * if bold { 1.22_f32 } else { 1.0_f32 }).max(1.0_f32);
+                    let px_h = scale.max(1.0_f32);
+                    for (ry, bits) in rows.iter().enumerate() {
+                        for rx in 0..5u8 {
+                            if (*bits >> (4 - rx)) & 1 == 1 {
+                                board_raster_filled_rect(
+                                    canvas,
+                                    cur_x + rx as f32 * scale,
+                                    cur_y + ry as f32 * scale,
+                                    px_w,
+                                    px_h,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if !ch.is_whitespace() {
+                // 非 ASCII（汉字/全角标点）：绘制双层圆角结构字块，保留清晰排版节奏
+                let bw = (glyph_w * 1.18_f32).min((max_x - cur_x).max(1.0_f32));
+                let bh = (glyph_h * if bold { 0.84_f32 } else { 0.72_f32 }).max(2.0_f32);
+                let by = cur_y + (glyph_h - bh) * 0.5_f32;
+                let corner = (scale * 0.85_f32).max(1.0_f32);
+                board_raster_rounded_rect(
+                    canvas,
+                    cur_x,
+                    by,
+                    bw,
+                    bh,
+                    corner,
+                    board_mul_alpha(color, if bold { 0.88_f32 } else { 0.72_f32 }),
+                    board_mul_alpha(color, 0.40_f32),
+                    (scale * 0.35_f32).clamp(0.5_f32, 1.5_f32),
+                );
+                // 内部微亮横纹，模拟字形笔画呼吸感
+                if bw >= 5.0_f32 && bh >= 5.0_f32 {
+                    let bar_h = (bh * 0.16_f32).max(1.0_f32);
+                    board_raster_filled_rect(
+                        canvas,
+                        cur_x + bw * 0.16_f32,
+                        by + bh * 0.30_f32,
+                        bw * 0.68_f32,
+                        bar_h,
+                        board_mul_alpha([255, 255, 255, color[3]], 0.22_f32),
+                    );
+                }
+            }
+            cur_x += adv;
+        }
+        cur_y += line_step;
+    }
+}
+
+/// 精简 5×7 ASCII 位图字模（覆盖 A-Z / 0-9 / 常用标点符号）。
+fn board_bitmap_5x7(ch: char) -> Option<[u8; 7]> {
+    let rows = match ch {
+        ' ' => return None,
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+        ':' => [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0x00, 0x0E, 0x0E, 0x0E, 0x0E, 0x00, 0x00],
+    };
+    Some(rows)
+}
+
 // ─────────────────────────────── 单元测试 ───────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
     #[test]
     fn default_state_and_export_frame_resolution_work() {
@@ -2097,14 +3913,14 @@ mod tests {
     fn spawn_centered_node_places_and_selects_at_viewport_center() {
         let mut doc = CanvasDoc::default();
         let view = Viewport {
-            offset: vec2(100.0, 200.0),
-            zoom: 2.0,
+            offset: vec2(100.0_f32, 200.0_f32),
+            zoom: 2.0_f32,
         };
-        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let stage = Rect::from_min_size(pos2(0.0_f32, 0.0_f32), vec2(800.0_f32, 600.0_f32));
         // 舞台中心 (400, 300) → 世界坐标 (100 + 200, 200 + 150) = (300, 350)
         let center = viewport_center_world(&view, Some(stage));
-        assert!((center.x - 300.0).abs() < 0.01);
-        assert!((center.y - 350.0).abs() < 0.01);
+        assert!((center.x - 300.0_f32).abs() < 0.01_f32);
+        assert!((center.y - 350.0_f32).abs() < 0.01_f32);
 
         let id = spawn_centered_node(
             &mut doc,
@@ -2114,8 +3930,8 @@ mod tests {
         );
         let node = doc.get_node(&id).expect("新节点应当写入文档");
         assert!(node.selected);
-        assert!((node.rect().center().x - 300.0).abs() < 0.01);
-        assert!((node.rect().center().y - 350.0).abs() < 0.01);
+        assert!((node.rect().center().x - 300.0_f32).abs() < 0.01_f32);
+        assert!((node.rect().center().y - 350.0_f32).abs() < 0.01_f32);
     }
 
     #[test]
@@ -2132,7 +3948,340 @@ mod tests {
         } else {
             panic!("应当匹配 SendStoryboardToVideo");
         }
+
+        let to_gallery = DesignBoardAction::ExportToGallery {
+            title: "月光海报".to_owned(),
+            width: 900,
+            height: 1200,
+        };
+        assert_eq!(
+            to_gallery,
+            DesignBoardAction::ExportToGallery {
+                title: "月光海报".to_owned(),
+                width: 900,
+                height: 1200,
+            }
+        );
+
+        let to_video = DesignBoardAction::SendToVideo {
+            title: "片头分镜卡".to_owned(),
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            to_video,
+            DesignBoardAction::SendToVideo {
+                title: "片头分镜卡".to_owned(),
+                width: 1280,
+                height: 720,
+            }
+        );
+
         assert_eq!(truncate_chars("月光视觉画册封面设计", 4), "月光视觉…");
         assert_eq!(truncate_chars("短标题", 6), "短标题");
+    }
+
+    #[test]
+    fn render_board_to_png_produces_valid_png_magic_and_exact_dimensions() {
+        let mut doc = CanvasDoc::default();
+        doc.apply_template(DesignTemplate::MoonlightPoster);
+
+        let png = render_board_to_png(&doc, 640, 480, &HashMap::new())
+            .expect("软件光栅化应成功输出 PNG");
+        assert!(png.len() > 64, "PNG 字节长度异常过短");
+        assert_eq!(&png[..8], &PNG_MAGIC, "输出必须以标准 8 字节 PNG 魔数开头");
+
+        let decoded = image::load_from_memory(&png)
+            .expect("输出字节流必须可被标准 PNG 解码器无损解析")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (640, 480));
+        // 核验存在真实绘制内容与不透明背景，非空白缓冲
+        let sample = decoded.get_pixel(320, 240).0;
+        assert_eq!(sample[3], 255);
+        assert!(
+            sample[0] > 0 || sample[1] > 0 || sample[2] > 0,
+            "画布中心不应为全黑空像素: {sample:?}"
+        );
+    }
+
+    #[test]
+    fn render_board_to_png_composites_nodes_in_z_order_and_skips_hidden() {
+        let mut doc = CanvasDoc::default();
+
+        // 故意先插入高 z 绿色矩形，再插入低 z 红色底层矩形，验证渲染严格按 z 升序排序而非插入顺序
+        let mut top_green = CanvasNode::shape(
+            "top-green",
+            DesignShape::Rect,
+            [20, 230, 60, 255],
+            [0, 0, 0, 0],
+            vec2(80.0_f32, 80.0_f32),
+            vec2(160.0_f32, 160.0_f32),
+        )
+        .with_corner_radius(0.0_f32);
+        top_green.z = 20;
+        doc.add_node(top_green);
+
+        let mut base_red = CanvasNode::shape(
+            "base-red",
+            DesignShape::Rect,
+            [235, 30, 40, 255],
+            [0, 0, 0, 0],
+            vec2(0.0_f32, 0.0_f32),
+            vec2(320.0_f32, 320.0_f32),
+        )
+        .with_corner_radius(0.0_f32);
+        base_red.z = 5;
+        doc.add_node(base_red);
+
+        // 更高 z 但不可见的蓝色矩形必须被跳过
+        let mut hidden_blue = CanvasNode::shape(
+            "hidden-blue",
+            DesignShape::Rect,
+            [20, 40, 250, 255],
+            [0, 0, 0, 0],
+            vec2(0.0_f32, 0.0_f32),
+            vec2(320.0_f32, 320.0_f32),
+        )
+        .with_visible(false)
+        .with_corner_radius(0.0_f32);
+        hidden_blue.z = 40;
+        doc.add_node(hidden_blue);
+
+        // 右上角叠加一层 50% 透明度白色块验证透明度混合
+        let mut semi_white = CanvasNode::shape(
+            "semi-white",
+            DesignShape::Rect,
+            [255, 255, 255, 255],
+            [0, 0, 0, 0],
+            vec2(250.0_f32, 10.0_f32),
+            vec2(60.0_f32, 60.0_f32),
+        )
+        .with_opacity(0.5_f32)
+        .with_corner_radius(0.0_f32);
+        semi_white.z = 25;
+        doc.add_node(semi_white);
+
+        let png = render_board_to_png(&doc, 320, 320, &HashMap::new())
+            .expect("多节点合成应成功");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (320, 320));
+
+        // 重叠中心 (160, 160) 应为高 z 绿色（且未被隐藏蓝色盖住）
+        let center = img.get_pixel(160, 160).0;
+        assert!(
+            center[1] > 210 && center[0] < 40 && center[2] < 80,
+            "高 z 绿色应当覆盖低 z 红色且忽略隐藏蓝色，实际像素: {center:?}"
+        );
+
+        // 左上角 (24, 24) 仅低 z 红色覆盖
+        let corner = img.get_pixel(24, 24).0;
+        assert!(
+            corner[0] > 215 && corner[1] < 50 && corner[2] < 60,
+            "仅低 z 区域应为红色，实际像素: {corner:?}"
+        );
+
+        // 半透明白叠在红底上：(235+255)/2 ≈ 245, (30+255)/2 ≈ 142
+        let blended = img.get_pixel(280, 40).0;
+        assert!(
+            blended[0] > 225 && (115..=170).contains(&blended[1]) && (120..=175).contains(&blended[2]),
+            "50% 透明白色叠加红色底像素不符预期: {blended:?}"
+        );
+    }
+
+    #[test]
+    fn render_board_to_png_draws_image_source_cover_bilinear_and_glass_placeholder() {
+        let mut doc = CanvasDoc::default();
+        // 左右并排两张 256×256 图片节点，总包围盒 512×256
+        doc.add_node(
+            CanvasNode::image(
+                "img-bound",
+                "job-42",
+                "asset-hero",
+                vec2(0.0_f32, 0.0_f32),
+                vec2(256.0_f32, 256.0_f32),
+            )
+            .with_corner_radius(12.0_f32),
+        );
+        doc.add_node(
+            CanvasNode::image(
+                "img-missing",
+                "job-99",
+                "asset-missing",
+                vec2(256.0_f32, 0.0_f32),
+                vec2(256.0_f32, 256.0_f32),
+            )
+            .with_label("待补分镜图")
+            .with_corner_radius(12.0_f32),
+        );
+
+        // 构造 128×64（2:1 宽图）：左右 32px 边缘为纯红，中间 64×64 为纯翡翠青 [20, 224, 236, 255]
+        // 等比 cover 进 256×256 正方形节点后，红边应被居中裁掉，节点内部完全为青色
+        let mut src = image::RgbaImage::new(128, 64);
+        for y in 0..64 {
+            for x in 0..128 {
+                let px = if (32..96).contains(&x) {
+                    image::Rgba([20, 224, 236, 255])
+                } else {
+                    image::Rgba([240, 20, 20, 255])
+                };
+                src.put_pixel(x, y, px);
+            }
+        }
+        let mut sources = HashMap::new();
+        sources.insert("job-42:asset-hero".to_owned(), src);
+
+        let png = render_board_to_png(&doc, 512, 256, &sources)
+            .expect("含外部贴图节点的画板应渲染成功");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (512, 256));
+
+        // 左侧图片节点内部左右与中心像素均应命中等比 cover 后的纯青色（而非被拉伸的红边）
+        for (px, py) in [(128, 128), (48, 128), (208, 128)] {
+            let p = img.get_pixel(px, py).0;
+            assert!(
+                p[0] < 45 && p[1] > 205 && p[2] > 215 && p[3] == 255,
+                "贴图节点像素 ({px},{py}) 应命中等比 cover 采样青色，实际: {p:?}"
+            );
+        }
+
+        // 右侧缺失贴图节点应绘制月光玻璃占位卡（不透明，且明显区别于左侧青图）
+        let placeholder_px = img.get_pixel(384, 128).0;
+        assert_eq!(placeholder_px[3], 255);
+        assert!(
+            placeholder_px[2] > placeholder_px[0],
+            "月光玻璃占位卡应偏冷蓝靛月光色系，实际: {placeholder_px:?}"
+        );
+    }
+
+    #[test]
+    fn render_board_to_png_clamps_dimensions_to_safe_bounds() {
+        let doc = CanvasDoc::default();
+
+        // 过小尺寸钳位至 256×256
+        let tiny_png = render_board_to_png_vector(&doc, 32, 64)
+            .expect("极小尺寸请求应自动钳位并成功输出");
+        assert_eq!(&tiny_png[..8], &PNG_MAGIC);
+        let tiny_img = image::load_from_memory(&tiny_png).unwrap().to_rgba8();
+        assert_eq!(tiny_img.dimensions(), (BOARD_RENDER_MIN_EDGE, BOARD_RENDER_MIN_EDGE));
+
+        // 过大尺寸钳位至 2048×2048
+        let huge_png = render_board_to_png_vector(&doc, 4096, 3000)
+            .expect("超大尺寸请求应安全钳位并成功输出");
+        assert_eq!(&huge_png[..8], &PNG_MAGIC);
+        let huge_img = image::load_from_memory(&huge_png).unwrap().to_rgba8();
+        assert_eq!(huge_img.dimensions(), (BOARD_RENDER_MAX_EDGE, BOARD_RENDER_MAX_EDGE));
+
+        // 验证月夜星光渐变底从上到下具有真实明度层次
+        let top_px = tiny_img.get_pixel(128, 4).0;
+        let bot_px = tiny_img.get_pixel(128, 250).0;
+        assert_eq!(top_px[3], 255);
+        assert_eq!(bot_px[3], 255);
+        assert_ne!(top_px, bot_px, "月光背景渐变顶底像素应有层次过渡");
+    }
+
+    #[test]
+    fn render_board_covers_all_elements_and_disk_gallery_helper() {
+        let mut doc = CanvasDoc::default();
+        doc.add_node(CanvasNode::frame(
+            "f-main",
+            "分镜封面",
+            FramePreset::Widescreen16x9,
+            [18, 20, 48, 255],
+            vec2(0.0_f32, 0.0_f32),
+        ));
+        doc.add_node(CanvasNode::shape(
+            "s-ellipse",
+            DesignShape::Circle,
+            [110, 224, 190, 210],
+            [240, 240, 255, 180],
+            vec2(40.0_f32, 40.0_f32),
+            vec2(180.0_f32, 120.0_f32),
+        ));
+        doc.add_node(CanvasNode::shape(
+            "s-divider",
+            DesignShape::Divider,
+            [185, 168, 255, 220],
+            [185, 168, 255, 220],
+            vec2(40.0_f32, 200.0_f32),
+            vec2(360.0_f32, 24.0_f32),
+        ));
+        doc.add_node(CanvasNode::shape(
+            "s-glass",
+            DesignShape::GlassCard,
+            [46, 50, 96, 180],
+            [230, 226, 255, 150],
+            vec2(40.0_f32, 240.0_f32),
+            vec2(360.0_f32, 180.0_f32),
+        ));
+        doc.add_node(
+            CanvasNode::text(
+                "t-title",
+                "MOONLIGHT 01\n月光分镜标题",
+                36.0_f32,
+                [246, 244, 255, 255],
+                vec2(60.0_f32, 260.0_f32),
+                vec2(320.0_f32, 120.0_f32),
+            )
+            .with_text_style(true, true),
+        );
+        doc.add_node(CanvasNode::note(
+            "n-script",
+            "SCENE 01 缓推镜头",
+            [52, 46, 86, 238],
+            vec2(440.0_f32, 240.0_f32),
+            vec2(300.0_f32, 180.0_f32),
+        ));
+        doc.add_node(CanvasNode::sticker(
+            "st-arrow",
+            StickerKind::ArrowRight,
+            [110, 224, 190, 240],
+            vec2(440.0_f32, 80.0_f32),
+            vec2(120.0_f32, 64.0_f32),
+        ));
+        doc.add_node(CanvasNode::sticker(
+            "st-moon",
+            StickerKind::CrescentMoon,
+            [236, 224, 255, 245],
+            vec2(600.0_f32, 80.0_f32),
+            vec2(80.0_f32, 80.0_f32),
+        ));
+        doc.add_node(CanvasNode::image(
+            "img-disk",
+            "job-disk",
+            "asset-gold",
+            vec2(820.0_f32, 80.0_f32),
+            vec2(360.0_f32, 360.0_f32),
+        ));
+
+        // 写入一张临时磁盘图库贴图并验证磁盘便捷封装能自动命中并光栅化
+        let temp_root = std::env::temp_dir().join(format!(
+            "dsh-design-board-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let asset_dir = temp_root.join("assets").join("job-disk");
+        std::fs::create_dir_all(&asset_dir).expect("创建临时测试图库目录应成功");
+        let gold_img = image::RgbaImage::from_pixel(32, 32, image::Rgba([244, 206, 92, 255]));
+        gold_img
+            .save(asset_dir.join("asset-gold.png"))
+            .expect("保存测试贴图应成功");
+
+        let state = DesignBoardState::default();
+        let (title, target_w, target_h) = resolve_board_render_target(&state, &doc);
+        assert_eq!(title, "分镜封面");
+        assert_eq!((target_w, target_h), (1280, 720));
+
+        let png = render_board_to_png_from_gallery_dir(&doc, 640, 360, Some(&temp_root), None)
+            .expect("磁盘图库便捷版本应成功输出 PNG");
+        let _ = std::fs::remove_dir_all(&temp_root);
+
+        assert_eq!(&png[..8], &PNG_MAGIC);
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (640, 360));
+        // 原图位于世界 (820..1180, 80..440)，按 0.5 缩放到 (410..590, 40..220)，中心 (500, 130) 应为金色
+        let gold_px = img.get_pixel(500, 130).0;
+        assert!(
+            gold_px[0] > 225 && gold_px[1] > 185 && gold_px[2] < 120,
+            "磁盘图库贴图像素应命中金色，实际: {gold_px:?}"
+        );
     }
 }

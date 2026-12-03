@@ -1,3 +1,4 @@
+pub mod agent_activity;
 pub mod canvas_state;
 pub mod capability_tables;
 pub mod channel_model_discovery;
@@ -11,6 +12,7 @@ pub mod image_adapters;
 pub mod image_gen_config;
 pub mod import_upload;
 pub mod inspiration;
+pub mod midi_service;
 pub mod prompt_service;
 pub mod ratio_labels;
 pub mod reference_image;
@@ -18,7 +20,9 @@ pub mod redact;
 pub mod retry;
 mod sha256;
 pub mod ssrf_download;
+pub mod storyboard_service;
 pub mod test_route;
+pub mod tts_service;
 pub mod vault;
 pub mod video_adapters;
 pub mod video_hw;
@@ -44,9 +48,7 @@ use studio_api::{
     ModelCapability, OutputFormat, ProfileSummary, ProfileUpsertRequest, PromptCatalogStatus,
     Provider, StudioConfigResponse, StudioOption, StudioProviderProfile,
 };
-use image_gen_config::{
-    ImageChannel, ImageGenConfig, max_reference_images, workspace_image_name, write_workspace_image,
-};
+use image_gen_config::{ImageChannel, ImageGenConfig, max_reference_images};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
@@ -986,6 +988,53 @@ impl StudioCore {
             params![job_id.to_string(), request_id.to_string(), origin, serde_json::to_string(&receipt)?, now],
         )?;
         Ok((receipt, true))
+    }
+
+    /// 将任意合法图像（PNG/JPEG/WebP）以可读中文标题与来源标签直接收录至作品图库。
+    pub fn import_gallery_image(
+        &self,
+        request_id: Uuid,
+        title: &str,
+        source_model: &str,
+        bytes: &[u8],
+    ) -> Result<JobReceipt, CoreError> {
+        let (bytes, media_type, width, height) = validate_provider_image(bytes.to_vec(), None, None)
+            .map_err(|_| CoreError::InvalidProfile("上传的图像格式不受支持或内容已损坏".into()))?;
+        let workspace_config = self.image_gen_config();
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| CoreError::InvalidProfile("job store lock poisoned".into()))?;
+        let job_id = Uuid::new_v4();
+        let artifact =
+            self.write_image_asset(job_id, &bytes, &media_type, width, height, &workspace_config)?;
+        let now = Utc::now().to_rfc3339();
+        let receipt = JobReceipt {
+            request_id,
+            job_id,
+            state: JobState::Succeeded,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            progress_percent: Some(100),
+            error: None,
+            artifacts: vec![artifact],
+        };
+        let payload_json = json!({
+            "prompt": title.trim(),
+            "model": source_model.trim(),
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO jobs(id,request_id,state,payload_json,receipt_json,created_at,updated_at) VALUES(?1,?2,'succeeded',?3,?4,?5,?5)",
+            params![
+                job_id.to_string(),
+                request_id.to_string(),
+                payload_json,
+                serde_json::to_string(&receipt)?,
+                now
+            ],
+        )?;
+        Ok(receipt)
     }
 
     fn enqueue_payload(

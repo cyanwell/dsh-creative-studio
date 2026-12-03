@@ -46,19 +46,23 @@ enum Section {
     Gallery,
     CloudImage,
     Canvas,
+    Storyboard,
     Video,
+    Midi,
     PromptWorkbench,
     ComfyUi,
     Profiles,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Home,
         Self::Gallery,
         Self::CloudImage,
         Self::Canvas,
+        Self::Storyboard,
         Self::Video,
+        Self::Midi,
         Self::PromptWorkbench,
         Self::ComfyUi,
         Self::Profiles,
@@ -71,7 +75,9 @@ impl Section {
             "gallery" | "作品图库" => Some(Self::Gallery),
             "cloud" | "cloud-image" | "云端生图" => Some(Self::CloudImage),
             "canvas" | "design" | "board" | "设计画板" | "可画" => Some(Self::Canvas),
+            "storyboard" | "director" | "分镜" | "导演分镜" => Some(Self::Storyboard),
             "video" | "视频剪辑" | "视频工坊" => Some(Self::Video),
+            "midi" | "music" | "audio" | "编曲" | "编曲工坊" => Some(Self::Midi),
             "prompt" | "prompt-workbench" | "提示词工坊" => Some(Self::PromptWorkbench),
             "comfyui" | "comfy" | "本地丹房" => Some(Self::ComfyUi),
             "profiles" | "channels" | "渠道设置" => Some(Self::Profiles),
@@ -85,7 +91,9 @@ impl Section {
             Self::Gallery => "作品图库",
             Self::CloudImage => "云端生图",
             Self::Canvas => "设计画板",
+            Self::Storyboard => "导演分镜",
             Self::Video => "视频工坊",
+            Self::Midi => "编曲工坊",
             Self::PromptWorkbench => "提示词工坊",
             Self::ComfyUi => "本地丹房",
             Self::Profiles => "渠道设置",
@@ -98,7 +106,9 @@ impl Section {
             Self::Gallery => "3D 星环展厅、检索与收藏",
             Self::CloudImage => "生成图片、参考图编辑与分屏对比",
             Self::Canvas => "可画式无限排版、模板海报与分镜故事板",
-            Self::Video => "多轨剪辑、特效转场、AI 视频与 HTML 代码动画",
+            Self::Storyboard => "剧本智能拆镜、素材绑定与一键装配成片",
+            Self::Video => "多轨剪辑、画中画、配音字幕、AI 视频与 HTML 动画",
+            Self::Midi => "多轨 MIDI 钢琴卷帘、内置合成器与原创配乐直通视频",
             Self::PromptWorkbench => "整理、解析并编译提示词",
             Self::ComfyUi => "检查本地引擎与模型状态",
             Self::Profiles => "渠道地址、模型能力与凭据",
@@ -540,6 +550,40 @@ pub struct StudioApp {
     video_html_job_id: Option<String>,
     video_pending_audio_project: Option<String>,
     video_status_banner: String,
+    /// 原生零依赖实时音频引擎（服务 MIDI 钢琴卷帘与视频工坊有声预览）
+    audio_engine: crate::audio_engine::NativeAudioEngine,
+    /// 月光钢琴卷帘 MIDI 编曲工坊状态与工程视图
+    midi_studio: crate::midi_studio::MidiStudioState,
+    midi_projects: Vec<crate::midi_studio::MidiProjectView>,
+    midi_templates: Vec<crate::midi_studio::MidiTemplateView>,
+    selected_midi_project_id: String,
+    midi_rendering: bool,
+    midi_pending_play: Option<(String, u64, Option<(u64, u64)>)>,
+    midi_cached_audio_fingerprint: Option<String>,
+    midi_status_banner: String,
+    midi_beat_markers_by_video: HashMap<String, Vec<u64>>,
+    /// Wave 2：渠道连通性实时探测结果 (reachable, http_status, latency_ms, detail)
+    channel_test_result: Option<(bool, Option<u16>, u64, String)>,
+    channel_testing: bool,
+    /// Wave 2：3D 展厅聚焦态 2.2x 圆形放大镜开关
+    gallery_3d_magnifier: bool,
+    /// Wave 2：局部涂抹重绘蒙版浮窗状态与底图纹理
+    inpaint_mask: crate::inpaint_mask::InpaintMaskState,
+    inpaint_source_tex: Option<egui::TextureHandle>,
+    inpaint_pending_gallery_key: Option<(String, String)>,
+    /// Wave 2：设计画板「送入视频」异步串联目标视频工程 ID
+    design_board_send_to_video: bool,
+    /// Wave 3：视频工坊 A1 音轨实时有声监听状态与 V2 画中画贴图缓存
+    video_audio_loaded_media_id: Option<String>,
+    video_audio_loading_media_id: Option<String>,
+    video_audio_was_playing: bool,
+    video_srt_export_target: Option<PathBuf>,
+    video_pip_textures: HashMap<String, egui::TextureHandle>,
+    /// Wave 4：导演分镜流水线状态
+    storyboard_studio: crate::storyboard_studio::StoryboardStudioState,
+    /// Wave 4：可折叠右侧「Agent 共创实况舱」抽屉状态与轮询节拍
+    agent_drawer: crate::agent_drawer::AgentDrawerState,
+    agent_activity_last_poll: Instant,
 }
 
 impl StudioApp {
@@ -794,6 +838,37 @@ impl StudioApp {
             video_html_job_id: None,
             video_pending_audio_project: None,
             video_status_banner: String::new(),
+            audio_engine: crate::audio_engine::NativeAudioEngine::new(),
+            midi_studio: crate::midi_studio::MidiStudioState::default(),
+            midi_projects: Vec::new(),
+            midi_templates: crate::midi_studio::fallback_midi_templates(),
+            selected_midi_project_id: String::new(),
+            midi_rendering: false,
+            midi_pending_play: None,
+            midi_cached_audio_fingerprint: None,
+            midi_status_banner: String::new(),
+            midi_beat_markers_by_video: HashMap::new(),
+            channel_test_result: None,
+            channel_testing: false,
+            gallery_3d_magnifier: false,
+            inpaint_mask: crate::inpaint_mask::InpaintMaskState::default(),
+            inpaint_source_tex: None,
+            inpaint_pending_gallery_key: None,
+            design_board_send_to_video: false,
+            video_audio_loaded_media_id: None,
+            video_audio_loading_media_id: None,
+            video_audio_was_playing: false,
+            video_srt_export_target: None,
+            video_pip_textures: HashMap::new(),
+            storyboard_studio: crate::storyboard_studio::StoryboardStudioState::default(),
+            agent_drawer: {
+                let mut d = crate::agent_drawer::AgentDrawerState::default();
+                if std::env::var("CREATIVE_STUDIO_AGENT_DRAWER").is_ok_and(|v| v == "1") {
+                    d.open = true;
+                }
+                d
+            },
+            agent_activity_last_poll: Instant::now() - std::time::Duration::from_secs(10),
         };
         if let Ok(tpl) = std::env::var("CREATIVE_STUDIO_CANVAS_TEMPLATE") {
             let template = match tpl.trim().to_ascii_lowercase().as_str() {
@@ -811,6 +886,8 @@ impl StudioApp {
         app.queue(Section::Video, "html_anim_templates", ApiCall::HtmlAnimTemplates);
         app.queue(Section::Video, "video_hardware", ApiCall::VideoHardware);
         app.queue(Section::Video, "video_presets", ApiCall::VideoPresets);
+        app.queue(Section::Midi, "midi_templates", ApiCall::MidiTemplates);
+        app.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
         app
     }
 
@@ -893,11 +970,19 @@ impl StudioApp {
     /// 直接复用会让图库显示成"首页的副本"，筛选与分页也都不对。
     fn go_to(&mut self, section: Section) {
         let entering_gallery = section == Section::Gallery && self.selected != Section::Gallery;
+        let entering_storyboard = section == Section::Storyboard && self.selected != Section::Storyboard;
         let entering_video = section == Section::Video && self.selected != Section::Video;
+        let entering_midi = section == Section::Midi && self.selected != Section::Midi;
         let entering_canvas = section == Section::Canvas && self.selected != Section::Canvas;
         self.selected = section;
         if entering_gallery && !self.gallery_loading {
             self.queue_gallery_page();
+        }
+        if entering_storyboard {
+            self.queue(Section::Storyboard, "storyboard_list", ApiCall::StoryboardList);
+            if self.gallery_items.is_empty() && !self.gallery_loading {
+                self.queue_gallery_page();
+            }
         }
         if entering_video {
             self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
@@ -905,6 +990,11 @@ impl StudioApp {
             self.queue(Section::Video, "video_hardware", ApiCall::VideoHardware);
             self.queue(Section::Video, "video_presets", ApiCall::VideoPresets);
             self.sync_active_video_preview();
+        }
+        if entering_midi {
+            self.queue(Section::Midi, "midi_templates", ApiCall::MidiTemplates);
+            self.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
+            self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
         }
         if entering_canvas {
             self.canvas_force_pull = false;
@@ -1238,6 +1328,17 @@ impl StudioApp {
         self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
         self.queue(Section::Video, "video_hardware", ApiCall::VideoHardware);
         self.queue(Section::Video, "video_presets", ApiCall::VideoPresets);
+        self.queue(Section::Midi, "midi_templates", ApiCall::MidiTemplates);
+        self.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
+        self.queue(Section::Storyboard, "storyboard_list", ApiCall::StoryboardList);
+        self.queue(
+            self.selected,
+            "agent_activity",
+            ApiCall::AgentActivity {
+                limit: 50,
+                since_seq: None,
+            },
+        );
     }
 
     fn poll_results(&mut self, ctx: &egui::Context) {
@@ -1687,6 +1788,14 @@ impl StudioApp {
                 if let Some(mut asset) = reply.downloaded_asset.take() {
                     let asset_key = format!("{}:{}", asset.job_id, asset.asset_id);
                     let source_path = asset.temp_path.clone();
+                    if self.inpaint_pending_gallery_key.as_ref()
+                        == Some(&(asset.job_id.clone(), asset.asset_id.clone()))
+                    {
+                        self.inpaint_pending_gallery_key = None;
+                        if self.inpaint_mask.open {
+                            self.inpaint_mask.source_path = Some(source_path.clone());
+                        }
+                    }
                     if asset.is_gif && !self.gif_players.contains_key(&asset_key) {
                         if let Some(player) = decode_gif_player(ctx, &asset_key, &source_path) {
                             self.gif_players.insert(asset_key.clone(), player);
@@ -1967,6 +2076,343 @@ impl StudioApp {
                 if label == "video_create" && reply.http_status < 400 {
                     if let Some(id) = api::response_data(&reply).get("id").and_then(Value::as_str) {
                         self.selected_project_id = id.to_owned();
+                    }
+                }
+                if label == "midi_templates" && reply.http_status < 400 {
+                    let parsed = crate::midi_studio::parse_midi_templates_json(&reply.body);
+                    if !parsed.is_empty() {
+                        self.midi_templates = parsed;
+                    }
+                }
+                if label == "midi_projects" && reply.http_status < 400 {
+                    self.midi_projects = crate::midi_studio::parse_midi_projects_json(&reply.body);
+                    if (self.selected_midi_project_id.is_empty()
+                        || !self.midi_projects.iter().any(|p| p.id == self.selected_midi_project_id))
+                        && !self.midi_projects.is_empty()
+                    {
+                        self.selected_midi_project_id = self.midi_projects[0].id.clone();
+                    }
+                }
+                if matches!(
+                    label.as_str(),
+                    "midi_create" | "midi_save" | "midi_edit" | "midi_undo" | "midi_redo" | "midi_import_mid"
+                ) && reply.http_status < 400
+                {
+                    if let Some(proj) = crate::midi_studio::parse_midi_project_json(&reply.body) {
+                        self.selected_midi_project_id = proj.id.clone();
+                        self.midi_cached_audio_fingerprint = None;
+                        if label == "midi_undo" {
+                            self.midi_status_banner = format!("已撤回编曲（剩余可撤回 {} 步）", proj.undo_count);
+                        } else if label == "midi_redo" {
+                            self.midi_status_banner = format!("已恢复编曲（剩余可恢复 {} 步）", proj.redo_count);
+                        } else if label == "midi_import_mid" {
+                            self.midi_status_banner = format!("已导入标准 MIDI 工程「{}」", proj.name);
+                        } else if label == "midi_create" {
+                            self.midi_status_banner = format!("已创建编曲工程「{}」", proj.name);
+                        }
+                        if let Some(existing) = self.midi_projects.iter_mut().find(|p| p.id == proj.id) {
+                            *existing = proj;
+                        } else {
+                            self.midi_projects.insert(0, proj);
+                        }
+                    }
+                }
+                if label == "midi_delete" && reply.http_status < 400 {
+                    self.audio_engine.stop_clip();
+                    self.selected_midi_project_id.clear();
+                    self.midi_cached_audio_fingerprint = None;
+                    self.midi_status_banner = "编曲工程已删除".to_owned();
+                    self.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
+                }
+                if label == "midi_export_mid" && reply.http_status < 400 {
+                    self.midi_status_banner = "已导出标准 .mid 文件".to_owned();
+                }
+                if label == "midi_render_wav" {
+                    self.midi_rendering = false;
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        if let Some(b64) = data.get("wavBase64").and_then(Value::as_str) {
+                            if let Some(wav_bytes) = decode_base64_standard(b64) {
+                                let play_req = self.midi_pending_play.take();
+                                let clip_id = play_req
+                                    .as_ref()
+                                    .map(|(pid, _, _)| format!("midi:{pid}"))
+                                    .unwrap_or_else(|| format!("midi:{}", self.selected_midi_project_id));
+                                match self.audio_engine.load_clip_wav(&clip_id, &wav_bytes) {
+                                    Ok(dur_ms) => {
+                                        if let Some(cur) = self.midi_projects.iter().find(|p| p.id == self.selected_midi_project_id) {
+                                            self.midi_cached_audio_fingerprint = Some(format!("{}:{}", cur.id, cur.updated_at));
+                                        }
+                                        if let Some((_, start_ms, loop_range)) = play_req {
+                                            self.audio_engine.play_clip(&clip_id, start_ms, 0.95, loop_range);
+                                        }
+                                        self.midi_status_banner = format!("立体声合成器渲染就绪（{:.1} 秒）", dur_ms as f32 / 1000.0);
+                                    }
+                                    Err(err) => {
+                                        self.midi_status_banner = format!("音频解码失败：{err}");
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.midi_pending_play = None;
+                        self.midi_status_banner = "MIDI 音频渲染失败，请检查 Core 连接".to_owned();
+                    }
+                }
+                if label == "midi_send_to_video" && reply.http_status < 400 {
+                    let data = api::response_data(&reply);
+                    if let Some(vp) = data.get("videoProject").and_then(crate::video_studio::parse_project_json) {
+                        let vid = vp.id.clone();
+                        let beats: Vec<u64> = data
+                            .get("beatMarkersMs")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                            .unwrap_or_default();
+                        if !beats.is_empty() {
+                            self.midi_beat_markers_by_video.insert(vid.clone(), beats);
+                        }
+                        self.selected_project_id = vid;
+                        if let Some(existing) = self.video_project_views.iter_mut().find(|p| p.id == vp.id) {
+                            *existing = vp;
+                        } else {
+                            self.video_project_views.insert(0, vp);
+                        }
+                    }
+                    self.midi_status_banner = "原创配乐已渲染 WAV 并直通视频工坊 A1 音轨".to_owned();
+                }
+                if label == "profile_test" {
+                    self.channel_testing = false;
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        let reachable = data.get("reachable").and_then(Value::as_bool).unwrap_or(false);
+                        let http_status = data.get("status").and_then(Value::as_u64).map(|v| v as u16);
+                        let latency_ms = data.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+                        let detail = data
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if reachable { "接口响应正常" } else { "连接未通过" })
+                            .to_owned();
+                        self.channel_test_result = Some((reachable, http_status, latency_ms, detail));
+                    } else {
+                        self.channel_test_result = Some((
+                            false,
+                            Some(reply.http_status),
+                            0,
+                            "连通性探测失败，请检查配对码与渠道配置".to_owned(),
+                        ));
+                    }
+                }
+                if label == "gallery_import_png" {
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        let job_id = data.get("jobId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        let asset_id = data.get("assetId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        self.queue_gallery_refresh();
+                        if self.design_board_send_to_video && !job_id.is_empty() && !asset_id.is_empty() {
+                            self.design_board_send_to_video = false;
+                            if self.selected_project_id.is_empty() {
+                                self.queue(
+                                    Section::Video,
+                                    "video_create",
+                                    ApiCall::VideoCreateExt {
+                                        name: "设计画板成片".to_owned(),
+                                        width: 1280,
+                                        height: 720,
+                                        fps: 30,
+                                    },
+                                );
+                                self.design_board.status_note = "已收录图库并新建视频工程，正在切往视频工坊…".to_owned();
+                            } else {
+                                self.queue(
+                                    Section::Video,
+                                    "video_attach_gallery",
+                                    ApiCall::VideoAttachGallery {
+                                        project_id: self.selected_project_id.clone(),
+                                        job_id,
+                                        asset_id,
+                                        duration_ms: 4000,
+                                        ken_burns: "zoom-in".to_owned(),
+                                    },
+                                );
+                                self.video_status_banner = "设计画板画面已送入视频时间线".to_owned();
+                            }
+                            self.go_to(Section::Video);
+                        } else {
+                            self.design_board_send_to_video = false;
+                            self.design_board.status_note = "已成功将设计画板导出并收录进作品图库".to_owned();
+                        }
+                    } else {
+                        self.design_board_send_to_video = false;
+                        self.design_board.status_note = "收录作品图库失败，请检查 Core 连接".to_owned();
+                    }
+                }
+                if label == "storyboard_list" && reply.http_status < 400 {
+                    let data = api::response_data(&reply);
+                    let list_val = data.get("storyboards").unwrap_or(data);
+                    if let Ok(projects) = serde_json::from_value::<Vec<crate::storyboard_studio::StoryboardProject>>(list_val.clone()) {
+                        self.storyboard_studio.sync_projects(projects);
+                    }
+                    self.storyboard_studio.busy = false;
+                }
+                if matches!(label.as_str(), "storyboard_create" | "storyboard_update" | "storyboard_bind") {
+                    self.storyboard_studio.busy = false;
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        if let Ok(proj) = serde_json::from_value::<crate::storyboard_studio::StoryboardProject>(data.clone()) {
+                            self.storyboard_studio.apply_saved(proj);
+                            self.storyboard_studio.status_banner = match label.as_str() {
+                                "storyboard_create" => "已智能拆镜生成分镜脚本".to_owned(),
+                                "storyboard_bind" => "分镜已成功绑定图库素材".to_owned(),
+                                _ => "分镜脚本修改已保存".to_owned(),
+                            };
+                        }
+                    } else {
+                        self.storyboard_studio.status_banner = "分镜操作失败，请检查输入与 Core 状态".to_owned();
+                    }
+                }
+                if label == "storyboard_delete" {
+                    self.storyboard_studio.busy = false;
+                    if reply.http_status < 400 {
+                        self.storyboard_studio.status_banner = "分镜工程已删除".to_owned();
+                        self.queue(Section::Storyboard, "storyboard_list", ApiCall::StoryboardList);
+                    }
+                }
+                if label == "storyboard_assemble" {
+                    self.storyboard_studio.busy = false;
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        if let Some(sb_val) = data.get("storyboard") {
+                            if let Ok(sb) = serde_json::from_value::<crate::storyboard_studio::StoryboardProject>(sb_val.clone()) {
+                                self.storyboard_studio.apply_saved(sb);
+                            }
+                        }
+                        if let Some(vid) = data.get("videoProjectId").and_then(Value::as_str) {
+                            let beats: Vec<u64> = data
+                                .get("beatMarkersMs")
+                                .and_then(Value::as_array)
+                                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                                .unwrap_or_default();
+                            if !beats.is_empty() {
+                                self.midi_beat_markers_by_video.insert(vid.to_owned(), beats);
+                            }
+                            self.selected_project_id = vid.to_owned();
+                            self.video_status_banner = "导演分镜已一键装配完成（含片段、字幕与原创配乐）".to_owned();
+                            self.go_to(Section::Video);
+                        }
+                    } else {
+                        self.storyboard_studio.status_banner = "一键装配失败，请确认图库或视频服务已就绪".to_owned();
+                    }
+                }
+                if label == "agent_activity" && reply.http_status < 400 {
+                    let data = api::response_data(&reply);
+                    let latest_seq = data.get("latestSeq").and_then(Value::as_u64).unwrap_or(self.agent_drawer.latest_seq);
+                    if let Some(arr) = data.get("entries") {
+                        if let Ok(entries) = serde_json::from_value::<Vec<crate::agent_drawer::AgentActivityEntry>>(arr.clone()) {
+                            self.agent_drawer.ingest_entries(latest_seq, entries);
+                        }
+                    }
+                }
+                if label == "agent_activity_clear" && reply.http_status < 400 {
+                    self.agent_drawer.entries.clear();
+                    self.agent_drawer.unread_count = 0;
+                }
+                if label == "video_audio_wav" {
+                    self.video_audio_loading_media_id = None;
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        if let (Some(media_id), Some(b64)) = (
+                            data.get("mediaId").and_then(Value::as_str),
+                            data.get("wavBase64").and_then(Value::as_str),
+                        ) {
+                            if let Some(wav_bytes) = decode_base64_standard(b64) {
+                                let clip_key = format!("video_audio:{media_id}");
+                                if self.audio_engine.load_clip_wav(&clip_key, &wav_bytes).is_ok() {
+                                    self.video_audio_loaded_media_id = Some(media_id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                if label == "video_attach_pip" && reply.http_status < 400 {
+                    if let Some(vp) = crate::video_studio::parse_project_json(api::response_data(&reply)) {
+                        if let Some(existing) = self.video_project_views.iter_mut().find(|p| p.id == vp.id) {
+                            *existing = vp;
+                        }
+                    }
+                    self.video_status_banner = "已挂载 V2 画中画贴纸片段".to_owned();
+                    self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
+                }
+                if label == "video_export_srt" {
+                    let target = self.video_srt_export_target.take();
+                    if reply.http_status < 400 {
+                        let srt = api::response_data(&reply)
+                            .get("srt")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        self.video_studio.srt_draft = srt.clone();
+                        if let Some(path) = target {
+                            match std::fs::write(&path, srt.as_bytes()) {
+                                Ok(_) => {
+                                    self.video_studio.tts_status =
+                                        format!("已导出 SRT 字幕至 {}", path.display());
+                                }
+                                Err(err) => {
+                                    self.video_studio.tts_status = format!("写入 SRT 文件失败：{err}");
+                                }
+                            }
+                        }
+                    } else {
+                        self.video_studio.tts_status = "导出 SRT 字幕失败".to_owned();
+                    }
+                }
+                if label == "video_tts_voices" {
+                    self.video_studio.tts_busy = false;
+                    if reply.http_status < 400 {
+                        let voices_val = api::response_data(&reply)
+                            .get("voices")
+                            .cloned()
+                            .unwrap_or(Value::Array(Vec::new()));
+                        if let Ok(voices) =
+                            serde_json::from_value::<Vec<crate::video_studio::TtsVoiceInfo>>(voices_val)
+                        {
+                            let count = voices.len();
+                            if self.video_studio.tts_voice_id.trim().is_empty() {
+                                if let Some(first) = voices.first() {
+                                    self.video_studio.tts_voice_id = first.id.clone();
+                                }
+                            }
+                            self.video_studio.tts_voices = voices;
+                            self.video_studio.tts_status = format!("已拉取 {count} 个可用音色");
+                        }
+                    } else {
+                        self.video_studio.tts_status = "拉取音色失败，请检查端点地址与密钥".to_owned();
+                    }
+                }
+                if label == "video_tts_voiceover" {
+                    self.video_studio.tts_busy = false;
+                    if reply.http_status < 400 {
+                        let data = api::response_data(&reply);
+                        if let Some(vp) = data.get("project").and_then(crate::video_studio::parse_project_json) {
+                            if let Some(existing) = self.video_project_views.iter_mut().find(|p| p.id == vp.id) {
+                                *existing = vp;
+                            }
+                        }
+                        let dur_s = data.get("durationMs").and_then(Value::as_u64).unwrap_or(0) as f32 / 1000.0;
+                        let subs = data.get("subtitleCount").and_then(Value::as_u64).unwrap_or(0);
+                        self.video_studio.tts_status =
+                            format!("AI 配音已入轨（{dur_s:.1} 秒，自动生成 {subs} 条字幕）");
+                        self.video_status_banner = self.video_studio.tts_status.clone();
+                        self.video_audio_loaded_media_id = None;
+                        self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
+                    } else {
+                        let msg = reply
+                            .body
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("配音合成失败，请检查 TTS 端点与音色参数");
+                        self.video_studio.tts_status = msg.to_owned();
                     }
                 }
                 if reply.http_status >= 400 || tone == ERR {
@@ -2308,6 +2754,8 @@ impl StudioApp {
                         };
                         if ghost(ui, "刷新").clicked() { self.refresh_all(); }
                         ui.add_space(6.0);
+                        crate::agent_drawer::draw_agent_drawer_toggle_pill(ui, &mut self.agent_drawer);
+                        ui.add_space(6.0);
                         let conn_label = if self.show_connection { "收起连接" } else { "连接设置" };
                         if ghost(ui, conn_label).clicked() { self.show_connection = !self.show_connection; }
                         ui.add_space(6.0);
@@ -2536,7 +2984,9 @@ impl StudioApp {
                             Section::Gallery => self.draw_gallery(ui),
                             Section::CloudImage => self.draw_cloud_image(ui),
                             Section::Canvas => self.draw_design_board_page(ui),
+                            Section::Storyboard => self.draw_storyboard(ui),
                             Section::Video => self.draw_video(ui),
+                            Section::Midi => self.draw_midi(ui),
                             Section::PromptWorkbench => self.draw_prompt_workbench(ui),
                             Section::ComfyUi => self.draw_comfy(ui),
                             Section::Profiles => self.draw_profiles(ui),
@@ -3931,15 +4381,60 @@ impl StudioApp {
                 Color32::from_rgba_unmultiplied(4, 5, 18, shadow_alpha),
             )));
 
-            // 优先使用高清预览（聚焦时特别清晰），否则用缩略图
-            let tex_opt = self.gallery_items.get(index).and_then(|e| {
-                if focused {
-                    e.preview.clone().or_else(|| e.texture.clone())
+            // 优先使用 GIF 实时动态帧，其次高清预览（聚焦时特别清晰），否则用缩略图
+            let (tex_opt, is_video_tile, is_gif_tile, gif_key_to_fetch) =
+                if let Some(entry) = self.gallery_items.get(index) {
+                    let key = format!("{}:{}", entry.item.job_id, entry.item.asset_id);
+                    let is_gif = entry.item.media_type.eq_ignore_ascii_case("image/gif");
+                    let is_vid = entry.item.media_type.starts_with("video/");
+                    let gif_tex = if is_gif {
+                        if let Some(player) = self.gif_players.get_mut(&key) {
+                            let now_inst = Instant::now();
+                            if player.playing && !player.frames.is_empty() && now_inst >= player.next_advance {
+                                player.current = (player.current + 1) % player.frames.len();
+                                let delay = player.frames[player.current].1.max(Duration::from_millis(30));
+                                player.next_advance = now_inst + delay;
+                                ui.ctx().request_repaint();
+                            }
+                            player.frames.get(player.current).map(|(t, _)| t.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let need_fetch_gif = is_gif
+                        && gif_tex.is_none()
+                        && (focused || hover_w > 0.35)
+                        && !self.requested_assets.contains(&key);
+                    let tex = gif_tex.or_else(|| {
+                        if focused {
+                            entry.preview.clone().or_else(|| entry.texture.clone())
+                        } else {
+                            entry.texture.clone().or_else(|| entry.preview.clone())
+                        }
+                    });
+                    (
+                        tex,
+                        is_vid,
+                        is_gif,
+                        need_fetch_gif.then(|| (entry.item.job_id.clone(), entry.item.asset_id.clone(), key)),
+                    )
                 } else {
-                    e.texture.clone().or_else(|| e.preview.clone())
-                }
-            });
-            match tex_opt {
+                    (None, false, false, None)
+                };
+            if let Some((jid, aid, key)) = gif_key_to_fetch {
+                self.requested_assets.insert(key);
+                self.queue(
+                    Section::Gallery,
+                    &format!("download:{jid}:{aid}"),
+                    ApiCall::DownloadAsset {
+                        job_id: jid,
+                        asset_id: aid,
+                    },
+                );
+            }
+            match tex_opt.clone() {
                 Some(texture) => {
                     painter.add(egui::Shape::mesh(quad_mesh_tinted(texture.id(), quad, tint)));
                 }
@@ -3950,6 +4445,80 @@ impl StudioApp {
                     )));
                     let c = egui::pos2((quad[0].x + quad[3].x) * 0.5, (quad[0].y + quad[3].y) * 0.5);
                     painter.text(c, egui::Align2::CENTER_CENTER, "星图载入中…", egui::FontId::proportional(11.5), theme::FAINT);
+                }
+            }
+            // 动态媒体角标（视频 / 动图）
+            if is_video_tile || is_gif_tile {
+                let badge_text = if is_video_tile { "▶ 视频" } else { "✦ 动图" };
+                let badge_anchor = quad[3] - egui::vec2(8.0, 8.0);
+                let badge_rect = egui::Rect::from_min_max(
+                    badge_anchor - egui::vec2(52.0, 20.0),
+                    badge_anchor,
+                );
+                painter.rect_filled(
+                    badge_rect,
+                    egui::CornerRadius::same(7),
+                    Color32::from_rgba_unmultiplied(16, 18, 44, 210),
+                );
+                painter.rect_stroke(
+                    badge_rect,
+                    egui::CornerRadius::same(7),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(142, 166, 255, 170),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge_text,
+                    egui::FontId::proportional(10.5),
+                    theme::INK,
+                );
+            }
+            // 聚焦态 2.2x 圆形月光放大镜（开启放大镜开关或按住 Alt 时悬停触发）
+            let magnifier_active = focused
+                && (self.gallery_3d_magnifier || ui.input(|i| i.modifiers.alt));
+            if magnifier_active {
+                if let (Some(texture), Some(pointer)) = (tex_opt.as_ref(), ui.ctx().pointer_hover_pos()) {
+                    let min_x = quad[0].x.min(quad[2].x);
+                    let max_x = quad[1].x.max(quad[3].x);
+                    let min_y = quad[0].y.min(quad[1].y);
+                    let max_y = quad[2].y.max(quad[3].y);
+                    let bounds = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
+                    if bounds.width() > 24.0 && bounds.height() > 24.0 && bounds.contains(pointer) {
+                        let u = ((pointer.x - bounds.left()) / bounds.width()).clamp(0.0, 1.0);
+                        let v = ((pointer.y - bounds.top()) / bounds.height()).clamp(0.0, 1.0);
+                        let lens_r = 78.0_f32;
+                        let zoom_factor = 2.2_f32;
+                        let half_du = (lens_r / (bounds.width() * zoom_factor)).clamp(0.02, 0.45);
+                        let half_dv = (lens_r / (bounds.height() * zoom_factor)).clamp(0.02, 0.45);
+                        let uv_min = egui::pos2((u - half_du).clamp(0.0, 1.0 - 2.0 * half_du), (v - half_dv).clamp(0.0, 1.0 - 2.0 * half_dv));
+                        let uv_max = egui::pos2((uv_min.x + 2.0 * half_du).min(1.0), (uv_min.y + 2.0 * half_dv).min(1.0));
+                        let lens_rect = egui::Rect::from_center_size(pointer, Vec2::splat(lens_r * 2.0));
+                        let uv_rect = egui::Rect::from_min_max(uv_min, uv_max);
+                        painter.circle_filled(
+                            pointer,
+                            lens_r + 5.0,
+                            Color32::from_rgba_unmultiplied(12, 14, 34, 180),
+                        );
+                        painter.image(texture.id(), lens_rect, uv_rect, Color32::WHITE);
+                        painter.rect_stroke(
+                            lens_rect,
+                            egui::CornerRadius::same(12),
+                            Stroke::new(2.0_f32, theme::ACCENT),
+                            egui::StrokeKind::Outside,
+                        );
+                        painter.line_segment(
+                            [pointer - egui::vec2(7.0, 0.0), pointer + egui::vec2(7.0, 0.0)],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 242, 255, 160)),
+                        );
+                        painter.line_segment(
+                            [pointer - egui::vec2(0.0, 7.0), pointer + egui::vec2(0.0, 7.0)],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 242, 255, 160)),
+                        );
+                    }
                 }
             }
 
@@ -4031,6 +4600,17 @@ impl StudioApp {
         if self.gallery_carousel.focus.is_some() {
             if theme::pill_button(&mut hud_ui, "← 返回总览", true, Vec2::new(88.0, 26.0)).clicked() {
                 self.gallery_carousel.blur();
+            }
+            if theme::pill_button(
+                &mut hud_ui,
+                if self.gallery_3d_magnifier { "放大镜 2.2x ✓" } else { "放大镜 2.2x" },
+                self.gallery_3d_magnifier,
+                Vec2::new(98.0, 26.0),
+            )
+            .on_hover_text("开启后悬停聚焦作品可 2.2 倍局部细看（也可随时按住 Alt 临时触发）")
+            .clicked()
+            {
+                self.gallery_3d_magnifier = !self.gallery_3d_magnifier;
             }
         } else if theme::pill_button(
             &mut hud_ui,
@@ -4373,6 +4953,36 @@ impl StudioApp {
                 }
                 if can_edit_ref && ui.button("继续编辑").clicked() {
                     continue_edit = true;
+                }
+                if can_edit_ref && ui.button("局部涂抹重绘").clicked() {
+                    let cached_path = self
+                        .generated_assets
+                        .iter()
+                        .find(|a| a.job_id == item.job_id && a.asset_id == item.asset_id)
+                        .map(|a| a.temp_path.clone());
+                    let (w, h) = texture
+                        .as_ref()
+                        .map(|t| (t.size()[0], t.size()[1]))
+                        .unwrap_or((item.width.unwrap_or(1024) as usize, item.height.unwrap_or(1024) as usize));
+                    let title = item
+                        .prompt
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| truncate_chars(s.trim(), 24))
+                        .unwrap_or_else(|| "作品局部重绘".to_owned());
+                    self.inpaint_source_tex = texture.clone();
+                    self.inpaint_mask.open_for_image(title, cached_path.clone(), w, h);
+                    if cached_path.is_none() {
+                        self.inpaint_pending_gallery_key = Some((item.job_id.clone(), item.asset_id.clone()));
+                        self.queue(
+                            Section::Gallery,
+                            &format!("download:{}:{}", item.job_id, item.asset_id),
+                            ApiCall::DownloadAsset {
+                                job_id: item.job_id.clone(),
+                                asset_id: item.asset_id.clone(),
+                            },
+                        );
+                    }
                 }
                 let fav_label = if item.favorite { "取消收藏" } else { "收藏" };
                 if ui.button(fav_label).clicked() {
@@ -5652,6 +6262,34 @@ impl StudioApp {
             if let Some(index) = remove {
                 self.edit_files.remove(index);
             }
+            if let Some(first_path) = self.edit_files.first().cloned() {
+                ui.add_space(4.0);
+                if ui
+                    .small_button("局部涂抹重绘蒙版")
+                    .on_hover_text("在第一张参考图上用画笔涂抹需要 AI 修改的局部区域")
+                    .clicked()
+                {
+                    if let Ok(bytes) = std::fs::read(&first_path) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                            let color = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                            let tex = ui.ctx().load_texture(
+                                format!("inpaint_src_{}", first_path.display()),
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            let title = first_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("参考图局部重绘")
+                                .to_owned();
+                            self.inpaint_source_tex = Some(tex);
+                            self.inpaint_mask.open_for_image(title, Some(first_path), w, h);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -6597,13 +7235,162 @@ impl StudioApp {
                     }
                     self.mark_canvas_dirty();
                 }
+                crate::design_board::DesignBoardAction::ExportToGallery {
+                    title,
+                    width,
+                    height,
+                } => {
+                    let sources = self.collect_design_board_image_sources();
+                    match crate::design_board::render_board_to_png(&self.canvas_doc, width, height, &sources) {
+                        Ok(png_bytes) => {
+                            self.design_board_send_to_video = false;
+                            self.design_board.status_note =
+                                format!("正在将设计画板（{width}×{height}）收录进作品图库…");
+                            self.queue(
+                                Section::Canvas,
+                                "gallery_import_png",
+                                ApiCall::GalleryImportPng { title, png_bytes },
+                            );
+                        }
+                        Err(err) => {
+                            self.design_board.status_note = format!("渲染画板失败：{err}");
+                        }
+                    }
+                }
+                crate::design_board::DesignBoardAction::SendToVideo {
+                    title,
+                    width,
+                    height,
+                } => {
+                    let sources = self.collect_design_board_image_sources();
+                    match crate::design_board::render_board_to_png(&self.canvas_doc, width, height, &sources) {
+                        Ok(png_bytes) => {
+                            self.design_board_send_to_video = true;
+                            self.design_board.status_note =
+                                format!("正在渲染画板（{width}×{height}）并送入视频工坊…");
+                            self.queue(
+                                Section::Canvas,
+                                "gallery_import_png",
+                                ApiCall::GalleryImportPng { title, png_bytes },
+                            );
+                        }
+                        Err(err) => {
+                            self.design_board.status_note = format!("渲染画板失败：{err}");
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn collect_design_board_image_sources(&self) -> HashMap<String, image::RgbaImage> {
+        let mut sources = HashMap::new();
+        let home_dir = std::env::var("CREATIVE_STUDIO_HOME").ok().map(PathBuf::from);
+        for node in self.canvas_doc.nodes() {
+            if let crate::canvas::DesignElement::Image { job_id, asset_id } = node.element {
+                let key = format!("{job_id}:{asset_id}");
+                if sources.contains_key(&key) {
+                    continue;
+                }
+                if let Some(asset) = self
+                    .generated_assets
+                    .iter()
+                    .find(|a| a.job_id == job_id && a.asset_id == asset_id)
+                {
+                    if let Ok(img) = image::open(&asset.temp_path) {
+                        sources.insert(key, img.to_rgba8());
+                        continue;
+                    }
+                }
+                if let Some(root) = &home_dir {
+                    for ext in ["png", "jpg", "webp"] {
+                        let p = root
+                            .join("assets")
+                            .join(&job_id)
+                            .join(format!("{asset_id}.{ext}"));
+                        if let Ok(img) = image::open(&p) {
+                            sources.insert(key, img.to_rgba8());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        sources
     }
 
     /// 四合一「月下视频工坊」：多轨剪辑台 / AI 视频生成 / HTML 代码动画 / 导出中心。
     fn draw_video(&mut self, ui: &mut egui::Ui) {
         self.sync_active_video_preview();
+        // Wave 3：每帧同步实时立体声 VU 电平表、MIDI 节拍标尺、V2 PIP 贴图与 A1 音轨有声监听
+        let meter = self.audio_engine.meter();
+        self.video_studio.audio_vu_levels = if self.video_studio.audio_muted {
+            (0.0, 0.0)
+        } else {
+            (
+                meter.left_rms.max(meter.left_peak * 0.72).clamp(0.0, 1.0),
+                meter.right_rms.max(meter.right_peak * 0.72).clamp(0.0, 1.0),
+            )
+        };
+        self.video_studio.beat_markers_ms = self
+            .midi_beat_markers_by_video
+            .get(&self.selected_project_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(active_proj) = self
+            .video_project_views
+            .iter()
+            .find(|p| p.id == self.selected_project_id)
+            .or_else(|| self.video_project_views.first())
+            .cloned()
+        {
+            if let Some(first_audio) = active_proj.audio_clips.first() {
+                let mid = first_audio.media_id.clone();
+                let clip_key = format!("video_audio:{mid}");
+                if self.video_audio_loaded_media_id.as_deref() != Some(mid.as_str())
+                    && self.video_audio_loading_media_id.as_deref() != Some(mid.as_str())
+                    && !mid.is_empty()
+                {
+                    self.video_audio_loading_media_id = Some(mid.clone());
+                    self.queue(
+                        Section::Video,
+                        "video_audio_wav",
+                        ApiCall::VideoFetchAudioWav { media_id: mid.clone() },
+                    );
+                }
+                let want_play = self.video_studio.playing
+                    && !self.video_studio.audio_muted
+                    && !first_audio.is_muted();
+                if want_play && !self.video_audio_was_playing && self.audio_engine.has_clip(&clip_key) {
+                    let offset_ms = self.video_studio.playhead_ms.saturating_sub(first_audio.start_ms);
+                    self.audio_engine.play_clip(
+                        &clip_key,
+                        offset_ms,
+                        first_audio.volume.clamp(0.0, 1.5),
+                        None,
+                    );
+                    self.video_audio_was_playing = true;
+                } else if !want_play && self.video_audio_was_playing {
+                    self.audio_engine.stop_clip();
+                    self.video_audio_was_playing = false;
+                }
+            } else if self.video_audio_was_playing {
+                self.audio_engine.stop_clip();
+                self.video_audio_was_playing = false;
+            }
+            for pip in &active_proj.pip_clips {
+                if !self.video_studio.pip_textures.contains_key(&pip.media_id) {
+                    if let Some(tex) = self.video_pip_textures.get(&pip.media_id).cloned().or_else(|| {
+                        self.gallery_items
+                            .iter()
+                            .find(|e| e.item.asset_id == pip.media_id || e.item.job_id == pip.media_id)
+                            .and_then(|e| e.preview.clone().or_else(|| e.texture.clone()))
+                    }) {
+                        self.video_studio.pip_textures.insert(pip.media_id.clone(), tex);
+                    }
+                }
+            }
+        }
         let gallery_items: Vec<crate::video_studio::VideoGalleryItem<'_>> = self
             .gallery_items
             .iter()
@@ -6820,6 +7607,151 @@ impl StudioApp {
                         ApiCall::VideoSetConfig { allow_export: true },
                     );
                 }
+                crate::video_studio::VideoStudioAction::ToggleAudioMute { muted } => {
+                    self.video_studio.audio_muted = muted;
+                    if muted {
+                        self.audio_engine.stop_clip();
+                        self.video_audio_was_playing = false;
+                    }
+                }
+                crate::video_studio::VideoStudioAction::AttachGalleryPip {
+                    project_id,
+                    job_id,
+                    asset_id,
+                    name,
+                    start_ms,
+                    duration_ms,
+                } => {
+                    if let Some(tex) = self
+                        .gallery_items
+                        .iter()
+                        .find(|e| e.item.job_id == job_id && e.item.asset_id == asset_id)
+                        .and_then(|e| e.preview.clone().or_else(|| e.texture.clone()))
+                    {
+                        self.video_pip_textures.insert(asset_id.clone(), tex.clone());
+                        self.video_studio.pip_textures.insert(asset_id.clone(), tex);
+                    }
+                    let payload = serde_json::json!({
+                        "jobId": job_id,
+                        "assetId": asset_id,
+                        "startMs": start_ms,
+                        "endMs": start_ms.saturating_add(duration_ms.max(500)),
+                        "x": 0.68,
+                        "y": 0.08,
+                        "scale": 0.28,
+                        "opacity": 1.0,
+                        "label": name,
+                    });
+                    self.queue(
+                        Section::Video,
+                        "video_attach_pip",
+                        ApiCall::VideoAttachPip { project_id, payload },
+                    );
+                }
+                crate::video_studio::VideoStudioAction::UpdatePip { project_id, pip } => {
+                    if let Ok(pip_val) = serde_json::to_value(&pip) {
+                        self.queue(
+                            Section::Video,
+                            "video_edit",
+                            ApiCall::VideoEditJson {
+                                project_id,
+                                edit: serde_json::json!({
+                                    "operation": "update_pip",
+                                    "pip": pip_val,
+                                }),
+                            },
+                        );
+                    }
+                }
+                crate::video_studio::VideoStudioAction::RemovePip { project_id, pip_id } => {
+                    self.queue(
+                        Section::Video,
+                        "video_edit",
+                        ApiCall::VideoEditJson {
+                            project_id,
+                            edit: serde_json::json!({
+                                "operation": "remove_pip",
+                                "pipId": pip_id,
+                            }),
+                        },
+                    );
+                }
+                crate::video_studio::VideoStudioAction::ImportSrt {
+                    project_id,
+                    srt,
+                    replace,
+                } => {
+                    self.queue(
+                        Section::Video,
+                        "video_edit",
+                        ApiCall::VideoEditJson {
+                            project_id,
+                            edit: serde_json::json!({
+                                "operation": "import_srt",
+                                "srt": srt,
+                                "replace": replace,
+                            }),
+                        },
+                    );
+                    self.video_studio.tts_status = "正在解析并写入 SRT 字幕轨…".to_owned();
+                }
+                crate::video_studio::VideoStudioAction::ExportSrt {
+                    project_id,
+                    target_path,
+                } => {
+                    self.video_srt_export_target = Some(target_path);
+                    self.queue(
+                        Section::Video,
+                        "video_export_srt",
+                        ApiCall::VideoExportSrt { project_id },
+                    );
+                }
+                crate::video_studio::VideoStudioAction::FetchTtsVoices {
+                    provider: _,
+                    base_url,
+                    api_key,
+                } => {
+                    self.video_studio.tts_busy = true;
+                    self.video_studio.tts_status = "正在拉取云端音色列表…".to_owned();
+                    self.queue(
+                        Section::Video,
+                        "video_tts_voices",
+                        ApiCall::VideoTtsVoices { base_url, api_key },
+                    );
+                }
+                crate::video_studio::VideoStudioAction::SynthesizeTtsVoiceover {
+                    project_id,
+                    provider,
+                    base_url,
+                    api_key,
+                    voice_id,
+                    model_id,
+                    script,
+                    speed,
+                    attach_subtitles,
+                    replace_subtitles,
+                } => {
+                    self.video_studio.tts_busy = true;
+                    self.video_studio.tts_status = "正在合成 AI 配音并自动打轴字幕…".to_owned();
+                    let payload = serde_json::json!({
+                        "provider": provider,
+                        "text": script,
+                        "baseUrl": base_url,
+                        "apiKey": api_key,
+                        "voiceId": voice_id,
+                        "modelId": model_id,
+                        "speed": speed,
+                        "startMs": self.video_studio.playhead_ms,
+                        "volume": 1.0,
+                        "attachSubtitles": attach_subtitles,
+                        "replaceSubtitles": replace_subtitles,
+                    });
+                    self.queue(
+                        Section::Video,
+                        "video_tts_voiceover",
+                        ApiCall::VideoTtsVoiceover { project_id, payload },
+                    );
+                }
             }
         }
         // 在预览帧环就绪或非剪辑台页签时再补拉图库缩略图，AI 页优先静图缩略图。
@@ -6838,6 +7770,165 @@ impl StudioApp {
             }
             for idx in order {
                 self.queue_gallery_thumbnail(idx);
+            }
+        }
+    }
+
+    /// 纯 Rust 60fps 月光钢琴卷帘 MIDI 编曲工坊页面。
+    fn draw_midi(&mut self, ui: &mut egui::Ui) {
+        let video_targets: Vec<crate::midi_studio::MidiVideoTarget<'_>> = self
+            .video_project_views
+            .iter()
+            .map(|p| crate::midi_studio::MidiVideoTarget {
+                id: p.id.as_str(),
+                name: p.name.as_str(),
+            })
+            .collect();
+        let meter = self.audio_engine.meter();
+        let is_playing = self.audio_engine.is_clip_playing();
+        let playback_ms = self.audio_engine.clip_position_ms().unwrap_or(0);
+        let ctx = crate::midi_studio::MidiStudioContext {
+            projects: &self.midi_projects,
+            selected_project_id: (!self.selected_midi_project_id.is_empty())
+                .then_some(self.selected_midi_project_id.as_str()),
+            templates: &self.midi_templates,
+            video_targets: &video_targets,
+            is_playing,
+            playback_ms,
+            is_rendering: self.midi_rendering,
+            meter_left: meter.left_rms.max(meter.left_peak * 0.72),
+            meter_right: meter.right_rms.max(meter.right_peak * 0.72),
+            status_banner: (!self.midi_status_banner.is_empty()).then_some(self.midi_status_banner.as_str()),
+        };
+        let actions = crate::midi_studio::draw_midi_studio(ui, &mut self.midi_studio, &ctx);
+        for action in actions {
+            match action {
+                crate::midi_studio::MidiStudioAction::RefreshProjects => {
+                    self.queue(Section::Midi, "midi_templates", ApiCall::MidiTemplates);
+                    self.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
+                    self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
+                }
+                crate::midi_studio::MidiStudioAction::CreateProject { name, bpm, template_id } => {
+                    self.queue(
+                        Section::Midi,
+                        "midi_create",
+                        ApiCall::MidiCreate {
+                            name,
+                            bpm: Some(bpm),
+                            template_id,
+                        },
+                    );
+                }
+                crate::midi_studio::MidiStudioAction::SelectProject { id } => {
+                    if self.selected_midi_project_id != id {
+                        self.audio_engine.stop_clip();
+                        self.selected_midi_project_id = id;
+                    }
+                }
+                crate::midi_studio::MidiStudioAction::DeleteProject { id } => {
+                    self.queue(Section::Midi, "midi_delete", ApiCall::MidiDelete { project_id: id });
+                }
+                crate::midi_studio::MidiStudioAction::SaveProject { project_id, payload } => {
+                    self.midi_cached_audio_fingerprint = None;
+                    self.queue(
+                        Section::Midi,
+                        "midi_save",
+                        ApiCall::MidiSave { project_id, payload },
+                    );
+                }
+                crate::midi_studio::MidiStudioAction::UndoProject { project_id } => {
+                    self.midi_cached_audio_fingerprint = None;
+                    self.queue(Section::Midi, "midi_undo", ApiCall::MidiUndo { project_id });
+                }
+                crate::midi_studio::MidiStudioAction::RedoProject { project_id } => {
+                    self.midi_cached_audio_fingerprint = None;
+                    self.queue(Section::Midi, "midi_redo", ApiCall::MidiRedo { project_id });
+                }
+                crate::midi_studio::MidiStudioAction::PreviewNote {
+                    instrument,
+                    pitch,
+                    velocity,
+                    duration_ms,
+                    pan,
+                } => {
+                    let inst = crate::audio_engine::AudioSynthInstrument::from_slug(&instrument);
+                    self.audio_engine
+                        .trigger_note(inst, pitch, velocity, duration_ms, pan);
+                }
+                crate::midi_studio::MidiStudioAction::RenderAndPlay {
+                    project_id,
+                    start_ms,
+                    loop_range_ms,
+                } => {
+                    let clip_key = format!("midi:{project_id}");
+                    let fingerprint = self
+                        .midi_projects
+                        .iter()
+                        .find(|p| p.id == project_id)
+                        .map(|p| format!("{}:{}", p.id, p.updated_at));
+                    if fingerprint.is_some()
+                        && fingerprint == self.midi_cached_audio_fingerprint
+                        && self.audio_engine.has_clip(&clip_key)
+                    {
+                        self.audio_engine.play_clip(&clip_key, start_ms, 0.95, loop_range_ms);
+                    } else {
+                        self.midi_rendering = true;
+                        self.midi_pending_play = Some((project_id.clone(), start_ms, loop_range_ms));
+                        self.midi_status_banner = "正在合成 48kHz 立体声试听音频…".to_owned();
+                        self.queue(
+                            Section::Midi,
+                            "midi_render_wav",
+                            ApiCall::MidiRenderWavJson { project_id },
+                        );
+                    }
+                }
+                crate::midi_studio::MidiStudioAction::StopPlayback => {
+                    self.audio_engine.stop_clip();
+                    self.midi_pending_play = None;
+                }
+                crate::midi_studio::MidiStudioAction::ExportMid {
+                    project_id,
+                    destination,
+                } => {
+                    self.queue(
+                        Section::Midi,
+                        "midi_export_mid",
+                        ApiCall::MidiExportMid {
+                            project_id,
+                            destination,
+                        },
+                    );
+                }
+                crate::midi_studio::MidiStudioAction::ImportMid { file } => {
+                    let name = file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    self.queue(
+                        Section::Midi,
+                        "midi_import_mid",
+                        ApiCall::MidiImportMid { name, file },
+                    );
+                }
+                crate::midi_studio::MidiStudioAction::SendToVideo {
+                    midi_project_id,
+                    video_project_id,
+                    start_ms,
+                    volume,
+                } => {
+                    self.midi_status_banner = "正在渲染配乐并送入视频工坊 A1 音轨…".to_owned();
+                    self.queue(
+                        Section::Midi,
+                        "midi_send_to_video",
+                        ApiCall::MidiSendToVideo {
+                            project_id: midi_project_id,
+                            video_project_id,
+                            start_ms,
+                            volume,
+                        },
+                    );
+                }
             }
         }
     }
@@ -7478,7 +8569,41 @@ impl StudioApp {
                             self.queue(Section::Profiles, "provider_credential_clear", ApiCall::ClearProfileCredential { id });
                         }
                     }
+                    let can_probe = draft_saved_in_core && !self.channel_testing;
+                    let probe_label = if self.channel_testing { "探测中…" } else { "测试连通" };
+                    if ui
+                        .add_enabled(can_probe, egui::Button::new(probe_label))
+                        .on_hover_text("使用已保存的渠道地址与密钥实时探测上游模型接口，返回状态码与延迟")
+                        .clicked()
+                    {
+                        let id = self.profile_draft.id.trim().to_owned();
+                        if !id.is_empty() {
+                            self.channel_testing = true;
+                            self.channel_test_result = None;
+                            self.queue(
+                                Section::Profiles,
+                                "profile_test",
+                                ApiCall::TestChannel { profile_id: id },
+                            );
+                        }
+                    }
                 });
+                if let Some((reachable, status_code, latency_ms, detail)) = &self.channel_test_result {
+                    ui.add_space(4.0);
+                    let (badge_col, prefix) = if *reachable {
+                        (OK, "✓ 连通正常")
+                    } else {
+                        (ERR, "✗ 连接异常")
+                    };
+                    let status_part = status_code
+                        .map(|c| format!(" · HTTP {c}"))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!("{prefix}{status_part} · {latency_ms} ms · {detail}"))
+                            .size(theme::text::CAPTION)
+                            .color(badge_col),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(configured).color(
                         if self.profile_draft.credential_configured == Some(true) { OK } else { WARN },
@@ -8106,6 +9231,332 @@ impl StudioApp {
                 }
             });
     }
+
+    /// Wave 4：导演分镜流水线页面。
+    fn draw_storyboard(&mut self, ui: &mut egui::Ui) {
+        let choices: Vec<crate::storyboard_studio::StoryboardGalleryChoice<'_>> = self
+            .gallery_items
+            .iter()
+            .map(|entry| crate::storyboard_studio::StoryboardGalleryChoice {
+                job_id: &entry.item.job_id,
+                asset_id: &entry.item.asset_id,
+                label: entry
+                    .item
+                    .prompt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(entry.item.model.as_deref())
+                    .unwrap_or("图库作品"),
+                texture: entry.texture.as_ref(),
+            })
+            .collect();
+        let actions =
+            crate::storyboard_studio::draw_storyboard_studio(ui, &mut self.storyboard_studio, &choices);
+        for action in actions {
+            match action {
+                crate::storyboard_studio::StoryboardAction::RefreshList => {
+                    self.storyboard_studio.busy = true;
+                    self.queue(Section::Storyboard, "storyboard_list", ApiCall::StoryboardList);
+                }
+                crate::storyboard_studio::StoryboardAction::CreateFromScript {
+                    title,
+                    script,
+                    style_preset,
+                    bgm_template_id,
+                    target_shots,
+                    width,
+                    height,
+                    fps,
+                } => {
+                    self.storyboard_studio.busy = true;
+                    self.storyboard_studio.status_banner = "正在智能拆解分镜脚本…".to_owned();
+                    let payload = serde_json::json!({
+                        "title": title,
+                        "script": script,
+                        "stylePreset": style_preset,
+                        "bgmTemplateId": bgm_template_id,
+                        "targetShots": target_shots,
+                        "width": width,
+                        "height": height,
+                        "fps": fps,
+                    });
+                    self.queue(
+                        Section::Storyboard,
+                        "storyboard_create",
+                        ApiCall::StoryboardCreate { payload },
+                    );
+                }
+                crate::storyboard_studio::StoryboardAction::SelectProject { id } => {
+                    self.storyboard_studio.select_local(&id);
+                }
+                crate::storyboard_studio::StoryboardAction::SaveProject { project } => {
+                    self.storyboard_studio.busy = true;
+                    let id = project.id.clone();
+                    let payload = serde_json::json!({
+                        "title": project.title,
+                        "script": project.script,
+                        "stylePreset": project.style_preset,
+                        "bgmTemplateId": project.bgm_template_id,
+                        "shots": project.shots,
+                    });
+                    self.queue(
+                        Section::Storyboard,
+                        "storyboard_update",
+                        ApiCall::StoryboardUpdate { id, payload },
+                    );
+                }
+                crate::storyboard_studio::StoryboardAction::BindShotAsset {
+                    storyboard_id,
+                    shot_id,
+                    job_id,
+                    asset_id,
+                } => {
+                    self.storyboard_studio.busy = true;
+                    self.queue(
+                        Section::Storyboard,
+                        "storyboard_bind",
+                        ApiCall::StoryboardBindShot {
+                            id: storyboard_id,
+                            shot_id,
+                            job_id,
+                            asset_id,
+                        },
+                    );
+                }
+                crate::storyboard_studio::StoryboardAction::AssembleToVideo { storyboard_id } => {
+                    self.storyboard_studio.busy = true;
+                    self.storyboard_studio.status_banner = "正在一键装配多轨视频与原创配乐…".to_owned();
+                    self.queue(
+                        Section::Storyboard,
+                        "storyboard_assemble",
+                        ApiCall::StoryboardAssemble { id: storyboard_id },
+                    );
+                }
+                crate::storyboard_studio::StoryboardAction::DeleteProject { storyboard_id } => {
+                    self.storyboard_studio.busy = true;
+                    self.queue(
+                        Section::Storyboard,
+                        "storyboard_delete",
+                        ApiCall::StoryboardDelete { id: storyboard_id },
+                    );
+                }
+                crate::storyboard_studio::StoryboardAction::OpenLinkedVideo { video_project_id } => {
+                    self.selected_project_id = video_project_id;
+                    self.go_to(Section::Video);
+                }
+                crate::storyboard_studio::StoryboardAction::OpenLinkedMidi { midi_project_id } => {
+                    self.selected_midi_project_id = midi_project_id;
+                    self.go_to(Section::Midi);
+                }
+            }
+        }
+        for idx in 0..self.gallery_items.len().min(12) {
+            self.queue_gallery_thumbnail(idx);
+        }
+    }
+
+    /// Wave 4：可折叠右侧「Agent 共创实况舱」抽屉。
+    fn draw_agent_drawer_panel(&mut self, ctx: &egui::Context) {
+        if !self.agent_drawer.open {
+            return;
+        }
+        let summary = self.build_agent_context_summary();
+        let mut actions = Vec::new();
+        egui::SidePanel::right("agent_live_drawer")
+            .resizable(false)
+            .exact_width(crate::agent_drawer::AGENT_DRAWER_WIDTH)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 14, 40, 214))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(212, 206, 255, 42),
+                    ))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                actions = crate::agent_drawer::draw_agent_drawer(ui, &mut self.agent_drawer, &summary);
+            });
+        for action in actions {
+            match action {
+                crate::agent_drawer::AgentDrawerAction::RefreshNow => {
+                    self.agent_activity_last_poll = Instant::now();
+                    self.queue(
+                        self.selected,
+                        "agent_activity",
+                        ApiCall::AgentActivity {
+                            limit: 50,
+                            since_seq: None,
+                        },
+                    );
+                }
+                crate::agent_drawer::AgentDrawerAction::ClearHistory => {
+                    self.queue(
+                        self.selected,
+                        "agent_activity_clear",
+                        ApiCall::AgentActivityClear,
+                    );
+                }
+                crate::agent_drawer::AgentDrawerAction::JumpToTarget {
+                    target_kind,
+                    target_id,
+                } => match target_kind.to_ascii_lowercase().as_str() {
+                    "gallery" => self.go_to(Section::Gallery),
+                    "canvas" => self.go_to(Section::Canvas),
+                    "video" => {
+                        if let Some(id) = target_id.filter(|s| !s.is_empty()) {
+                            self.selected_project_id = id;
+                        }
+                        self.go_to(Section::Video);
+                    }
+                    "midi" => {
+                        if let Some(id) = target_id.filter(|s| !s.is_empty()) {
+                            self.selected_midi_project_id = id;
+                        }
+                        self.go_to(Section::Midi);
+                    }
+                    "storyboard" => {
+                        if let Some(id) = target_id.filter(|s| !s.is_empty()) {
+                            self.storyboard_studio.select_local(&id);
+                        }
+                        self.go_to(Section::Storyboard);
+                    }
+                    "profile" => self.go_to(Section::Profiles),
+                    _ => {}
+                },
+                crate::agent_drawer::AgentDrawerAction::CopyContextForAgent => {
+                    let md = self.build_agent_context_markdown();
+                    ctx.copy_text(md);
+                    self.agent_drawer.copy_feedback = "已复制结构化上下文，可直接粘贴给 Agent".to_owned();
+                }
+                crate::agent_drawer::AgentDrawerAction::CloseDrawer => {
+                    self.agent_drawer.set_open(false);
+                }
+            }
+        }
+    }
+
+    fn build_agent_context_summary(&self) -> String {
+        let mut lines = vec![format!("当前页面：{}", self.selected.title())];
+        if !self.selected_project_id.is_empty() {
+            let name = self
+                .video_project_views
+                .iter()
+                .find(|p| p.id == self.selected_project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("视频工程");
+            lines.push(format!("视频工程：{name} ({})", truncate_chars(&self.selected_project_id, 12)));
+        }
+        if !self.selected_midi_project_id.is_empty() {
+            let name = self
+                .midi_projects
+                .iter()
+                .find(|p| p.id == self.selected_midi_project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("编曲工程");
+            lines.push(format!("编曲工程：{name} ({})", truncate_chars(&self.selected_midi_project_id, 12)));
+        }
+        if let Some(sb_id) = &self.storyboard_studio.selected_id {
+            lines.push(format!("分镜工程：{}", truncate_chars(sb_id, 14)));
+        }
+        if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+            lines.push(format!(
+                "选中作品：{} · {}",
+                media_type_label(&entry.item.media_type),
+                truncate_chars(&entry.item.asset_id, 10)
+            ));
+        }
+        lines.join("\n")
+    }
+
+    fn build_agent_context_markdown(&self) -> String {
+        let mut out = String::from("## Creative Studio 当前创作上下文\n");
+        out.push_str(&format!("- 活跃工作区：{}\n", self.selected.title()));
+        out.push_str(&format!("- Core 地址：{}\n", self.api_origin));
+        if !self.selected_project_id.is_empty() {
+            out.push_str(&format!("- 当前视频工程 ID：`{}`\n", self.selected_project_id));
+        }
+        if !self.selected_midi_project_id.is_empty() {
+            out.push_str(&format!("- 当前编曲工程 ID：`{}`\n", self.selected_midi_project_id));
+        }
+        if let Some(sb_id) = &self.storyboard_studio.selected_id {
+            out.push_str(&format!("- 当前分镜工程 ID：`{sb_id}`\n"));
+        }
+        if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
+            out.push_str(&format!(
+                "- 当前图库选中：`jobId={}`, `assetId={}`\n",
+                entry.item.job_id, entry.item.asset_id
+            ));
+        }
+        out.push_str("- 可通过 MCP 工具（共 15 项）或 `/api/v1/agent/*` 直接协同创作。");
+        out
+    }
+
+    fn pump_agent_activity_poll(&mut self) {
+        if !self.core_connected || self.agent_drawer.paused {
+            return;
+        }
+        let interval = if self.agent_drawer.open {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(8)
+        };
+        if self.agent_activity_last_poll.elapsed() < interval {
+            return;
+        }
+        self.agent_activity_last_poll = Instant::now();
+        let since_seq = (self.agent_drawer.latest_seq > 0).then_some(self.agent_drawer.latest_seq);
+        self.queue(
+            self.selected,
+            "agent_activity",
+            ApiCall::AgentActivity {
+                limit: 50,
+                since_seq,
+            },
+        );
+    }
+
+    /// Wave 2：局部涂抹重绘蒙版浮窗。
+    fn draw_inpaint_mask_overlay(&mut self, ctx: &egui::Context) {
+        if !self.inpaint_mask.open {
+            return;
+        }
+        if let Some(action) = crate::inpaint_mask::draw_inpaint_modal(
+            ctx,
+            &mut self.inpaint_mask,
+            self.inpaint_source_tex.as_ref(),
+        ) {
+            match action {
+                crate::inpaint_mask::InpaintMaskAction::ApplyMask {
+                    source_path,
+                    mask_png_bytes,
+                    painted_ratio,
+                } => {
+                    let mask_path = std::env::temp_dir()
+                        .join(format!("studio-inpaint-mask-{}.png", uuid::Uuid::new_v4()));
+                    if std::fs::write(&mask_path, &mask_png_bytes).is_ok() {
+                        self.edit_files.clear();
+                        if let Some(src) = source_path {
+                            if src.is_file() {
+                                self.edit_files.push(src);
+                            }
+                        }
+                        self.edit_files.push(mask_path);
+                        self.image_mode = ImageMode::Edit;
+                        self.save_status = format!(
+                            "已生成局部涂抹蒙版（覆盖 {:.1}%），输入修改描述即可发起局部重绘",
+                            painted_ratio * 100.0
+                        );
+                        self.go_to(Section::CloudImage);
+                    }
+                    self.inpaint_mask.open = false;
+                }
+                crate::inpaint_mask::InpaintMaskAction::Close => {
+                    self.inpaint_mask.open = false;
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for StudioApp {
@@ -8166,9 +9617,12 @@ impl eframe::App for StudioApp {
         );
         self.draw_top_bar(ctx);
         self.draw_navigation(ctx);
+        self.draw_agent_drawer_panel(ctx);
         self.draw_content(ctx);
+        self.draw_inpaint_mask_overlay(ctx);
         self.draw_companion_toast(ctx);
         self.draw_delete_confirm(ctx);
+        self.pump_agent_activity_poll();
 
         // 智能帧率调度：动效活跃场景满血 60fps+，静止编辑页面空载降至 4Hz（250ms）省电降热
         let preview_stats = self.video_preview.stats();
@@ -8188,11 +9642,17 @@ impl eframe::App for StudioApp {
         let transition_settling = (target_darkroom - self.darkroom_blend).abs() > 0.005
             || (target_drawer - self.cloud_drawer_anim).abs() > 0.005
             || (target_parallax - self.parallax).length() > 0.01;
+        let audio_meter = self.audio_engine.meter();
+        let audio_active = self.audio_engine.is_clip_playing()
+            || audio_meter.active_voices > 0
+            || audio_meter.left_rms > 0.002
+            || audio_meter.right_rms > 0.002;
         let toast_active = self.companion_toast.is_some()
             || self.video_studio.shortcut_toast.is_some();
 
         if live_scene
             || video_playing
+            || audio_active
             || page_fading
             || nav_moving
             || preview_uploading
@@ -9672,6 +11132,18 @@ fn localized_result_label(key: &str) -> String {
             "video_undo" => "撤回视频编辑",
             "video_redo" => "恢复视频编辑",
             "video_export" => "视频导出",
+            "midi_templates" => "编曲模板",
+            "midi_projects" => "编曲工程",
+            "midi_create" => "新建编曲",
+            "midi_save" => "保存编曲",
+            "midi_edit" => "编曲编辑",
+            "midi_undo" => "撤回编曲",
+            "midi_redo" => "恢复编曲",
+            "midi_delete" => "删除编曲",
+            "midi_render_wav" => "合成音频试听",
+            "midi_send_to_video" => "配乐送入视频",
+            "midi_export_mid" => "导出 MIDI 文件",
+            "midi_import_mid" => "导入 MIDI 文件",
             "gallery_recent" => "最近作品",
             _ => "Core 任务",
         }.to_owned()
@@ -9969,6 +11441,36 @@ fn selected_project_clips(body: &Value, selected: &str) -> Vec<TimelineClip> {
 fn nonempty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// 纯 Rust 零依赖标准 Base64 解码器（供 MIDI WAV 试听等回包解析使用）。
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -10424,6 +11926,37 @@ mod tests {
             video_html_job_id: None,
             video_pending_audio_project: None,
             video_status_banner: String::new(),
+            audio_engine: crate::audio_engine::NativeAudioEngine::new(),
+            midi_studio: crate::midi_studio::MidiStudioState::default(),
+            midi_projects: Vec::new(),
+            midi_templates: Vec::new(),
+            selected_midi_project_id: String::new(),
+            midi_rendering: false,
+            midi_pending_play: None,
+            midi_cached_audio_fingerprint: None,
+            midi_status_banner: String::new(),
+            midi_beat_markers_by_video: HashMap::new(),
+            channel_test_result: None,
+            channel_testing: false,
+            gallery_3d_magnifier: false,
+            inpaint_mask: crate::inpaint_mask::InpaintMaskState::default(),
+            inpaint_source_tex: None,
+            inpaint_pending_gallery_key: None,
+            design_board_send_to_video: false,
+            video_audio_loaded_media_id: None,
+            video_audio_loading_media_id: None,
+            video_audio_was_playing: false,
+            video_srt_export_target: None,
+            video_pip_textures: HashMap::new(),
+            storyboard_studio: crate::storyboard_studio::StoryboardStudioState::default(),
+            agent_drawer: {
+                let mut d = crate::agent_drawer::AgentDrawerState::default();
+                if std::env::var("CREATIVE_STUDIO_AGENT_DRAWER").is_ok_and(|v| v == "1") {
+                    d.open = true;
+                }
+                d
+            },
+            agent_activity_last_poll: Instant::now() - std::time::Duration::from_secs(10),
         };
         (app, work_rx)
     }

@@ -1354,6 +1354,43 @@ pub struct VideoAudioClip {
     pub fade_out_ms: u64,
 }
 
+/// 画中画 / 贴纸轨的关键帧（V2 轨道动画节点）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PipKeyframe {
+    pub time_ms: u64,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+/// 画中画 / 透明贴纸轨道片段（V2 叠加轨）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoPipClip {
+    pub id: String,
+    pub name: String,
+    pub media_id: String,
+    #[serde(default)]
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default = "default_half")]
+    pub x_norm: f32,
+    #[serde(default = "default_half")]
+    pub y_norm: f32,
+    #[serde(default = "default_pip_scale")]
+    pub scale: f32,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub keyframes: Vec<PipKeyframe>,
+}
+
+fn default_pip_scale() -> f32 {
+    0.35
+}
+
 /// 工程画幅与帧率规格（支持 16:9 横屏 / 9:16 竖屏 / 1:1 方形）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

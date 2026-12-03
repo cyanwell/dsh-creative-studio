@@ -1,12 +1,15 @@
 //! 月光液态玻璃风格「四合一月下视频工坊」独立桌面端 UI 模块。
 //!
 //! 集成四大子工作台：
-//! 1. **多轨剪辑台（Timeline）**：素材/图库快导、玄青暗房监视器（实时叠加花字与滤镜氛围）、
-//!    调色/转场/花字检视器、以及可拖拽发光播放头的多轨（V1 / T1 / A1）时间线。
+//! 1. **多轨剪辑台（Timeline）**：素材/图库快导、玄青暗房监视器（实时叠加 V2 画中画/贴纸、花字与滤镜氛围、
+//!    双声道立体声 VU 电平表）、调色/转场/画中画/花字/音轨/配音字幕检视器、以及支持 MIDI 节拍标尺吸附与
+//!    可拖拽发光播放头的多轨（V2 / V1 / T1 / A1）时间线。
 //! 2. **AI 视频生成（AiVideo）**：8 种云端视频生成协议、首尾帧图库绑定、运镜词韵芯片与任务进度。
 //! 3. **HTML 代码动画（HtmlMotion）**：内置 10 套动画模板、等宽代码编辑器与 Chromium+FFmpeg 渲染参数。
 //! 4. **导出与工程中心（ExportHub）**：工程规格总览、本机 FFmpeg 导出开关与 MP4/WebM 合成进度。
 
+use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -404,6 +407,171 @@ pub struct VideoAudioClip {
     pub fade_out_ms: u64,
 }
 
+fn default_pip_scale() -> f32 {
+    0.35
+}
+
+/// 画中画 / 贴纸轨的关键帧（V2 轨道动画节点，与 `studio_api::PipKeyframe` 100% 同构）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PipKeyframe {
+    pub time_ms: u64,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+/// 画中画 / 透明贴纸轨道片段（V2 叠加轨，与 `studio_api::VideoPipClip` 100% 同构）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoPipClip {
+    pub id: String,
+    pub name: String,
+    pub media_id: String,
+    #[serde(default)]
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default = "default_half")]
+    pub x_norm: f32,
+    #[serde(default = "default_half")]
+    pub y_norm: f32,
+    #[serde(default = "default_pip_scale")]
+    pub scale: f32,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub keyframes: Vec<PipKeyframe>,
+}
+
+impl VideoPipClip {
+    pub fn end_ms(&self) -> u64 {
+        self.start_ms.saturating_add(self.duration_ms.max(100))
+    }
+}
+
+/// 按 `time_ms` 升序规范化画中画关键帧，重复时间戳保留最新节点（与后端 `video_service.rs` 完全一致）。
+pub fn normalize_pip_keyframes(keyframes: &mut Vec<PipKeyframe>) {
+    keyframes.sort_by_key(|kf| kf.time_ms);
+    let mut deduped: Vec<PipKeyframe> = Vec::with_capacity(keyframes.len());
+    for kf in keyframes.drain(..) {
+        if let Some(last) = deduped.last_mut() {
+            if last.time_ms == kf.time_ms {
+                *last = kf;
+                continue;
+            }
+        }
+        deduped.push(kf);
+    }
+    *keyframes = deduped;
+}
+
+/// 采样指定时间线毫秒处的 V2 画中画/贴纸变换 `(x_norm, y_norm, scale, opacity)`。
+///
+/// 关键帧 `time_ms` 为相对 `pip.start_ms` 的局部毫秒偏移，分段线性插值逻辑与后端
+/// `crates/studio-core/src/video_service.rs::compile_pip_stage` 保持 100% 数学一致。
+pub fn sample_pip_transform(pip: &VideoPipClip, timeline_ms: u64) -> (f32, f32, f32, f32) {
+    let clamp_tuple = |x: f32, y: f32, s: f32, o: f32| -> (f32, f32, f32, f32) {
+        let sx = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 };
+        let sy = if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.5 };
+        let ss = if s.is_finite() { s.clamp(0.05, 2.0) } else { 0.35 };
+        let so = if o.is_finite() { o.clamp(0.0, 1.0) } else { 1.0 };
+        (sx, sy, ss, so)
+    };
+
+    if pip.keyframes.is_empty() {
+        return clamp_tuple(pip.x_norm, pip.y_norm, pip.scale, pip.opacity);
+    }
+
+    let mut sorted = pip.keyframes.clone();
+    normalize_pip_keyframes(&mut sorted);
+    if sorted.is_empty() {
+        return clamp_tuple(pip.x_norm, pip.y_norm, pip.scale, pip.opacity);
+    }
+
+    let first = &sorted[0];
+    let first_t = pip.start_ms.saturating_add(first.time_ms);
+    if sorted.len() == 1 || timeline_ms <= first_t {
+        return clamp_tuple(first.x_norm, first.y_norm, first.scale, first.opacity);
+    }
+
+    let last = sorted.last().expect("non-empty keyframes");
+    let last_t = pip.start_ms.saturating_add(last.time_ms);
+    if timeline_ms >= last_t {
+        return clamp_tuple(last.x_norm, last.y_norm, last.scale, last.opacity);
+    }
+
+    for pair in sorted.windows(2) {
+        let k0 = &pair[0];
+        let k1 = &pair[1];
+        let t0 = pip.start_ms.saturating_add(k0.time_ms);
+        let t1 = pip.start_ms.saturating_add(k1.time_ms);
+        if timeline_ms >= t0 && timeline_ms < t1 {
+            let dt = (t1.saturating_sub(t0)).max(1) as f64;
+            let frac = ((timeline_ms.saturating_sub(t0)) as f64 / dt).clamp(0.0, 1.0) as f32;
+            let lerp = |a: f32, b: f32| a + (b - a) * frac;
+            return clamp_tuple(
+                lerp(k0.x_norm, k1.x_norm),
+                lerp(k0.y_norm, k1.y_norm),
+                lerp(k0.scale, k1.scale),
+                lerp(k0.opacity, k1.opacity),
+            );
+        }
+    }
+
+    clamp_tuple(last.x_norm, last.y_norm, last.scale, last.opacity)
+}
+
+/// TTS 语音合成服务类型（与 `studio_core::tts_service::TtsProviderKind` 100% 同构）。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsProviderKind {
+    ElevenLabsCompat,
+    OpenAiSpeech,
+    #[default]
+    WindowsSapi,
+}
+
+impl TtsProviderKind {
+    pub const ALL: [Self; 3] = [
+        Self::ElevenLabsCompat,
+        Self::OpenAiSpeech,
+        Self::WindowsSapi,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ElevenLabsCompat => "eleven_labs_compat",
+            Self::OpenAiSpeech => "open_ai_speech",
+            Self::WindowsSapi => "windows_sapi",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ElevenLabsCompat => "ElevenLabs 兼容",
+            Self::OpenAiSpeech => "OpenAI 语音",
+            Self::WindowsSapi => "本机离线语音",
+        }
+    }
+
+    pub const fn is_cloud(self) -> bool {
+        !matches!(self, Self::WindowsSapi)
+    }
+}
+
+/// TTS 可用音色信息（与 `studio_core::tts_service::TtsVoiceInfo` 100% 同构）。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsVoiceInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+}
+
 /// 工程画幅与帧率规格。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -459,19 +627,30 @@ pub enum TimelineInspectorTab {
     #[default]
     Effects,
     Motion,
+    Pip,
     Overlays,
     Audio,
+    VoiceSub,
 }
 
 impl TimelineInspectorTab {
-    pub const ALL: [Self; 4] = [Self::Effects, Self::Motion, Self::Overlays, Self::Audio];
+    pub const ALL: [Self; 6] = [
+        Self::Effects,
+        Self::Motion,
+        Self::Pip,
+        Self::Overlays,
+        Self::Audio,
+        Self::VoiceSub,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Effects => "调色",
             Self::Motion => "转场",
+            Self::Pip => "画中画",
             Self::Overlays => "花字",
             Self::Audio => "音轨",
+            Self::VoiceSub => "配音字幕",
         }
     }
 }
@@ -491,6 +670,7 @@ pub struct VideoProjectView {
     pub undo_count: usize,
     pub redo_count: usize,
     pub clips: Vec<VideoClipView>,
+    pub pip_clips: Vec<VideoPipClip>,
     pub overlays: Vec<OverlayView>,
     pub audio_clips: Vec<AudioClipView>,
 }
@@ -715,7 +895,7 @@ pub struct VideoStudioContext<'a> {
 }
 
 /// 视频工坊向宿主 `app.rs` 回传的全部外部动作。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum VideoStudioAction {
     RefreshProjects,
     CreateProject {
@@ -775,6 +955,220 @@ pub enum VideoStudioAction {
         payload: Value,
     },
     EnableVideoExport,
+    /// 切换桌面音频引擎全局预览静音状态。
+    ToggleAudioMute {
+        muted: bool,
+    },
+    /// 将图库图片/透明贴纸挂载为 V2 画中画轨道片段。
+    AttachGalleryPip {
+        project_id: String,
+        job_id: String,
+        asset_id: String,
+        name: String,
+        start_ms: u64,
+        duration_ms: u64,
+    },
+    /// 更新 V2 画中画片段参数或关键帧集合。
+    UpdatePip {
+        project_id: String,
+        pip: VideoPipClip,
+    },
+    /// 移除指定 V2 画中画片段。
+    RemovePip {
+        project_id: String,
+        pip_id: String,
+    },
+    /// 解析 SRT 字幕并写入 T1 字幕轨。
+    ImportSrt {
+        project_id: String,
+        srt: String,
+        replace: bool,
+    },
+    /// 将当前工程 T1 字幕轨导出为 `.srt` 文件。
+    ExportSrt {
+        project_id: String,
+        target_path: PathBuf,
+    },
+    /// 从云端 TTS 端点拉取可用音色列表（API Key 仅驻留内存、日志脱敏）。
+    FetchTtsVoices {
+        provider: TtsProviderKind,
+        base_url: String,
+        api_key: String,
+    },
+    /// 合成 AI 配音并自动入轨（可选自动打轴生成 T1 字幕）。
+    SynthesizeTtsVoiceover {
+        project_id: String,
+        provider: TtsProviderKind,
+        base_url: Option<String>,
+        api_key: Option<String>,
+        voice_id: Option<String>,
+        model_id: Option<String>,
+        script: String,
+        speed: f32,
+        attach_subtitles: bool,
+        replace_subtitles: bool,
+    },
+}
+
+impl fmt::Debug for VideoStudioAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RefreshProjects => write!(f, "RefreshProjects"),
+            Self::CreateProject { name, width, height, fps } => f
+                .debug_struct("CreateProject")
+                .field("name", name)
+                .field("width", width)
+                .field("height", height)
+                .field("fps", fps)
+                .finish(),
+            Self::SelectProject { id } => f.debug_struct("SelectProject").field("id", id).finish(),
+            Self::DeleteProject { id } => f.debug_struct("DeleteProject").field("id", id).finish(),
+            Self::UploadLocalVideo { project_id, file } => f
+                .debug_struct("UploadLocalVideo")
+                .field("project_id", project_id)
+                .field("file", file)
+                .finish(),
+            Self::UploadLocalAudio { project_id, file } => f
+                .debug_struct("UploadLocalAudio")
+                .field("project_id", project_id)
+                .field("file", file)
+                .finish(),
+            Self::ImportGalleryToProject {
+                project_id,
+                job_id,
+                asset_id,
+                duration_ms,
+                ken_burns,
+            } => f
+                .debug_struct("ImportGalleryToProject")
+                .field("project_id", project_id)
+                .field("job_id", job_id)
+                .field("asset_id", asset_id)
+                .field("duration_ms", duration_ms)
+                .field("ken_burns", ken_burns)
+                .finish(),
+            Self::ApplyEdit { project_id, edit_json } => f
+                .debug_struct("ApplyEdit")
+                .field("project_id", project_id)
+                .field("edit_json", edit_json)
+                .finish(),
+            Self::UndoProject { project_id } => f
+                .debug_struct("UndoProject")
+                .field("project_id", project_id)
+                .finish(),
+            Self::RedoProject { project_id } => f
+                .debug_struct("RedoProject")
+                .field("project_id", project_id)
+                .finish(),
+            Self::RequestFramePreview { project_id, at_ms } => f
+                .debug_struct("RequestFramePreview")
+                .field("project_id", project_id)
+                .field("at_ms", at_ms)
+                .finish(),
+            Self::RequestScrubFrame { project_id, at_ms } => f
+                .debug_struct("RequestScrubFrame")
+                .field("project_id", project_id)
+                .field("at_ms", at_ms)
+                .finish(),
+            Self::ExportProject { project_id, format } => f
+                .debug_struct("ExportProject")
+                .field("project_id", project_id)
+                .field("format", format)
+                .finish(),
+            Self::GenerateAiVideo { payload } => f
+                .debug_struct("GenerateAiVideo")
+                .field("payload", payload)
+                .finish(),
+            Self::LoadHtmlTemplates => write!(f, "LoadHtmlTemplates"),
+            Self::RenderHtmlAnimation { payload } => f
+                .debug_struct("RenderHtmlAnimation")
+                .field("payload", payload)
+                .finish(),
+            Self::EnableVideoExport => write!(f, "EnableVideoExport"),
+            Self::ToggleAudioMute { muted } => f
+                .debug_struct("ToggleAudioMute")
+                .field("muted", muted)
+                .finish(),
+            Self::AttachGalleryPip {
+                project_id,
+                job_id,
+                asset_id,
+                name,
+                start_ms,
+                duration_ms,
+            } => f
+                .debug_struct("AttachGalleryPip")
+                .field("project_id", project_id)
+                .field("job_id", job_id)
+                .field("asset_id", asset_id)
+                .field("name", name)
+                .field("start_ms", start_ms)
+                .field("duration_ms", duration_ms)
+                .finish(),
+            Self::UpdatePip { project_id, pip } => f
+                .debug_struct("UpdatePip")
+                .field("project_id", project_id)
+                .field("pip", pip)
+                .finish(),
+            Self::RemovePip { project_id, pip_id } => f
+                .debug_struct("RemovePip")
+                .field("project_id", project_id)
+                .field("pip_id", pip_id)
+                .finish(),
+            Self::ImportSrt {
+                project_id,
+                srt,
+                replace,
+            } => f
+                .debug_struct("ImportSrt")
+                .field("project_id", project_id)
+                .field("srt_chars", &srt.chars().count())
+                .field("replace", replace)
+                .finish(),
+            Self::ExportSrt {
+                project_id,
+                target_path,
+            } => f
+                .debug_struct("ExportSrt")
+                .field("project_id", project_id)
+                .field("target_path", target_path)
+                .finish(),
+            Self::FetchTtsVoices {
+                provider,
+                base_url,
+                api_key,
+            } => f
+                .debug_struct("FetchTtsVoices")
+                .field("provider", provider)
+                .field("base_url", base_url)
+                .field("api_key", &if api_key.is_empty() { "" } else { "[REDACTED]" })
+                .finish(),
+            Self::SynthesizeTtsVoiceover {
+                project_id,
+                provider,
+                base_url,
+                api_key,
+                voice_id,
+                model_id,
+                script,
+                speed,
+                attach_subtitles,
+                replace_subtitles,
+            } => f
+                .debug_struct("SynthesizeTtsVoiceover")
+                .field("project_id", project_id)
+                .field("provider", provider)
+                .field("base_url", base_url)
+                .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
+                .field("voice_id", voice_id)
+                .field("model_id", model_id)
+                .field("script_chars", &script.chars().count())
+                .field("speed", speed)
+                .field("attach_subtitles", attach_subtitles)
+                .field("replace_subtitles", replace_subtitles)
+                .finish(),
+        }
+    }
 }
 
 /// V1 片段左右边缘拖拽方向。
@@ -810,7 +1204,7 @@ struct OverlayMoveDrag {
 }
 
 /// 视频工坊持久化前端状态。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VideoStudioState {
     pub active_tab: VideoSubTab,
     pub inspector_tab: TimelineInspectorTab,
@@ -825,6 +1219,41 @@ pub struct VideoStudioState {
     pub selected_overlay_id: Option<String>,
     pub selected_audio_id: Option<String>,
     pub notice: String,
+
+    // 实时立体声 VU 电平表 & MIDI 节拍标尺吸附
+    pub audio_vu_levels: (f32, f32),
+    pub audio_muted: bool,
+    pub beat_markers_ms: Vec<u64>,
+    pub beat_snap_enabled: bool,
+
+    // V2 画中画 / 贴纸轨状态与关键帧检视器缓冲
+    pub pip_clips: Vec<VideoPipClip>,
+    pub pip_textures: HashMap<String, egui::TextureHandle>,
+    pub selected_pip_id: Option<String>,
+    pub pip_edit_x: f32,
+    pub pip_edit_y: f32,
+    pub pip_edit_scale: f32,
+    pub pip_edit_opacity: f32,
+    pub pip_edit_start_ms: u64,
+    pub pip_edit_end_ms: u64,
+    pub pip_gallery_selected_idx: usize,
+    synced_pip_id: Option<String>,
+    synced_pip_project_sig: Option<(String, String)>,
+
+    // AI 配音（TTS）与 SRT 字幕表单状态（全部仅驻留内存，绝不硬编码密钥或 URL）
+    pub tts_provider: TtsProviderKind,
+    pub tts_base_url: String,
+    pub tts_api_key: String,
+    pub tts_voice_id: String,
+    pub tts_model_id: String,
+    pub tts_voices: Vec<TtsVoiceInfo>,
+    pub tts_script: String,
+    pub tts_speed: f32,
+    pub tts_attach_subtitles: bool,
+    pub tts_replace_subtitles: bool,
+    pub tts_busy: bool,
+    pub tts_status: String,
+    pub srt_draft: String,
 
     // 新建工程表单
     pub new_project_name: String,
@@ -902,6 +1331,42 @@ pub struct VideoStudioState {
     timeline_scroll_x: f32,
     clip_trim_drag: Option<ClipTrimDrag>,
     overlay_move_drag: Option<OverlayMoveDrag>,
+    last_snapped_beat_ms: Option<u64>,
+}
+
+impl fmt::Debug for VideoStudioState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoStudioState")
+            .field("active_tab", &self.active_tab)
+            .field("inspector_tab", &self.inspector_tab)
+            .field("playhead_ms", &self.playhead_ms)
+            .field("playing", &self.playing)
+            .field("playback_rate", &self.playback_rate)
+            .field("audio_vu_levels", &self.audio_vu_levels)
+            .field("audio_muted", &self.audio_muted)
+            .field("beat_markers_count", &self.beat_markers_ms.len())
+            .field("beat_snap_enabled", &self.beat_snap_enabled)
+            .field("pip_clips_count", &self.pip_clips.len())
+            .field("pip_textures_count", &self.pip_textures.len())
+            .field("selected_pip_id", &self.selected_pip_id)
+            .field("tts_provider", &self.tts_provider)
+            .field("tts_base_url", &self.tts_base_url)
+            .field(
+                "tts_api_key",
+                &if self.tts_api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("tts_voice_id", &self.tts_voice_id)
+            .field("tts_voices_count", &self.tts_voices.len())
+            .field("tts_busy", &self.tts_busy)
+            .field("selected_clip_id", &self.selected_clip_id)
+            .field("selected_overlay_id", &self.selected_overlay_id)
+            .field("selected_audio_id", &self.selected_audio_id)
+            .finish()
+    }
 }
 
 impl Default for VideoStudioState {
@@ -929,6 +1394,38 @@ impl Default for VideoStudioState {
             selected_overlay_id: None,
             selected_audio_id: None,
             notice: String::new(),
+
+            audio_vu_levels: (0.0, 0.0),
+            audio_muted: false,
+            beat_markers_ms: Vec::new(),
+            beat_snap_enabled: true,
+
+            pip_clips: Vec::new(),
+            pip_textures: HashMap::new(),
+            selected_pip_id: None,
+            pip_edit_x: 0.5,
+            pip_edit_y: 0.5,
+            pip_edit_scale: 0.35,
+            pip_edit_opacity: 1.0,
+            pip_edit_start_ms: 0,
+            pip_edit_end_ms: 4000,
+            pip_gallery_selected_idx: 0,
+            synced_pip_id: None,
+            synced_pip_project_sig: None,
+
+            tts_provider: TtsProviderKind::WindowsSapi,
+            tts_base_url: String::new(),
+            tts_api_key: String::new(),
+            tts_voice_id: String::new(),
+            tts_model_id: String::new(),
+            tts_voices: Vec::new(),
+            tts_script: String::new(),
+            tts_speed: 1.0,
+            tts_attach_subtitles: true,
+            tts_replace_subtitles: false,
+            tts_busy: false,
+            tts_status: String::new(),
+            srt_draft: String::new(),
 
             new_project_name: "月下剪辑工程".to_owned(),
             new_project_aspect: 0,
@@ -997,6 +1494,7 @@ impl Default for VideoStudioState {
             timeline_scroll_x: 0.0,
             clip_trim_drag: None,
             overlay_move_drag: None,
+            last_snapped_beat_ms: None,
         }
     }
 }
@@ -1082,9 +1580,15 @@ pub fn compute_v1_layout(clips: &[VideoClipView], fps: u32) -> (Vec<V1ClipSpan>,
     (spans, total_v1_ms)
 }
 
-/// 计算工程时间线总时长（综合 V1 主轨含转场重叠扣除、T1 字幕轨与 A1 音轨的最大终点）。
+/// 计算工程时间线总时长（综合 V1 主轨含转场重叠扣除、V2 画中画轨、T1 字幕轨与 A1 音轨的最大终点）。
 pub fn project_total_duration_ms(project: &VideoProjectView) -> u64 {
     let (_, v1_ms) = compute_v1_layout(&project.clips, project.canvas_fps);
+    let v2_ms: u64 = project
+        .pip_clips
+        .iter()
+        .map(VideoPipClip::end_ms)
+        .max()
+        .unwrap_or(0);
     let t1_ms: u64 = project
         .overlays
         .iter()
@@ -1097,7 +1601,7 @@ pub fn project_total_duration_ms(project: &VideoProjectView) -> u64 {
         .map(|a| a.start_ms.saturating_add(a.duration_ms()))
         .max()
         .unwrap_or(0);
-    v1_ms.max(t1_ms).max(a1_ms)
+    v1_ms.max(v2_ms).max(t1_ms).max(a1_ms)
 }
 
 /// 查找播放头在 V1 主轨命中的片段索引、片段引用以及片段内的源偏移毫秒（与转场重叠布局一致）。
@@ -1283,6 +1787,139 @@ pub fn build_edit_set_canvas_spec(width: u32, height: u32, fps: u32) -> Value {
         "operation": "set_canvas_spec",
         "spec": VideoCanvasSpec { width, height, fps },
     })
+}
+
+/// 构造 `AddPip` 编辑 JSON（严格对齐后端 `VideoEdit::AddPip`）。
+pub fn build_edit_add_pip(pip: &VideoPipClip) -> Value {
+    json!({
+        "operation": "add_pip",
+        "pip": pip,
+    })
+}
+
+/// 构造 `UpdatePip` 编辑 JSON（严格对齐后端 `VideoEdit::UpdatePip`）。
+pub fn build_edit_update_pip(pip: &VideoPipClip) -> Value {
+    json!({
+        "operation": "update_pip",
+        "pip": pip,
+    })
+}
+
+/// 构造 `RemovePip` 编辑 JSON（严格对齐后端 `VideoEdit::RemovePip`）。
+pub fn build_edit_remove_pip(pip_id: &str) -> Value {
+    json!({
+        "operation": "remove_pip",
+        "pipId": pip_id,
+    })
+}
+
+/// 构造 `ImportSrt` 编辑 JSON（严格对齐后端 `VideoEdit::ImportSrt`）。
+pub fn build_edit_import_srt(srt: &str, replace: bool) -> Value {
+    json!({
+        "operation": "import_srt",
+        "srt": srt,
+        "replace": replace,
+    })
+}
+
+/// 构造 TTS 配音合成请求 JSON（严格对齐 `studio_core::tts_service::TtsSynthesizeRequest`）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_tts_synthesize_payload(
+    provider: TtsProviderKind,
+    text: &str,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+    voice_id: Option<&str>,
+    model_id: Option<&str>,
+    speed: f32,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("provider".to_owned(), json!(provider));
+    obj.insert("text".to_owned(), json!(text.trim()));
+    if let Some(url) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("baseUrl".to_owned(), json!(url));
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("apiKey".to_owned(), json!(key));
+    }
+    if let Some(vid) = voice_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("voiceId".to_owned(), json!(vid));
+    }
+    if let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("modelId".to_owned(), json!(mid));
+    }
+    obj.insert("speed".to_owned(), json!(speed.clamp(0.25, 4.0)));
+    Value::Object(obj)
+}
+
+/// 解析 TTS 音色列表 JSON（兼容 `{ data: { voices: [...] } }` / `{ data: [...] }` / `{ voices: [...] }` / 裸数组）。
+pub fn parse_tts_voices_json(body: &Value) -> Vec<TtsVoiceInfo> {
+    let data = body.get("data").unwrap_or(body);
+    let rows = data
+        .as_array()
+        .or_else(|| data.get("voices").and_then(Value::as_array))
+        .or_else(|| body.get("voices").and_then(Value::as_array));
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|v| serde_json::from_value::<TtsVoiceInfo>(v.clone()).ok())
+        .collect()
+}
+
+/// MIDI 节拍吸附默认阈值（毫秒）。
+pub const BEAT_SNAP_THRESHOLD_MS: u64 = 120;
+
+/// 若开启节拍吸附且 `beat_markers_ms` 中存在距 `raw_ms` ≤ `threshold_ms` 的最近节拍点，
+/// 返回 `(吸附后毫秒, Some(命中的节拍毫秒))`；否则原样返回 `(raw_ms, None)`。
+pub fn snap_to_beat_ms(
+    raw_ms: u64,
+    beat_markers_ms: &[u64],
+    enabled: bool,
+    threshold_ms: u64,
+) -> (u64, Option<u64>) {
+    if !enabled || beat_markers_ms.is_empty() {
+        return (raw_ms, None);
+    }
+    let mut best: Option<(u64, u64)> = None; // (dist, beat_ms)
+    for &beat in beat_markers_ms {
+        let dist = raw_ms.abs_diff(beat);
+        if dist <= threshold_ms {
+            match best {
+                Some((best_dist, best_beat)) if dist > best_dist || (dist == best_dist && beat >= best_beat) => {}
+                _ => best = Some((dist, beat)),
+            }
+        }
+    }
+    match best {
+        Some((_, snapped)) => (snapped, Some(snapped)),
+        None => (raw_ms, None),
+    }
+}
+
+/// 实时立体声 VU 电平表视觉分区（低电平翡翠青 / 中电平星光金 / 过载绯红）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VuMeterZone {
+    Safe,
+    Warn,
+    Overload,
+}
+
+/// 将归一化线性峰值（`0.0..=1.0`）映射为平滑显示比例与颜色分区（静音或非有限值归零）。
+pub fn map_vu_level(raw: f32, muted: bool) -> (f32, VuMeterZone) {
+    if muted || !raw.is_finite() || raw <= 0.0 {
+        return (0.0, VuMeterZone::Safe);
+    }
+    let clamped = raw.clamp(0.0, 1.0);
+    let visual = clamped.powf(0.75).clamp(0.0, 1.0);
+    let zone = if clamped >= 0.88 {
+        VuMeterZone::Overload
+    } else if clamped >= 0.65 {
+        VuMeterZone::Warn
+    } else {
+        VuMeterZone::Safe
+    };
+    (visual, zone)
 }
 
 /// 计算单帧或粗调（Shift）步进毫秒数。
@@ -1508,6 +2145,16 @@ pub fn parse_project_json(val: &Value) -> Option<VideoProjectView> {
         .map(|arr| arr.iter().enumerate().map(|(i, c)| parse_clip_json(i, c)).collect())
         .unwrap_or_default();
 
+    let pip_clips = root
+        .get("pipClips")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<VideoPipClip>(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let overlays = root
         .get("overlays")
         .and_then(Value::as_array)
@@ -1533,6 +2180,7 @@ pub fn parse_project_json(val: &Value) -> Option<VideoProjectView> {
         undo_count,
         redo_count,
         clips,
+        pip_clips,
         overlays,
         audio_clips,
     })
@@ -2086,7 +2734,7 @@ pub fn draw_video_studio(
     }
     if state.active_tab == VideoSubTab::Timeline && state.playing {
         if let Some(project) = current_project {
-            let total = project_total_duration_ms(project);
+            let total = effective_project_duration_ms(project, &state.pip_clips);
             if total == 0 {
                 state.playing = false;
                 state.playback_rate = 1.0;
@@ -2307,8 +2955,24 @@ fn draw_timeline_workspace(
     current_project: Option<&VideoProjectView>,
     actions: &mut Vec<VideoStudioAction>,
 ) {
-    // 若当前选中片段/字幕/音频已不在工程中，自动同步修正
+    // 若当前选中片段/画中画/字幕/音频已不在工程中，自动同步修正
     if let Some(project) = current_project {
+        let cur_sig = (project.id.clone(), project.updated_at.clone());
+        let same_project_prev = state
+            .synced_pip_project_sig
+            .as_ref()
+            .is_some_and(|(pid, _)| pid == &project.id);
+        let sig_changed = state.synced_pip_project_sig.as_ref() != Some(&cur_sig);
+        if sig_changed && (!project.pip_clips.is_empty() || same_project_prev) {
+            state.pip_clips = project.pip_clips.clone();
+            state.synced_pip_project_sig = Some(cur_sig);
+            state.synced_pip_id = None;
+        } else if state.synced_pip_project_sig.is_none() && !project.pip_clips.is_empty() {
+            state.pip_clips = project.pip_clips.clone();
+            state.synced_pip_project_sig = Some(cur_sig);
+            state.synced_pip_id = None;
+        }
+
         let valid_clip = state
             .selected_clip_id
             .as_deref()
@@ -2321,6 +2985,20 @@ fn draw_timeline_workspace(
             if state.synced_clip_id.as_deref() != Some(sel_id) {
                 if let Some(clip) = project.clips.iter().find(|c| c.id == sel_id) {
                     sync_inspector_from_clip(state, clip);
+                }
+            }
+        }
+        let valid_pip = state
+            .selected_pip_id
+            .as_deref()
+            .is_some_and(|pid| state.pip_clips.iter().any(|p| p.id == pid));
+        if !valid_pip {
+            state.selected_pip_id = None;
+            state.synced_pip_id = None;
+        } else if let Some(sel_pid) = state.selected_pip_id.clone() {
+            if state.synced_pip_id.as_deref() != Some(sel_pid.as_str()) {
+                if let Some(pip) = state.pip_clips.iter().find(|p| p.id == sel_pid).cloned() {
+                    sync_inspector_from_pip(state, &pip);
                 }
             }
         }
@@ -2348,6 +3026,9 @@ fn draw_timeline_workspace(
     } else {
         state.selected_clip_id = None;
         state.synced_clip_id = None;
+        state.selected_pip_id = None;
+        state.synced_pip_id = None;
+        state.synced_pip_project_sig = None;
         state.selected_overlay_id = None;
         state.selected_audio_id = None;
         state.synced_audio_id = None;
@@ -2357,15 +3038,15 @@ fn draw_timeline_workspace(
     handle_timeline_shortcuts(ui, state, ctx, current_project, actions);
 
     let total_w = ui.available_width();
-    let total_h = ui.available_height().max(540.0);
-    let timeline_h = 238.0_f32;
+    let total_h = ui.available_height().max(560.0);
+    let timeline_h = 262.0_f32;
     let upper_h = (total_h - timeline_h - 10.0).max(292.0);
     let gap = 10.0_f32;
     let left_w = 218.0_f32.min((total_w * 0.22).max(190.0));
     let right_w = 308.0_f32.min((total_w * 0.30).max(252.0));
     let center_w = (total_w - left_w - right_w - gap * 2.0).max(240.0);
 
-    // ── 上半三区：工程与素材库 | 玄青暗房监视器 | 调色/转场/花字检视器 ──
+    // ── 上半三区：工程与素材库 | 玄青暗房监视器 | 调色/转场/画中画/花字/音轨/配音字幕检视器 ──
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
@@ -2396,8 +3077,18 @@ fn draw_timeline_workspace(
 
     ui.add_space(10.0);
 
-    // ── 底部全宽：工业多轨 NLE 时间线（V1 / T1 / A1 + 可拖拽发光播放头） ──
+    // ── 底部全宽：工业多轨 NLE 时间线（V2 / V1 / T1 / A1 + MIDI 节拍标尺 + 可拖拽发光播放头） ──
     draw_nle_multitrack(ui, state, ctx, current_project, timeline_h, actions);
+}
+
+fn sync_inspector_from_pip(state: &mut VideoStudioState, pip: &VideoPipClip) {
+    state.synced_pip_id = Some(pip.id.clone());
+    state.pip_edit_x = pip.x_norm.clamp(0.0, 1.0);
+    state.pip_edit_y = pip.y_norm.clamp(0.0, 1.0);
+    state.pip_edit_scale = pip.scale.clamp(0.05, 2.0);
+    state.pip_edit_opacity = pip.opacity.clamp(0.0, 1.0);
+    state.pip_edit_start_ms = pip.start_ms;
+    state.pip_edit_end_ms = pip.end_ms();
 }
 
 fn sync_inspector_from_clip(state: &mut VideoStudioState, clip: &VideoClipView) {
@@ -2558,15 +3249,30 @@ fn handle_timeline_shortcuts(
         return;
     }
 
-    // Ctrl+B 或 S：在当前播放头切分 V1 片段
+    // Ctrl+B 或 S：在当前播放头切分 V1 片段（若开启节拍吸附且距节拍点 ≤ 120ms 自动吸附切点）
     if (ctrl && !alt && key_b) || (!ctrl && !alt && !shift && key_s) {
-        if let Some((_, clip, src_at)) = clip_at_playhead(project, state.playhead_ms) {
+        let (split_at_tl, snapped_beat) = snap_to_beat_ms(
+            state.playhead_ms,
+            &state.beat_markers_ms,
+            state.beat_snap_enabled,
+            BEAT_SNAP_THRESHOLD_MS,
+        );
+        let split_at_tl = split_at_tl.min(total_ms);
+        if let Some((_, clip, src_at)) = clip_at_playhead(project, split_at_tl) {
             if src_at > clip.in_ms.saturating_add(100) && src_at.saturating_add(100) < clip.out_ms {
+                if snapped_beat.is_some() {
+                    state.playhead_ms = split_at_tl;
+                    state.playhead_frac_ms = split_at_tl as f64;
+                }
                 actions.push(VideoStudioAction::ApplyEdit {
                     project_id: project.id.clone(),
                     edit_json: build_edit_split(&clip.id, src_at.saturating_sub(clip.in_ms)),
                 });
-                let msg = format!("✂ 已在 {} 处切分片段", format_timecode(state.playhead_ms));
+                let msg = if snapped_beat.is_some() {
+                    format!("✂ 已吸附节拍并在 {} 处切分片段", format_timecode(split_at_tl))
+                } else {
+                    format!("✂ 已在 {} 处切分片段", format_timecode(split_at_tl))
+                };
                 state.notice = msg.clone();
                 trigger_shortcut_toast(ui, state, msg);
             } else {
@@ -2701,8 +3407,21 @@ fn handle_timeline_shortcuts(
         return;
     }
 
-    // Delete / Backspace：优先删除当前选中的字幕 / 音频 / 视频片段
+    // Delete / Backspace：优先删除当前选中的画中画 / 字幕 / 音频 / 视频片段
     if key_delete {
+        if let Some(pip_id) = state.selected_pip_id.clone() {
+            if state.pip_clips.iter().any(|p| p.id == pip_id) {
+                actions.push(VideoStudioAction::RemovePip {
+                    project_id: project.id.clone(),
+                    pip_id: pip_id.clone(),
+                });
+                state.selected_pip_id = None;
+                state.synced_pip_id = None;
+                state.notice = "已删除选中画中画贴纸".to_owned();
+                trigger_shortcut_toast(ui, state, "已删除选中画中画贴纸");
+                return;
+            }
+        }
         if let Some(ov_id) = state.selected_overlay_id.clone() {
             if project.overlays.iter().any(|o| o.id == ov_id) {
                 actions.push(VideoStudioAction::ApplyEdit {
@@ -3615,6 +4334,36 @@ fn draw_timeline_monitor(
                     }
                 }
 
+                // 实时叠加当前播放头命中的所有 V2 画中画 / 贴纸（位于 V1 画面与滤镜之上、T1 花字之前）
+                for pip in &state.pip_clips {
+                    let pip_end = pip.end_ms();
+                    if state.playhead_ms >= pip.start_ms && state.playhead_ms <= pip_end {
+                        let is_selected = state.selected_pip_id.as_deref() == Some(pip.id.as_str());
+                        let transform = if is_selected
+                            && state.inspector_tab == TimelineInspectorTab::Pip
+                            && pip.keyframes.is_empty()
+                        {
+                            (
+                                state.pip_edit_x.clamp(0.0, 1.0),
+                                state.pip_edit_y.clamp(0.0, 1.0),
+                                state.pip_edit_scale.clamp(0.05, 2.0),
+                                state.pip_edit_opacity.clamp(0.0, 1.0),
+                            )
+                        } else {
+                            sample_pip_transform(pip, state.playhead_ms)
+                        };
+                        let pip_tex = resolve_pip_texture_handle(state, ctx, pip);
+                        paint_pip_preview(
+                            &clipped,
+                            frame_rect,
+                            pip,
+                            transform,
+                            pip_tex.as_ref(),
+                            is_selected,
+                        );
+                    }
+                }
+
                 // 实时叠加当前播放头命中的所有 T1 字幕花字
                 let scale_factor =
                     (frame_rect.height() / (project.canvas_height.max(1) as f32)).clamp(0.15, 2.0);
@@ -3760,13 +4509,14 @@ fn draw_timeline_monitor(
 
             ui.add_space(6.0);
 
-            // 下方播放走带与画幅控制栏（紧凑单行，确保时间码与画幅快选零重叠）
-            let total_ms = current_project.map_or(0, project_total_duration_ms);
+            // 下方播放走带、画幅快选与实时立体声 VU 电平表控制栏
+            let total_ms = current_project
+                .map_or(0, |p| effective_project_duration_ms(p, &state.pip_clips));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 let has_proj = current_project.is_some();
 
-                if theme::pill_button(ui, "|<", false, vec2(32.0, 25.0))
+                if theme::pill_button(ui, "|<", false, vec2(28.0, 25.0))
                     .on_hover_text("回到首帧 (Home)")
                     .clicked()
                     && has_proj
@@ -3779,7 +4529,7 @@ fn draw_timeline_monitor(
                         maybe_request_scrub_frame(ctx, p, 0, actions);
                     }
                 }
-                if theme::pill_button(ui, "-0.5s", false, vec2(46.0, 25.0))
+                if theme::pill_button(ui, "-0.5s", false, vec2(42.0, 25.0))
                     .on_hover_text("后退 0.5 秒 (J / Shift+←)")
                     .clicked()
                     && has_proj
@@ -3792,7 +4542,7 @@ fn draw_timeline_monitor(
                 }
 
                 let play_lbl = if state.playing { "⏸ 暂停" } else { "▶ 播放" };
-                if theme::pill_button(ui, play_lbl, state.playing, vec2(60.0, 25.0))
+                if theme::pill_button(ui, play_lbl, state.playing, vec2(58.0, 25.0))
                     .on_hover_text("播放 / 暂停 (Space · J/K/L 穿梭变速)")
                     .clicked()
                     && has_proj
@@ -3812,7 +4562,7 @@ fn draw_timeline_monitor(
 
                 if state.playing && (state.playback_rate - 1.0).abs() > 0.05 {
                     let rate_lbl = format!("{:.0}×", state.playback_rate);
-                    if theme::pill_button(ui, &rate_lbl, true, vec2(34.0, 24.0))
+                    if theme::pill_button(ui, &rate_lbl, true, vec2(32.0, 24.0))
                         .on_hover_text("当前穿梭播放倍率（按 L 切换 1×/2×/4×，点击或按 K 复位 1×）")
                         .clicked()
                     {
@@ -3820,7 +4570,7 @@ fn draw_timeline_monitor(
                     }
                 }
 
-                if theme::pill_button(ui, "+0.5s", false, vec2(46.0, 25.0))
+                if theme::pill_button(ui, "+0.5s", false, vec2(42.0, 25.0))
                     .on_hover_text("前进 0.5 秒 (Shift+→)")
                     .clicked()
                     && has_proj
@@ -3832,9 +4582,16 @@ fn draw_timeline_monitor(
                     }
                 }
 
-                // 切刀分割按钮（按播放头在当前命中片段处切开；atMs 为相对 clip.in_ms 的偏移）
+                // 切刀分割按钮（支持开启节拍吸附时 ≤120ms 自动卡点切分）
+                let (split_tl_ms, split_snapped) = snap_to_beat_ms(
+                    state.playhead_ms,
+                    &state.beat_markers_ms,
+                    state.beat_snap_enabled,
+                    BEAT_SNAP_THRESHOLD_MS,
+                );
+                let split_tl_ms = split_tl_ms.min(total_ms);
                 let can_split = current_project.is_some_and(|p| {
-                    clip_at_playhead(p, state.playhead_ms).is_some_and(|(_, clip, src_at)| {
+                    clip_at_playhead(p, split_tl_ms).is_some_and(|(_, clip, src_at)| {
                         src_at > clip.in_ms + 120 && src_at + 120 < clip.out_ms
                     })
                 });
@@ -3847,11 +4604,19 @@ fn draw_timeline_monitor(
                                 .color(if can_split { theme::WARN } else { theme::FAINT }),
                         ),
                     )
-                    .on_hover_text("在当前播放头位置将 V1 片段分割为两段")
+                    .on_hover_text(if split_snapped.is_some() {
+                        "在最近节拍点处将 V1 片段分割为两段（已自动节拍吸附）"
+                    } else {
+                        "在当前播放头位置将 V1 片段分割为两段"
+                    })
                     .clicked()
                 {
                     if let Some(p) = current_project {
-                        if let Some((_, clip, src_at)) = clip_at_playhead(p, state.playhead_ms) {
+                        if let Some((_, clip, src_at)) = clip_at_playhead(p, split_tl_ms) {
+                            if split_snapped.is_some() {
+                                state.playhead_ms = split_tl_ms;
+                                state.playhead_frac_ms = split_tl_ms as f64;
+                            }
                             actions.push(VideoStudioAction::ApplyEdit {
                                 project_id: p.id.clone(),
                                 edit_json: build_edit_split(
@@ -3859,34 +4624,41 @@ fn draw_timeline_monitor(
                                     src_at.saturating_sub(clip.in_ms),
                                 ),
                             });
-                            state.notice =
-                                format!("已在 {} 处切分片段", format_timecode(state.playhead_ms));
+                            state.notice = if split_snapped.is_some() {
+                                format!("已吸附节拍并在 {} 处切分片段", format_timecode(split_tl_ms))
+                            } else {
+                                format!("已在 {} 处切分片段", format_timecode(split_tl_ms))
+                            };
                         }
                     }
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(format!(
                         "{} / {}",
                         format_timecode(state.playhead_ms),
                         format_timecode(total_ms)
                     ))
-                    .size(10.5)
+                    .size(10.0)
                     .monospace()
                     .color(theme::DIM),
                 );
 
-                // 画幅规格快选
-                if let Some(p) = current_project {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 右侧：双声道立体声 VU 电平表 + 静音切换 + 画幅规格快选
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    draw_stereo_vu_meter(ui, state, actions);
+
+                    if let Some(p) = current_project {
                         for (lbl, tip, w, h) in [
                             ("1:1", "1:1 方形画幅 (1024×1024)", 1024u32, 1024u32),
                             ("9:16", "9:16 竖屏画幅 (720×1280)", 720, 1280),
                             ("16:9", "16:9 横屏画幅 (1280×720)", 1280, 720),
                         ] {
                             let is_cur = p.canvas_width == w && p.canvas_height == h;
-                            if theme::pill_button(ui, lbl, is_cur, vec2(44.0, 24.0))
+                            if theme::pill_button(ui, lbl, is_cur, vec2(36.0, 24.0))
                                 .on_hover_text(tip)
                                 .clicked()
                                 && !is_cur
@@ -3898,11 +4670,307 @@ fn draw_timeline_monitor(
                                 state.notice = format!("已切换工程画幅为 {lbl} ({w}×{h})");
                             }
                         }
-                    });
-                }
+                    }
+                });
             });
         });
     theme::refract_after(ui, inner.response.rect);
+}
+
+fn effective_project_duration_ms(project: &VideoProjectView, state_pips: &[VideoPipClip]) -> u64 {
+    let base = project_total_duration_ms(project);
+    let pip_max = state_pips.iter().map(VideoPipClip::end_ms).max().unwrap_or(0);
+    base.max(pip_max)
+}
+
+/// 解析某个 V2 画中画/贴纸片段的 GPU 纹理句柄（优先宿主同步的 `pip_textures`，兜底图库匹配）。
+fn resolve_pip_texture_handle(
+    state: &VideoStudioState,
+    ctx: &VideoStudioContext<'_>,
+    pip: &VideoPipClip,
+) -> Option<egui::TextureHandle> {
+    if !pip.media_id.is_empty() {
+        if let Some(tex) = state.pip_textures.get(&pip.media_id) {
+            return Some(tex.clone());
+        }
+    }
+    if let Some(tex) = state.pip_textures.get(&pip.id) {
+        return Some(tex.clone());
+    }
+    if !pip.media_id.is_empty() {
+        if let Some(tex) = ctx.gallery.iter().find_map(|g| {
+            let matched = g.asset_id == pip.media_id
+                || format!("{}:{}", g.job_id, g.asset_id) == pip.media_id;
+            if matched { g.texture } else { None }
+        }) {
+            return Some(tex.clone());
+        }
+    }
+    None
+}
+
+/// 在玄青暗房监视器上 60fps 实时叠加绘制单个 V2 画中画 / 透明贴纸。
+fn paint_pip_preview(
+    painter: &egui::Painter,
+    frame_rect: Rect,
+    pip: &VideoPipClip,
+    transform: (f32, f32, f32, f32),
+    texture: Option<&egui::TextureHandle>,
+    selected: bool,
+) {
+    let (x_norm, y_norm, scale, opacity) = transform;
+    if opacity <= 0.005 {
+        return;
+    }
+
+    let pip_w = (frame_rect.width() * scale.clamp(0.05, 2.0)).max(18.0);
+    let pip_h = if let Some(tex) = texture {
+        let sz = tex.size_vec2();
+        let aspect = (sz.x / sz.y.max(1.0)).clamp(0.15, 6.0);
+        (pip_w / aspect).max(18.0)
+    } else {
+        (pip_w * 0.66).max(32.0)
+    };
+    let center = pos2(
+        frame_rect.left() + frame_rect.width() * x_norm.clamp(0.0, 1.0),
+        frame_rect.top() + frame_rect.height() * y_norm.clamp(0.0, 1.0),
+    );
+    let pip_rect = Rect::from_center_size(center, vec2(pip_w, pip_h));
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    if let Some(tex) = texture {
+        painter.image(
+            tex.id(),
+            pip_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+        );
+    } else {
+        // 精致半透明月光液态玻璃占位卡片（支持透明渐变与标题）
+        let fill_a = ((opacity * 176.0).round() as u8).max(24);
+        let border_a = ((opacity * 192.0).round() as u8).max(36);
+        let text_a = ((opacity * 245.0).round() as u8).max(40);
+        painter.rect_filled(
+            pip_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(46, 36, 92, fill_a),
+        );
+        painter.rect_stroke(
+            pip_rect,
+            CornerRadius::same(10),
+            Stroke::new(
+                1.1_f32,
+                Color32::from_rgba_unmultiplied(206, 188, 255, border_a),
+            ),
+            StrokeKind::Inside,
+        );
+        if pip_rect.width() > 24.0 {
+            painter.line_segment(
+                [
+                    pos2(pip_rect.left() + 8.0, pip_rect.top() + 1.5),
+                    pos2(pip_rect.right() - 8.0, pip_rect.top() + 1.5),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (opacity * 120.0) as u8),
+                ),
+            );
+        }
+        let cp = painter.with_clip_rect(pip_rect.shrink(4.0));
+        if pip_rect.height() >= 48.0 {
+            theme::sparkle(
+                &cp,
+                pip_rect.center() - vec2(0.0, 10.0),
+                5.5,
+                Color32::from_rgba_unmultiplied(185, 164, 245, text_a),
+            );
+            cp.text(
+                pip_rect.center() + vec2(0.0, 8.0),
+                egui::Align2::CENTER_CENTER,
+                truncate_chars(&pip.name, 12),
+                FontId::proportional(10.5),
+                Color32::from_rgba_unmultiplied(244, 242, 255, text_a),
+            );
+        } else {
+            cp.text(
+                pip_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                truncate_chars(&pip.name, 10),
+                FontId::proportional(9.5),
+                Color32::from_rgba_unmultiplied(244, 242, 255, text_a),
+            );
+        }
+    }
+
+    // 选中态描亮边框、发光光晕与四角控制锚点
+    if selected {
+        painter.rect_stroke(
+            pip_rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(185, 164, 245, 92)),
+            StrokeKind::Outside,
+        );
+        painter.rect_stroke(
+            pip_rect,
+            CornerRadius::same(7),
+            Stroke::new(1.6_f32, Color32::from_rgb(238, 228, 255)),
+            StrokeKind::Inside,
+        );
+        for corner in [
+            pip_rect.left_top(),
+            pip_rect.right_top(),
+            pip_rect.left_bottom(),
+            pip_rect.right_bottom(),
+        ] {
+            let dot = Rect::from_center_size(corner, vec2(6.0, 6.0));
+            painter.rect_filled(dot, CornerRadius::same(2), theme::LAVENDER);
+            painter.rect_stroke(
+                dot,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::WHITE),
+                StrokeKind::Inside,
+            );
+        }
+        let tag_txt = format!("V2 · {}", truncate_chars(&pip.name, 10));
+        let tag_g = painter.layout_no_wrap(tag_txt, FontId::proportional(9.0), theme::INK);
+        let tag_r = Rect::from_min_size(
+            pos2(pip_rect.left(), (pip_rect.top() - 18.0).max(frame_rect.top() + 2.0)),
+            vec2((tag_g.size().x + 10.0).min(frame_rect.width() - 8.0), 15.0),
+        );
+        painter.rect_filled(
+            tag_r,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(44, 30, 86, 224),
+        );
+        painter.rect_stroke(
+            tag_r,
+            CornerRadius::same(4),
+            Stroke::new(0.8_f32, theme::LAVENDER),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(tag_r.left() + 5.0, tag_r.center().y - tag_g.size().y * 0.5),
+            tag_g,
+            theme::INK,
+        );
+    }
+}
+
+/// 监视器控制栏右侧：双声道立体声 VU 电平表（L/R 圆角发光条）+ 静音切换按钮。
+fn draw_stereo_vu_meter(
+    ui: &mut egui::Ui,
+    state: &mut VideoStudioState,
+    actions: &mut Vec<VideoStudioAction>,
+) {
+    // 静音切换按钮（右对齐布局下先绘制最右侧的 VU 表，再绘制紧邻的静音按钮）
+    let (vu_rect, vu_resp) = ui.allocate_exact_size(vec2(82.0, 24.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        vu_rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(14, 16, 36, 224),
+    );
+    let border_col = if state.audio_muted {
+        Color32::from_rgba_unmultiplied(255, 140, 160, 118)
+    } else {
+        theme::EDGE
+    };
+    painter.rect_stroke(
+        vu_rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    let (lv, l_zone) = map_vu_level(state.audio_vu_levels.0, state.audio_muted);
+    let (rv, r_zone) = map_vu_level(state.audio_vu_levels.1, state.audio_muted);
+
+    let bar_left = vu_rect.left() + 14.0;
+    let bar_w = (vu_rect.right() - 5.0 - bar_left).max(16.0);
+    for (row_idx, (ch_lbl, ratio, zone)) in [("L", lv, l_zone), ("R", rv, r_zone)].into_iter().enumerate() {
+        let cy = vu_rect.top() + 7.5 + (row_idx as f32) * 9.0;
+        painter.text(
+            pos2(vu_rect.left() + 7.0, cy),
+            egui::Align2::CENTER_CENTER,
+            ch_lbl,
+            FontId::monospace(8.5),
+            if state.audio_muted { theme::FAINT } else { theme::DIM },
+        );
+        let track_r = Rect::from_min_size(pos2(bar_left, cy - 2.4), vec2(bar_w, 4.8));
+        painter.rect_filled(
+            track_r,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(30, 34, 62, 210),
+        );
+        if ratio > 0.005 {
+            // 三段彩色渐变电平条：低电平翡翠青(0..0.65)、中电平星光金(0.65..0.88)、过载绯红(0.88..1.0)
+            let segs = [
+                (0.0_f32, 0.65_f32, theme::OK),
+                (0.65_f32, 0.88_f32, theme::WARN),
+                (0.88_f32, 1.0_f32, theme::ERR),
+            ];
+            for (s0, s1, col) in segs {
+                if ratio <= s0 {
+                    break;
+                }
+                let seg_end = ratio.min(s1);
+                let x0 = track_r.left() + bar_w * s0;
+                let x1 = track_r.left() + bar_w * seg_end;
+                if x1 > x0 + 0.5 {
+                    let sr = Rect::from_min_max(pos2(x0, track_r.top()), pos2(x1, track_r.bottom()));
+                    painter.rect_filled(sr, CornerRadius::same(2), col);
+                }
+            }
+            let glow_col = match zone {
+                VuMeterZone::Safe => Color32::from_rgba_unmultiplied(110, 224, 190, 56),
+                VuMeterZone::Warn => Color32::from_rgba_unmultiplied(240, 200, 120, 68),
+                VuMeterZone::Overload => Color32::from_rgba_unmultiplied(255, 140, 160, 88),
+            };
+            let full_r = Rect::from_min_size(
+                track_r.min,
+                vec2((bar_w * ratio).max(2.0), track_r.height()),
+            );
+            painter.rect_filled(full_r.expand(1.2), CornerRadius::same(3), glow_col);
+        }
+    }
+
+    let vu_tip = if state.audio_muted {
+        "立体声实时电平表（已静音）".to_owned()
+    } else {
+        format!(
+            "立体声实时电平 · 左声道 {:.0}% · 右声道 {:.0}%",
+            state.audio_vu_levels.0.clamp(0.0, 1.0) * 100.0,
+            state.audio_vu_levels.1.clamp(0.0, 1.0) * 100.0
+        )
+    };
+    vu_resp.on_hover_text(vu_tip);
+
+    let mute_lbl = if state.audio_muted { "已静音" } else { "静音" };
+    if glass_tool_button(
+        ui,
+        mute_lbl,
+        true,
+        state.audio_muted,
+        Some(if state.audio_muted { theme::ERR } else { theme::OK }),
+        44.0,
+    )
+    .on_hover_text(if state.audio_muted {
+        "点击恢复实时监听音频输出"
+    } else {
+        "点击静音实时监听音频输出"
+    })
+    .clicked()
+    {
+        state.audio_muted = !state.audio_muted;
+        actions.push(VideoStudioAction::ToggleAudioMute {
+            muted: state.audio_muted,
+        });
+        state.notice = if state.audio_muted {
+            "已静音监视器实时音频输出".to_owned()
+        } else {
+            "已恢复监视器实时音频输出".to_owned()
+        };
+    }
 }
 
 fn build_monitor_perf_badge_text(ctx: &VideoStudioContext<'_>, has_clips: bool) -> String {
@@ -4131,26 +5199,29 @@ fn draw_timeline_inspector(
 
             ui.add_space(6.0);
 
-            // 4 枚检视器页签胶囊（调色 / 转场 / 花字 / 音轨）
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let tab_w = ((ui.available_width() - 12.0) / 4.0).max(56.0);
-                for tab in TimelineInspectorTab::ALL {
-                    if theme::pill_button(
-                        ui,
-                        tab.label(),
-                        state.inspector_tab == tab,
-                        vec2(tab_w, 26.0),
-                    )
-                    .clicked()
-                    {
-                        state.inspector_tab = tab;
+            // 6 枚检视器页签胶囊（3×2 月光玻璃网格：调色 / 转场 / 画中画 / 花字 / 音轨 / 配音字幕）
+            let tab_w = ((ui.available_width() - 8.0) / 3.0).max(74.0);
+            for row in TimelineInspectorTab::ALL.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for &tab in row {
+                        if theme::pill_button(
+                            ui,
+                            tab.label(),
+                            state.inspector_tab == tab,
+                            vec2(tab_w, 24.0),
+                        )
+                        .clicked()
+                        {
+                            state.inspector_tab = tab;
+                        }
                     }
-                }
-            });
+                });
+                ui.add_space(4.0);
+            }
 
-            ui.add_space(8.0);
-            let scroll_h = (height - 104.0).max(132.0);
+            ui.add_space(4.0);
+            let scroll_h = (height - 134.0).max(120.0);
             egui::ScrollArea::vertical()
                 .id_salt("video_inspector_scroll")
                 .max_height(scroll_h)
@@ -4183,11 +5254,17 @@ fn draw_timeline_inspector(
                         TimelineInspectorTab::Motion => {
                             draw_inspector_motion(ui, state, project, selected_clip, actions);
                         }
+                        TimelineInspectorTab::Pip => {
+                            draw_inspector_pip(ui, state, ctx, project, actions);
+                        }
                         TimelineInspectorTab::Overlays => {
                             draw_inspector_overlays(ui, state, project, actions);
                         }
                         TimelineInspectorTab::Audio => {
                             draw_inspector_audio(ui, state, project, actions);
+                        }
+                        TimelineInspectorTab::VoiceSub => {
+                            draw_inspector_voice_sub(ui, state, project, actions);
                         }
                     }
                 });
@@ -5066,6 +6143,851 @@ fn draw_inspector_audio(
     }
 }
 
+/// 检视器「画中画」页签：图库快挂 V2 贴纸、空间/透明度参数调节与关键帧动画编辑。
+fn draw_inspector_pip(
+    ui: &mut egui::Ui,
+    state: &mut VideoStudioState,
+    ctx: &VideoStudioContext<'_>,
+    project: &VideoProjectView,
+    actions: &mut Vec<VideoStudioAction>,
+) {
+    ui.label(
+        RichText::new("从图库挂载画中画 / 透明贴纸")
+            .size(10.5)
+            .strong()
+            .color(theme::LAVENDER),
+    );
+    ui.add_space(4.0);
+
+    let gallery_images: Vec<&VideoGalleryItem<'_>> = ctx
+        .gallery
+        .iter()
+        .filter(|g| !g.media_type.starts_with("video/"))
+        .collect();
+
+    if gallery_images.is_empty() {
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("图库暂无可用图片，生成图片或透明贴纸后可在此一键挂入 V2 轨道。")
+                        .size(10.0)
+                        .color(theme::FAINT),
+                );
+            });
+    } else {
+        if state.pip_gallery_selected_idx >= gallery_images.len() {
+            state.pip_gallery_selected_idx = 0;
+        }
+        let chosen = gallery_images[state.pip_gallery_selected_idx];
+
+        ui.horizontal(|ui| {
+            let (thumb_r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(thumb_r, CornerRadius::same(6), theme::GLASS_LO);
+            if let Some(tex) = chosen.texture {
+                theme::paint_rounded_image(
+                    painter,
+                    tex.id(),
+                    thumb_r.shrink(1.0),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    5,
+                    theme::GLASS_LO,
+                );
+            }
+            painter.rect_stroke(
+                thumb_r,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, theme::LAVENDER),
+                StrokeKind::Inside,
+            );
+            egui::ComboBox::from_id_salt("pip_gallery_picker_combo")
+                .selected_text(RichText::new(truncate_chars(chosen.label, 14)).size(11.0))
+                .width((ui.available_width() - 6.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    for (idx, item) in gallery_images.iter().enumerate() {
+                        let sel = state.pip_gallery_selected_idx == idx;
+                        if ui
+                            .selectable_label(sel, format!("#{} · {}", idx + 1, truncate_chars(item.label, 16)))
+                            .clicked()
+                        {
+                            state.pip_gallery_selected_idx = idx;
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(5.0);
+        if theme::primary_button(
+            ui,
+            "+ 挂载选中图片到 V2 画中画轨",
+            true,
+            vec2(ui.available_width(), 27.0),
+        )
+        .clicked()
+        {
+            let attach_dur = state
+                .pip_edit_end_ms
+                .saturating_sub(state.pip_edit_start_ms)
+                .clamp(1000, 30_000);
+            actions.push(VideoStudioAction::AttachGalleryPip {
+                project_id: project.id.clone(),
+                job_id: chosen.job_id.to_owned(),
+                asset_id: chosen.asset_id.to_owned(),
+                name: chosen.label.to_owned(),
+                start_ms: state.playhead_ms,
+                duration_ms: attach_dur,
+            });
+            state.notice = format!(
+                "正在将「{}」挂载到 V2 画中画轨…",
+                truncate_chars(chosen.label, 14)
+            );
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(
+        RichText::new(format!("V2 画中画 / 贴纸列表（{}）", state.pip_clips.len()))
+            .size(10.5)
+            .strong()
+            .color(theme::ACCENT),
+    );
+    ui.add_space(4.0);
+
+    if state.pip_clips.is_empty() {
+        ui.label(
+            RichText::new("当前工程暂无 V2 画中画片段，挂载后可调节位置、缩放、不透明度与关键帧动画。")
+                .size(10.0)
+                .color(theme::FAINT),
+        );
+        return;
+    }
+
+    if state.selected_pip_id.is_none() {
+        if let Some(first) = state.pip_clips.first().cloned() {
+            state.selected_pip_id = Some(first.id.clone());
+            sync_inspector_from_pip(state, &first);
+        }
+    }
+
+    let pip_snapshot = state.pip_clips.clone();
+    for pip in &pip_snapshot {
+        let selected = state.selected_pip_id.as_deref() == Some(pip.id.as_str());
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 5))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if selected { theme::LAVENDER } else { theme::EDGE },
+            ))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(truncate_chars(&pip.name, 12))
+                                    .size(11.0)
+                                    .color(theme::INK),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        state.selected_pip_id = Some(pip.id.clone());
+                        state.selected_overlay_id = None;
+                        state.selected_audio_id = None;
+                        sync_inspector_from_pip(state, pip);
+                        if state.playhead_ms < pip.start_ms || state.playhead_ms > pip.end_ms() {
+                            state.playhead_ms = pip.start_ms;
+                            state.playhead_frac_ms = pip.start_ms as f64;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("删除").size(10.0).color(theme::ERR),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            actions.push(VideoStudioAction::RemovePip {
+                                project_id: project.id.clone(),
+                                pip_id: pip.id.clone(),
+                            });
+                            if selected {
+                                state.selected_pip_id = None;
+                                state.synced_pip_id = None;
+                            }
+                            state.notice = format!("已移除画中画「{}」", truncate_chars(&pip.name, 12));
+                        }
+                        let kf_badge = if pip.keyframes.is_empty() {
+                            format!("{}-{}", format_timecode(pip.start_ms), format_timecode(pip.end_ms()))
+                        } else {
+                            format!("{} 帧", pip.keyframes.len())
+                        };
+                        ui.label(
+                            RichText::new(kf_badge)
+                                .size(9.5)
+                                .monospace()
+                                .color(if pip.keyframes.is_empty() {
+                                    theme::FAINT
+                                } else {
+                                    theme::LAVENDER
+                                }),
+                        );
+                    });
+                });
+            });
+        ui.add_space(3.0);
+    }
+
+    let Some(active_pip) = state
+        .selected_pip_id
+        .as_deref()
+        .and_then(|pid| state.pip_clips.iter().find(|p| p.id == pid))
+        .cloned()
+    else {
+        return;
+    };
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(
+        RichText::new(format!(
+            "变换与关键帧 · {}",
+            truncate_chars(&active_pip.name, 14)
+        ))
+        .size(10.5)
+        .strong()
+        .color(theme::INK),
+    );
+    ui.add_space(4.0);
+
+    // 起始与结束时间
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("起").size(10.0).color(theme::FAINT));
+        if ui
+            .add(
+                egui::DragValue::new(&mut state.pip_edit_start_ms)
+                    .speed(100.0)
+                    .range(0..=600_000)
+                    .suffix("ms"),
+            )
+            .changed()
+        {
+            if state.pip_edit_end_ms < state.pip_edit_start_ms.saturating_add(200) {
+                state.pip_edit_end_ms = state.pip_edit_start_ms.saturating_add(200);
+            }
+        }
+        ui.label(RichText::new("止").size(10.0).color(theme::FAINT));
+        ui.add(
+            egui::DragValue::new(&mut state.pip_edit_end_ms)
+                .speed(100.0)
+                .range(state.pip_edit_start_ms.saturating_add(200)..=600_000)
+                .suffix("ms"),
+        );
+        if ui
+            .small_button("对齐播放头")
+            .on_hover_text("将画中画起点对齐到当前播放头并保持时长不变")
+            .clicked()
+        {
+            let dur = state
+                .pip_edit_end_ms
+                .saturating_sub(state.pip_edit_start_ms)
+                .max(200);
+            state.pip_edit_start_ms = state.playhead_ms;
+            state.pip_edit_end_ms = state.playhead_ms.saturating_add(dur);
+        }
+    });
+    ui.add_space(4.0);
+
+    ui.add(
+        egui::Slider::new(&mut state.pip_edit_x, 0.0..=1.0)
+            .text("水平 X")
+            .fixed_decimals(2),
+    );
+    ui.add(
+        egui::Slider::new(&mut state.pip_edit_y, 0.0..=1.0)
+            .text("垂直 Y")
+            .fixed_decimals(2),
+    );
+    ui.add(
+        egui::Slider::new(&mut state.pip_edit_scale, 0.05..=2.0)
+            .text("缩放比例")
+            .fixed_decimals(2),
+    );
+    let mut op_pct = (state.pip_edit_opacity.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if ui
+        .add(egui::Slider::new(&mut op_pct, 0..=100).text("不透明度").suffix("%"))
+        .changed()
+    {
+        state.pip_edit_opacity = (op_pct as f32) / 100.0;
+    }
+
+    ui.add_space(6.0);
+    let cur_dur = state
+        .pip_edit_end_ms
+        .saturating_sub(state.pip_edit_start_ms)
+        .max(200);
+    let rel_ms = state
+        .playhead_ms
+        .saturating_sub(state.pip_edit_start_ms)
+        .min(cur_dur);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("关键帧动画（{} 帧）", active_pip.keyframes.len()))
+                .size(10.5)
+                .strong()
+                .color(theme::LAVENDER),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("片内 +{}", format_timecode(rel_ms)))
+                    .size(9.5)
+                    .monospace()
+                    .color(theme::FAINT),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        let add_w = ((ui.available_width() - 6.0) * 0.62).max(120.0);
+        let clear_w = (ui.available_width() - add_w - 6.0).max(66.0);
+        if theme::pill_button(ui, "+ 添加当前时刻关键帧", true, vec2(add_w, 25.0))
+            .on_hover_text("在当前播放头相对偏移处记录 X / Y / 缩放 / 不透明度关键帧")
+            .clicked()
+        {
+            let mut updated = active_pip.clone();
+            updated.start_ms = state.pip_edit_start_ms;
+            updated.duration_ms = cur_dur;
+            updated.x_norm = state.pip_edit_x.clamp(0.0, 1.0);
+            updated.y_norm = state.pip_edit_y.clamp(0.0, 1.0);
+            updated.scale = state.pip_edit_scale.clamp(0.05, 2.0);
+            updated.opacity = state.pip_edit_opacity.clamp(0.0, 1.0);
+            updated.keyframes.push(PipKeyframe {
+                time_ms: rel_ms,
+                x_norm: updated.x_norm,
+                y_norm: updated.y_norm,
+                scale: updated.scale,
+                opacity: updated.opacity,
+            });
+            normalize_pip_keyframes(&mut updated.keyframes);
+            if let Some(local) = state.pip_clips.iter_mut().find(|p| p.id == updated.id) {
+                *local = updated.clone();
+            }
+            actions.push(VideoStudioAction::UpdatePip {
+                project_id: project.id.clone(),
+                pip: updated,
+            });
+            state.notice = format!("已记录关键帧（片内 +{}）", format_timecode(rel_ms));
+        }
+
+        let has_kfs = !active_pip.keyframes.is_empty();
+        if ui
+            .add_enabled(
+                has_kfs,
+                egui::Button::new(
+                    RichText::new("清空关键帧")
+                        .size(10.5)
+                        .color(if has_kfs { theme::ERR } else { theme::FAINT }),
+                )
+                .min_size(vec2(clear_w, 25.0)),
+            )
+            .clicked()
+        {
+            let mut updated = active_pip.clone();
+            updated.keyframes.clear();
+            if let Some(local) = state.pip_clips.iter_mut().find(|p| p.id == updated.id) {
+                *local = updated.clone();
+            }
+            actions.push(VideoStudioAction::UpdatePip {
+                project_id: project.id.clone(),
+                pip: updated,
+            });
+            state.notice = "已清空该画中画的全部关键帧".to_owned();
+        }
+    });
+
+    // 关键帧节点速览（支持点击定位播放头或删除单个节点）
+    if !active_pip.keyframes.is_empty() {
+        ui.add_space(4.0);
+        let mut remove_kf_idx: Option<usize> = None;
+        for (kf_idx, kf) in active_pip.keyframes.iter().enumerate() {
+            theme::glass_sunken()
+                .inner_margin(Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let abs_t = active_pip.start_ms.saturating_add(kf.time_ms);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "◆ +{} · ({:.2},{:.2}) {:.2}× {:.0}%",
+                                        format_timecode(kf.time_ms),
+                                        kf.x_norm,
+                                        kf.y_norm,
+                                        kf.scale,
+                                        kf.opacity * 100.0
+                                    ))
+                                    .size(9.5)
+                                    .monospace()
+                                    .color(theme::DIM),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("点击将播放头定位到此关键帧并载入参数")
+                            .clicked()
+                        {
+                            state.playhead_ms = abs_t;
+                            state.playhead_frac_ms = abs_t as f64;
+                            state.pip_edit_x = kf.x_norm;
+                            state.pip_edit_y = kf.y_norm;
+                            state.pip_edit_scale = kf.scale;
+                            state.pip_edit_opacity = kf.opacity;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("删").size(9.5).color(theme::ERR),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                remove_kf_idx = Some(kf_idx);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(2.0);
+        }
+        if let Some(rm_idx) = remove_kf_idx {
+            let mut updated = active_pip.clone();
+            if rm_idx < updated.keyframes.len() {
+                updated.keyframes.remove(rm_idx);
+                if let Some(local) = state.pip_clips.iter_mut().find(|p| p.id == updated.id) {
+                    *local = updated.clone();
+                }
+                actions.push(VideoStudioAction::UpdatePip {
+                    project_id: project.id.clone(),
+                    pip: updated,
+                });
+                state.notice = "已删除指定画中画关键帧".to_owned();
+            }
+        }
+    }
+
+    ui.add_space(8.0);
+    if theme::primary_button(ui, "应用画中画参数", true, vec2(ui.available_width(), 28.0)).clicked()
+    {
+        let mut updated = active_pip;
+        updated.start_ms = state.pip_edit_start_ms;
+        updated.duration_ms = cur_dur;
+        updated.x_norm = state.pip_edit_x.clamp(0.0, 1.0);
+        updated.y_norm = state.pip_edit_y.clamp(0.0, 1.0);
+        updated.scale = state.pip_edit_scale.clamp(0.05, 2.0);
+        updated.opacity = state.pip_edit_opacity.clamp(0.0, 1.0);
+        normalize_pip_keyframes(&mut updated.keyframes);
+        if let Some(local) = state.pip_clips.iter_mut().find(|p| p.id == updated.id) {
+            *local = updated.clone();
+        }
+        actions.push(VideoStudioAction::UpdatePip {
+            project_id: project.id.clone(),
+            pip: updated,
+        });
+        state.notice = "已保存画中画轨道参数".to_owned();
+    }
+}
+
+/// 检视器「配音字幕」页签：上半部 AI 配音与自动字幕打轴（TTS），下半部 SRT 字幕导入/导出。
+fn draw_inspector_voice_sub(
+    ui: &mut egui::Ui,
+    state: &mut VideoStudioState,
+    project: &VideoProjectView,
+    actions: &mut Vec<VideoStudioAction>,
+) {
+    // ── 上半部：AI 配音与自动字幕 ──
+    ui.label(
+        RichText::new("AI 配音与自动字幕")
+            .size(10.5)
+            .strong()
+            .color(theme::LAVENDER),
+    );
+    ui.add_space(4.0);
+
+    ui.label(RichText::new("语音合成引擎").size(10.0).color(theme::FAINT));
+    ui.add_space(3.0);
+    let eng_w = ((ui.available_width() - 8.0) / 3.0).max(74.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for provider in TtsProviderKind::ALL {
+            if theme::pill_button(
+                ui,
+                provider.label(),
+                state.tts_provider == provider,
+                vec2(eng_w, 24.0),
+            )
+            .clicked()
+            {
+                state.tts_provider = provider;
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+
+    if state.tts_provider.is_cloud() {
+        ui.label(RichText::new("服务端点地址").size(10.0).color(theme::FAINT));
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.tts_base_url)
+                        .hint_text("输入兼容服务端点地址（仅存于内存）")
+                        .background_color(Color32::TRANSPARENT)
+                        .text_color(theme::INK)
+                        .frame(false)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.add_space(4.0);
+
+        ui.label(RichText::new("接口密钥").size(10.0).color(theme::FAINT));
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.tts_api_key)
+                        .password(true)
+                        .hint_text("输入接口密钥（掩码显示，仅驻留内存）")
+                        .background_color(Color32::TRANSPARENT)
+                        .text_color(theme::INK)
+                        .frame(false)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.add_space(5.0);
+
+        // 拉取音色 + 音色选择/输入
+        let can_fetch = !state.tts_busy
+            && !state.tts_base_url.trim().is_empty()
+            && !state.tts_api_key.trim().is_empty();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("配音音色").size(10.0).color(theme::FAINT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        can_fetch,
+                        egui::Button::new(
+                            RichText::new(if state.tts_busy { "拉取中…" } else { "拉取音色" })
+                                .size(10.0)
+                                .color(if can_fetch { theme::ACCENT } else { theme::FAINT }),
+                        ),
+                    )
+                    .on_hover_text("从上方云端端点拉取可用音色列表")
+                    .clicked()
+                {
+                    actions.push(VideoStudioAction::FetchTtsVoices {
+                        provider: state.tts_provider,
+                        base_url: state.tts_base_url.trim().to_owned(),
+                        api_key: state.tts_api_key.trim().to_owned(),
+                    });
+                    state.tts_status = "正在拉取云端音色列表…".to_owned();
+                }
+            });
+        });
+
+        if !state.tts_voices.is_empty() {
+            let cur_voice_lbl = state
+                .tts_voices
+                .iter()
+                .find(|v| v.id == state.tts_voice_id)
+                .map(|v| match v.category.as_deref() {
+                    Some(cat) if !cat.is_empty() => format!("{} ({cat})", v.name),
+                    _ => v.name.clone(),
+                })
+                .unwrap_or_else(|| "选择已拉取的音色".to_owned());
+            egui::ComboBox::from_id_salt("tts_voice_picker_combo")
+                .selected_text(RichText::new(truncate_chars(&cur_voice_lbl, 22)).size(10.5))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for voice in &state.tts_voices {
+                        let sel = state.tts_voice_id == voice.id;
+                        let item_lbl = match voice.category.as_deref() {
+                            Some(cat) if !cat.is_empty() => format!("{} · {cat}", voice.name),
+                            _ => voice.name.clone(),
+                        };
+                        if ui.selectable_label(sel, item_lbl).clicked() {
+                            state.tts_voice_id = voice.id.clone();
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.tts_voice_id)
+                        .hint_text("输入音色编号或名称")
+                        .background_color(Color32::TRANSPARENT)
+                        .text_color(theme::INK)
+                        .frame(false)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.add_space(4.0);
+
+        ui.label(RichText::new("模型标识（可选）").size(10.0).color(theme::FAINT));
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.tts_model_id)
+                        .hint_text("留空则使用服务端默认语音模型")
+                        .background_color(Color32::TRANSPARENT)
+                        .text_color(theme::INK)
+                        .frame(false)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+    } else {
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("已选择本机离线语音引擎，直接调用系统语音合成 WAV 配音，无需网络与密钥。")
+                        .size(10.0)
+                        .color(theme::DIM),
+                );
+            });
+        ui.add_space(4.0);
+        ui.label(RichText::new("系统音色名称（可选）").size(10.0).color(theme::FAINT));
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.tts_voice_id)
+                        .hint_text("留空自动选用系统默认中文音色")
+                        .background_color(Color32::TRANSPARENT)
+                        .text_color(theme::INK)
+                        .frame(false)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+    }
+
+    ui.add_space(6.0);
+    ui.label(RichText::new("配音台词脚本").size(10.0).color(theme::ACCENT));
+    theme::glass_sunken()
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut state.tts_script)
+                    .desired_rows(3)
+                    .hint_text("输入配音台词，支持按标点自动切分并对齐时间线字幕…")
+                    .background_color(Color32::TRANSPARENT)
+                    .text_color(theme::INK)
+                    .frame(false)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    ui.add_space(5.0);
+
+    ui.add(
+        egui::Slider::new(&mut state.tts_speed, 0.5..=2.0)
+            .text("语速")
+            .suffix("×")
+            .fixed_decimals(2),
+    );
+    ui.checkbox(&mut state.tts_attach_subtitles, "自动打轴并写入 T1 字幕轨");
+    ui.add_enabled_ui(state.tts_attach_subtitles, |ui| {
+        ui.checkbox(&mut state.tts_replace_subtitles, "写入时覆盖已有旧字幕");
+    });
+
+    ui.add_space(6.0);
+    let cloud_ready = !state.tts_provider.is_cloud()
+        || (!state.tts_base_url.trim().is_empty() && !state.tts_api_key.trim().is_empty());
+    let can_synth = !state.tts_busy && !state.tts_script.trim().is_empty() && cloud_ready;
+    let synth_lbl = if state.tts_busy {
+        "正在合成配音并入轨…"
+    } else {
+        "生成配音并入轨"
+    };
+    if theme::primary_button(ui, synth_lbl, can_synth, vec2(ui.available_width(), 30.0)).clicked() {
+        let base_url = state
+            .tts_provider
+            .is_cloud()
+            .then(|| state.tts_base_url.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let api_key = state
+            .tts_provider
+            .is_cloud()
+            .then(|| state.tts_api_key.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let voice_id = (!state.tts_voice_id.trim().is_empty())
+            .then(|| state.tts_voice_id.trim().to_owned());
+        let model_id = (state.tts_provider.is_cloud() && !state.tts_model_id.trim().is_empty())
+            .then(|| state.tts_model_id.trim().to_owned());
+        actions.push(VideoStudioAction::SynthesizeTtsVoiceover {
+            project_id: project.id.clone(),
+            provider: state.tts_provider,
+            base_url,
+            api_key,
+            voice_id,
+            model_id,
+            script: state.tts_script.trim().to_owned(),
+            speed: state.tts_speed.clamp(0.5, 2.0),
+            attach_subtitles: state.tts_attach_subtitles,
+            replace_subtitles: state.tts_replace_subtitles,
+        });
+        state.tts_status = "已提交配音合成请求，等待音轨入轨…".to_owned();
+        state.notice = "正在合成 AI 配音并写入时间线…".to_owned();
+    }
+
+    if !state.tts_status.trim().is_empty() {
+        ui.add_space(5.0);
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(state.tts_status.as_str())
+                        .size(10.0)
+                        .color(theme::DIM),
+                );
+            });
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    // ── 下半部：SRT 字幕导入 / 导出 ──
+    ui.label(
+        RichText::new(format!("SRT 字幕导入与导出（当前 {} 条）", project.overlays.len()))
+            .size(10.5)
+            .strong()
+            .color(theme::WARN),
+    );
+    ui.add_space(5.0);
+
+    ui.horizontal(|ui| {
+        let half = ((ui.available_width() - 6.0) * 0.5).max(90.0);
+        if theme::pill_button(ui, "导入 .srt 文件", false, vec2(half, 26.0))
+            .on_hover_text("从本地选择标准 .srt 字幕文件并导入到 T1 字幕轨")
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("SRT 字幕文件", &["srt"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        state.srt_draft = content.clone();
+                        actions.push(VideoStudioAction::ImportSrt {
+                            project_id: project.id.clone(),
+                            srt: content,
+                            replace: state.tts_replace_subtitles,
+                        });
+                        state.notice = "已读取本地 .srt 文件并提交导入字幕轨".to_owned();
+                    }
+                    Err(err) => {
+                        state.notice = format!("读取 .srt 文件失败：{err}");
+                    }
+                }
+            }
+        }
+
+        let has_subs = !project.overlays.is_empty();
+        if ui
+            .add_enabled(
+                has_subs,
+                egui::Button::new(
+                    RichText::new("导出 .srt 文件")
+                        .size(11.0)
+                        .color(if has_subs { theme::OK } else { theme::FAINT }),
+                )
+                .min_size(vec2(half, 26.0)),
+            )
+            .on_hover_text("将当前工程的 T1 字幕轨导出为标准 .srt 字幕文件")
+            .clicked()
+        {
+            let default_name = format!(
+                "{}.srt",
+                project
+                    .name
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .take(32)
+                    .collect::<String>()
+            );
+            if let Some(target_path) = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter("SRT 字幕文件", &["srt"])
+                .save_file()
+            {
+                actions.push(VideoStudioAction::ExportSrt {
+                    project_id: project.id.clone(),
+                    target_path,
+                });
+                state.notice = "正在导出工程字幕为 .srt 文件…".to_owned();
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("直接粘贴 SRT 字幕内容")
+            .size(10.0)
+            .color(theme::FAINT),
+    );
+    theme::glass_sunken()
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut state.srt_draft)
+                    .code_editor()
+                    .desired_rows(4)
+                    .hint_text("1\n00:00:00,000 --> 00:00:02,500\n月影落入画室，星辉渐明")
+                    .background_color(Color32::TRANSPARENT)
+                    .text_color(theme::INK)
+                    .frame(false)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
+    ui.add_space(5.0);
+    ui.checkbox(&mut state.tts_replace_subtitles, "解析导入时覆盖旧字幕");
+    ui.add_space(4.0);
+    let can_parse_srt = !state.srt_draft.trim().is_empty();
+    if theme::pill_button(
+        ui,
+        "解析并写入字幕轨",
+        can_parse_srt,
+        vec2(ui.available_width(), 27.0),
+    )
+    .clicked()
+        && can_parse_srt
+    {
+        actions.push(VideoStudioAction::ImportSrt {
+            project_id: project.id.clone(),
+            srt: state.srt_draft.clone(),
+            replace: state.tts_replace_subtitles,
+        });
+        state.notice = "已提交 SRT 字幕解析并写入 T1 轨".to_owned();
+    }
+}
+
 /// 月光玻璃紧凑工具条按钮：支持禁用态（保持悬停提示）与激活高亮态。
 fn glass_tool_button(
     ui: &mut egui::Ui,
@@ -5322,6 +7244,40 @@ fn draw_nle_multitrack(
                         );
                     }
 
+                    let beat_cyan = Color32::from_rgb(104, 214, 248);
+                    let beat_count = state.beat_markers_ms.len();
+                    let beat_lbl = if beat_count > 0 {
+                        format!("节拍吸附 ({beat_count})")
+                    } else {
+                        "节拍吸附".to_owned()
+                    };
+                    if glass_tool_button(
+                        ui,
+                        &beat_lbl,
+                        true,
+                        state.beat_snap_enabled,
+                        Some(beat_cyan),
+                        76.0,
+                    )
+                    .on_hover_text(if beat_count > 0 {
+                        format!("已同步 {beat_count} 个 MIDI 节拍点：拖拽播放头或分割时距节拍点 ≤ 120ms 自动吸附")
+                    } else {
+                        "开启后拖拽播放头或分割点将在距 MIDI 节拍点 ≤ 120ms 时自动吸附（当前尚未同步节拍点）".to_owned()
+                    })
+                    .clicked()
+                    {
+                        state.beat_snap_enabled = !state.beat_snap_enabled;
+                        trigger_shortcut_toast(
+                            ui,
+                            state,
+                            if state.beat_snap_enabled {
+                                "已开启 MIDI 节拍吸附（±120ms）"
+                            } else {
+                                "已关闭 MIDI 节拍吸附"
+                            },
+                        );
+                    }
+
                     ui.separator();
 
                     ui.label(
@@ -5355,18 +7311,21 @@ fn draw_nle_multitrack(
 
             ui.add_space(6.0);
 
-            // ── 多轨时间轴主体（固定左侧轨道头 + 右侧水平缩放 ScrollArea） ──
+            // ── 多轨时间轴主体（固定左侧轨道头 + 右侧水平缩放 ScrollArea：V2 / V1 / T1 / A1） ──
             let avail_w = ui.available_width();
-            let canvas_h = (height - 56.0).max(162.0);
+            let canvas_h = (height - 56.0).max(186.0);
             let header_w = 78.0_f32;
             let viewport_w = (avail_w - header_w).max(160.0);
-            let ruler_h = 26.0_f32;
-            let v1_h = 54.0_f32;
-            let t1_h = 34.0_f32;
-            let a1_h = (canvas_h - ruler_h - v1_h - t1_h - 12.0).max(36.0);
+            let ruler_h = 24.0_f32;
+            let v2_h = 30.0_f32;
+            let v1_h = 48.0_f32;
+            let t1_h = 30.0_f32;
+            let a1_h = (canvas_h - ruler_h - v2_h - v1_h - t1_h - 16.0).max(34.0);
 
-            let total_ms = current_project.map_or(0, project_total_duration_ms);
-            let span_ms = total_ms.max(10_000);
+            let total_ms = current_project
+                .map_or(0, |p| effective_project_duration_ms(p, &state.pip_clips));
+            let beat_max_ms = state.beat_markers_ms.iter().copied().max().unwrap_or(0);
+            let span_ms = total_ms.max(beat_max_ms).max(10_000);
             let zoom = state.timeline_zoom.clamp(0.5, 6.0);
             let content_w = (viewport_w * zoom).max(viewport_w);
             let max_scroll = (content_w - viewport_w).max(0.0);
@@ -5453,7 +7412,8 @@ fn draw_nle_multitrack(
                 );
 
                 let ruler_y = hdr_rect.top();
-                let v1_y = ruler_y + ruler_h + 4.0;
+                let v2_y = ruler_y + ruler_h + 4.0;
+                let v1_y = v2_y + v2_h + 4.0;
                 let t1_y = v1_y + v1_h + 4.0;
                 let a1_y = t1_y + t1_h + 4.0;
 
@@ -5465,14 +7425,15 @@ fn draw_nle_multitrack(
                     theme::FAINT,
                 );
                 for (lane_y, lane_h, name, accent) in [
+                    (v2_y, v2_h, "V2 贴纸", theme::LAVENDER),
                     (v1_y, v1_h, "V1 主轨", theme::ACCENT),
                     (t1_y, t1_h, "T1 花字", theme::WARN),
                     (a1_y, a1_h, "A1 音轨", theme::OK),
                 ] {
                     hp.rect_filled(
                         Rect::from_min_size(
-                            pos2(hdr_rect.left() + 4.0, lane_y + 6.0),
-                            vec2(3.0, (lane_h - 12.0).max(8.0)),
+                            pos2(hdr_rect.left() + 4.0, lane_y + 5.0),
+                            vec2(3.0, (lane_h - 10.0).max(8.0)),
                         ),
                         CornerRadius::same(2),
                         accent,
@@ -5481,7 +7442,7 @@ fn draw_nle_multitrack(
                         pos2(hdr_rect.left() + 14.0, lane_y + lane_h * 0.5),
                         egui::Align2::LEFT_CENTER,
                         name,
-                        FontId::proportional(11.0),
+                        FontId::proportional(10.5),
                         theme::DIM,
                     );
                 }
@@ -5506,8 +7467,12 @@ fn draw_nle_multitrack(
                         pos2(track_left, tracks_rect.top()),
                         vec2(track_w, ruler_h),
                     );
-                    let v1_rect = Rect::from_min_size(
+                    let v2_rect = Rect::from_min_size(
                         pos2(track_left, ruler_rect.bottom() + 4.0),
+                        vec2(track_w, v2_h),
+                    );
+                    let v1_rect = Rect::from_min_size(
+                        pos2(track_left, v2_rect.bottom() + 4.0),
                         vec2(track_w, v1_h),
                     );
                     let t1_rect = Rect::from_min_size(
@@ -5540,7 +7505,7 @@ fn draw_nle_multitrack(
                         },
                         Color32::from_rgba_unmultiplied(16, 18, 40, 240),
                     );
-                    for lane in [v1_rect, t1_rect, a1_rect] {
+                    for lane in [v2_rect, v1_rect, t1_rect, a1_rect] {
                         painter.rect_filled(
                             lane,
                             CornerRadius::same(6),
@@ -5582,14 +7547,14 @@ fn draw_nle_multitrack(
                             format!("{:.1}s", tick as f64 / 1000.0)
                         };
                         painter.text(
-                            pos2(x + 3.0, ruler_rect.top() + 4.0),
+                            pos2(x + 3.0, ruler_rect.top() + 3.0),
                             egui::Align2::LEFT_TOP,
                             label,
                             FontId::monospace(9.5),
                             theme::FAINT,
                         );
                         painter.line_segment(
-                            [pos2(x, v1_rect.top()), pos2(x, a1_rect.bottom())],
+                            [pos2(x, v2_rect.top()), pos2(x, a1_rect.bottom())],
                             Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(170, 174, 224, 18)),
                         );
                         if half_step >= 250 && tick.saturating_add(half_step) < span_ms {
@@ -5608,7 +7573,11 @@ fn draw_nle_multitrack(
                         tick = tick.saturating_add(step_ms);
                     }
 
-                    // 标尺点击/拖拽移动播放头
+                    // 拖拽实时浮标列表（统一在所有轨道之上绘制，防止被相邻片段遮挡）
+                    let mut drag_tooltips: Vec<(egui::Pos2, String, Color32)> = Vec::new();
+                    state.last_snapped_beat_ms = None;
+
+                    // 标尺点击/拖拽移动播放头（若开启节拍吸附且距节拍点 ≤ 120ms 自动吸附）
                     let ruler_resp = ui.interact(
                         ruler_rect,
                         ui.id().with("nle_timeline_ruler"),
@@ -5619,11 +7588,26 @@ fn draw_nle_multitrack(
                             .interact_pointer_pos()
                             .or_else(|| ui.ctx().pointer_hover_pos());
                         if let Some(pointer) = pointer_opt {
-                            let next_ms = x_to_ms(pointer.x).min(total_ms);
+                            let raw_ms = x_to_ms(pointer.x).min(total_ms);
+                            let (snapped_ms, hit_beat) = snap_to_beat_ms(
+                                raw_ms,
+                                &state.beat_markers_ms,
+                                state.beat_snap_enabled,
+                                BEAT_SNAP_THRESHOLD_MS,
+                            );
+                            let next_ms = snapped_ms.min(total_ms);
                             state.playhead_ms = next_ms;
                             state.playhead_frac_ms = next_ms as f64;
                             state.playing = false;
                             state.playback_rate = 1.0;
+                            if let Some(beat_ms) = hit_beat {
+                                state.last_snapped_beat_ms = Some(beat_ms);
+                                drag_tooltips.push((
+                                    pos2(ms_to_x(next_ms), ruler_rect.bottom() + 12.0),
+                                    format!("♩ 吸附节拍 {}", format_timecode(next_ms)),
+                                    Color32::from_rgb(104, 214, 248),
+                                ));
+                            }
                             if let Some(p) = current_project {
                                 let moved_far = state
                                     .last_preview_sent_ms
@@ -5645,10 +7629,224 @@ fn draw_nle_multitrack(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
 
-                    // 拖拽实时浮标列表（统一在所有轨道之上绘制，防止被相邻片段遮挡）
-                    let mut drag_tooltips: Vec<(egui::Pos2, String, Color32)> = Vec::new();
+                    // ── MIDI 节拍标尺竖线与小菱形节拍点（月光青蓝） ──
+                    if !state.beat_markers_ms.is_empty() {
+                        for (beat_idx, &beat_ms) in state.beat_markers_ms.iter().enumerate() {
+                            if beat_ms > span_ms {
+                                continue;
+                            }
+                            let bx = ms_to_x(beat_ms);
+                            let is_snapped = state.last_snapped_beat_ms == Some(beat_ms);
+                            let is_downbeat = beat_idx % 4 == 0;
+                            let line_alpha = if is_snapped {
+                                210
+                            } else if is_downbeat {
+                                86
+                            } else {
+                                46
+                            };
+                            painter.line_segment(
+                                [pos2(bx, ruler_rect.bottom()), pos2(bx, a1_rect.bottom())],
+                                Stroke::new(
+                                    if is_snapped { 1.6_f32 } else { 0.9_f32 },
+                                    Color32::from_rgba_unmultiplied(104, 214, 248, line_alpha),
+                                ),
+                            );
+                            let dc = pos2(bx, ruler_rect.bottom() - 4.5);
+                            let dr = if is_snapped {
+                                4.4_f32
+                            } else if is_downbeat {
+                                3.6_f32
+                            } else {
+                                2.8_f32
+                            };
+                            let diamond = vec![
+                                pos2(dc.x, dc.y - dr),
+                                pos2(dc.x + dr, dc.y),
+                                pos2(dc.x, dc.y + dr),
+                                pos2(dc.x - dr, dc.y),
+                            ];
+                            painter.add(egui::Shape::convex_polygon(
+                                diamond,
+                                if is_snapped {
+                                    Color32::from_rgb(176, 242, 255)
+                                } else if is_downbeat {
+                                    Color32::from_rgb(104, 214, 248)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(104, 214, 248, 178)
+                                },
+                                Stroke::new(
+                                    0.8_f32,
+                                    Color32::from_rgba_unmultiplied(238, 250, 255, if is_snapped { 245 } else { 150 }),
+                                ),
+                            ));
+                        }
+                    }
 
                     if let Some(project) = current_project {
+                        // ── V2 画中画 / 贴纸轨（淡薰衣草紫玻璃条 + 关键帧小菱形标记 + 点击选中与删除） ──
+                        let pip_snapshot = state.pip_clips.clone();
+                        for pip in &pip_snapshot {
+                            let x0 = ms_to_x(pip.start_ms);
+                            let x1 = ms_to_x(pip.end_ms())
+                                .max(x0 + 26.0)
+                                .min(v2_rect.right());
+                            let r = Rect::from_min_max(
+                                pos2(x0 + 1.0, v2_rect.top() + 3.0),
+                                pos2((x1 - 1.0).max(x0 + 16.0), v2_rect.bottom() - 3.0),
+                            );
+                            let selected = state.selected_pip_id.as_deref() == Some(pip.id.as_str());
+                            let resp =
+                                ui.interact(r, ui.id().with(("v2_pip", &pip.id)), Sense::click());
+
+                            let fill = if selected {
+                                Color32::from_rgba_unmultiplied(186, 152, 248, 220)
+                            } else if resp.hovered() {
+                                Color32::from_rgba_unmultiplied(166, 134, 238, 196)
+                            } else {
+                                Color32::from_rgba_unmultiplied(142, 112, 224, 158)
+                            };
+                            painter.rect_filled(r, CornerRadius::same(6), fill);
+                            painter.line_segment(
+                                [
+                                    pos2(r.left() + 5.0, r.top() + 1.0),
+                                    pos2(r.right() - 5.0, r.top() + 1.0),
+                                ],
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 118)),
+                            );
+                            painter.rect_stroke(
+                                r,
+                                CornerRadius::same(6),
+                                Stroke::new(
+                                    if selected { 1.7_f32 } else { 1.0_f32 },
+                                    if selected { Color32::WHITE } else { theme::LAVENDER },
+                                ),
+                                StrokeKind::Inside,
+                            );
+
+                            let lbl = if pip.keyframes.is_empty() {
+                                format!(
+                                    "{} · {:.0}%",
+                                    truncate_chars(&pip.name, 12),
+                                    pip.opacity.clamp(0.0, 1.0) * 100.0
+                                )
+                            } else {
+                                format!(
+                                    "{} · {} 帧",
+                                    truncate_chars(&pip.name, 10),
+                                    pip.keyframes.len()
+                                )
+                            };
+                            painter.with_clip_rect(r.shrink2(vec2(4.0, 2.0))).text(
+                                pos2(r.left() + 6.0, r.center().y - if pip.keyframes.is_empty() { 0.0 } else { 2.0 }),
+                                egui::Align2::LEFT_CENTER,
+                                lbl,
+                                FontId::proportional(9.5),
+                                Color32::WHITE,
+                            );
+
+                            // 关键帧小菱形标记
+                            for (kf_idx, kf) in pip.keyframes.iter().enumerate() {
+                                let abs_kf = pip.start_ms.saturating_add(kf.time_ms);
+                                let kx = ms_to_x(abs_kf).clamp(r.left() + 4.0, r.right() - 4.0);
+                                let kc = pos2(kx, r.bottom() - 5.0);
+                                let kr = 3.8_f32;
+                                let kf_poly = vec![
+                                    pos2(kc.x, kc.y - kr),
+                                    pos2(kc.x + kr, kc.y),
+                                    pos2(kc.x, kc.y + kr),
+                                    pos2(kc.x - kr, kc.y),
+                                ];
+                                painter.add(egui::Shape::convex_polygon(
+                                    kf_poly,
+                                    Color32::from_rgb(246, 232, 255),
+                                    Stroke::new(1.0_f32, Color32::from_rgb(76, 46, 138)),
+                                ));
+                                let kf_resp = ui.interact(
+                                    Rect::from_center_size(kc, vec2(12.0, 12.0)),
+                                    ui.id().with(("v2_pip_kf", &pip.id, kf_idx)),
+                                    Sense::click(),
+                                );
+                                if kf_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let kf_clicked = kf_resp.clicked();
+                                kf_resp.on_hover_text(format!(
+                                    "关键帧 +{} · X:{:.2} Y:{:.2} 缩放:{:.2}× 透明:{:.0}%",
+                                    format_timecode(kf.time_ms),
+                                    kf.x_norm,
+                                    kf.y_norm,
+                                    kf.scale,
+                                    kf.opacity * 100.0
+                                ));
+                                if kf_clicked {
+                                    state.selected_pip_id = Some(pip.id.clone());
+                                    state.selected_overlay_id = None;
+                                    state.selected_audio_id = None;
+                                    sync_inspector_from_pip(state, pip);
+                                    state.pip_edit_x = kf.x_norm;
+                                    state.pip_edit_y = kf.y_norm;
+                                    state.pip_edit_scale = kf.scale;
+                                    state.pip_edit_opacity = kf.opacity;
+                                    state.inspector_tab = TimelineInspectorTab::Pip;
+                                    state.playhead_ms = abs_kf.min(total_ms);
+                                    state.playhead_frac_ms = state.playhead_ms as f64;
+                                }
+                            }
+
+                            // 选中态右侧快捷删除按钮
+                            if selected && r.width() > 46.0 {
+                                let del_r = Rect::from_min_size(
+                                    pos2(r.right() - 26.0, r.top() + 3.0),
+                                    vec2(22.0, 14.0),
+                                );
+                                let del_resp = ui.interact(
+                                    del_r,
+                                    ui.id().with(("v2_pip_del", &pip.id)),
+                                    Sense::click(),
+                                );
+                                painter.rect_filled(
+                                    del_r,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgba_unmultiplied(18, 16, 40, 218),
+                                );
+                                painter.text(
+                                    del_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "删",
+                                    FontId::proportional(9.0),
+                                    theme::ERR,
+                                );
+                                if del_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if del_resp.clicked() {
+                                    actions.push(VideoStudioAction::RemovePip {
+                                        project_id: project.id.clone(),
+                                        pip_id: pip.id.clone(),
+                                    });
+                                    state.selected_pip_id = None;
+                                    state.synced_pip_id = None;
+                                    state.notice = format!("已移除画中画「{}」", truncate_chars(&pip.name, 12));
+                                }
+                            }
+
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                state.selected_pip_id = Some(pip.id.clone());
+                                state.selected_overlay_id = None;
+                                state.selected_audio_id = None;
+                                sync_inspector_from_pip(state, pip);
+                                state.inspector_tab = TimelineInspectorTab::Pip;
+                                if state.playhead_ms < pip.start_ms || state.playhead_ms > pip.end_ms() {
+                                    state.playhead_ms = pip.start_ms.min(total_ms);
+                                    state.playhead_frac_ms = state.playhead_ms as f64;
+                                }
+                            }
+                        }
+
                         // ── V1 视频主轨片段块 + 8px 左右边缘裁剪拖拽 + 静音徽章 + 转场菱形 ──
                         let (spans, _) = compute_v1_layout(&project.clips, project.canvas_fps);
                         let mut junctions: Vec<(f32, usize, VideoTransitionKind, u64)> = Vec::new();
@@ -6066,10 +8264,14 @@ fn draw_nle_multitrack(
                             }
                             if body_resp.clicked() {
                                 state.selected_clip_id = Some(clip.id.clone());
+                                state.selected_pip_id = None;
                                 state.selected_overlay_id = None;
                                 state.selected_audio_id = None;
                                 sync_inspector_from_clip(state, clip);
-                                if state.inspector_tab == TimelineInspectorTab::Audio {
+                                if matches!(
+                                    state.inspector_tab,
+                                    TimelineInspectorTab::Audio | TimelineInspectorTab::Pip
+                                ) {
                                     state.inspector_tab = TimelineInspectorTab::Effects;
                                 }
                             }
@@ -6231,11 +8433,22 @@ fn draw_nle_multitrack(
                                                 * span_ms as f64)
                                                 .round()
                                                 as i64;
-                                            let (ns, ne) = compute_overlay_drag_range(
+                                            let (raw_ns, raw_ne) = compute_overlay_drag_range(
                                                 drag.orig_start_ms,
                                                 drag.orig_end_ms,
                                                 delta_ms,
                                             );
+                                            let dur = raw_ne.saturating_sub(raw_ns).max(100);
+                                            let (ns, hit_beat) = snap_to_beat_ms(
+                                                raw_ns,
+                                                &state.beat_markers_ms,
+                                                state.beat_snap_enabled,
+                                                BEAT_SNAP_THRESHOLD_MS,
+                                            );
+                                            let ne = ns.saturating_add(dur);
+                                            if hit_beat.is_some() {
+                                                state.last_snapped_beat_ms = hit_beat;
+                                            }
                                             drag.preview_start_ms = ns;
                                             drag.preview_end_ms = ne;
                                             ui.ctx().request_repaint();
@@ -6318,6 +8531,7 @@ fn draw_nle_multitrack(
                             );
                             if resp.clicked() {
                                 state.selected_overlay_id = Some(ov.id.clone());
+                                state.selected_pip_id = None;
                                 state.selected_audio_id = None;
                                 state.inspector_tab = TimelineInspectorTab::Overlays;
                                 state.playhead_ms = ov.start_ms;
@@ -6525,6 +8739,7 @@ fn draw_nle_multitrack(
                             }
                             if resp.clicked() {
                                 state.selected_audio_id = Some(ac.id.clone());
+                                state.selected_pip_id = None;
                                 state.selected_overlay_id = None;
                                 sync_inspector_from_audio(state, ac);
                                 state.inspector_tab = TimelineInspectorTab::Audio;
@@ -7725,7 +9940,8 @@ fn draw_export_hub_workspace(
                     }
 
                     if let Some(proj) = current_project {
-                        let total_ms = project_total_duration_ms(proj);
+                        let total_ms = effective_project_duration_ms(proj, &state.pip_clips);
+                        let pip_count = proj.pip_clips.len().max(state.pip_clips.len());
                         // 工程规格指标卡网格
                         theme::glass_sunken().show(ui, |ui| {
                             ui.label(
@@ -7760,6 +9976,12 @@ fn draw_export_hub_workspace(
                                     "视频片段",
                                     &format!("{} 段", proj.clips.len()),
                                     theme::ACCENT,
+                                );
+                                draw_metric_chip(
+                                    ui,
+                                    "画中画",
+                                    &format!("{pip_count} 个"),
+                                    theme::LAVENDER,
                                 );
                                 draw_metric_chip(
                                     ui,
@@ -8266,6 +10488,7 @@ mod tests {
                 // 3000ms @ 1.0x = 3000ms
                 sample_clip("c2", 1000, 4000, 1.0),
             ],
+            pip_clips: Vec::new(),
             overlays: vec![OverlayView {
                 id: "ov-1".to_owned(),
                 text: "片头".to_owned(),
@@ -8532,6 +10755,7 @@ mod tests {
                 // 源 [500, 3500] @ 1.0x -> 时间线 [2000, 5000]
                 sample_clip("c2", 500, 3500, 1.0),
             ],
+            pip_clips: Vec::new(),
             overlays: Vec::new(),
             audio_clips: Vec::new(),
         };
@@ -8597,5 +10821,286 @@ mod tests {
         // 静音（volume == 0）归零
         let muted = audio_waveform_envelope("bgm-moon", 50, 100, 10_000, 0.0, 0, 0);
         assert_eq!(muted, 0.0);
+    }
+
+    #[test]
+    fn wave3_mirror_types_json_contract_matches_backend_exactly() {
+        let pip = VideoPipClip {
+            id: "pip-1".to_owned(),
+            name: "月光徽章".to_owned(),
+            media_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+            start_ms: 1000,
+            duration_ms: 3000,
+            x_norm: 0.25,
+            y_norm: 0.75,
+            scale: 0.4,
+            opacity: 0.9,
+            keyframes: vec![PipKeyframe {
+                time_ms: 500,
+                x_norm: 0.6,
+                y_norm: 0.4,
+                scale: 0.5,
+                opacity: 0.8,
+            }],
+        };
+        let encoded = serde_json::to_value(&pip).expect("serialize VideoPipClip");
+        assert_eq!(encoded["mediaId"], "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(encoded["startMs"], 1000);
+        assert_eq!(encoded["durationMs"], 3000);
+        assert_eq!(encoded["xNorm"], 0.25);
+        assert_eq!(encoded["yNorm"], 0.75);
+        assert_eq!(encoded["keyframes"][0]["timeMs"], 500);
+        assert!(
+            (encoded["keyframes"][0]["xNorm"].as_f64().unwrap() - 0.6).abs() < 1e-5,
+            "unexpected xNorm: {}",
+            encoded["keyframes"][0]["xNorm"]
+        );
+        assert!(encoded.get("media_id").is_none());
+        let decoded: VideoPipClip = serde_json::from_value(encoded).expect("round-trip VideoPipClip");
+        assert_eq!(decoded, pip);
+
+        // 缺省字段使用与 studio-api 相同的默认值
+        let minimal: VideoPipClip = serde_json::from_value(json!({
+            "id": "pip-min",
+            "name": "贴纸",
+            "mediaId": "m-1",
+            "durationMs": 2000
+        }))
+        .expect("deserialize minimal VideoPipClip");
+        assert_eq!(minimal.start_ms, 0);
+        assert!((minimal.x_norm - 0.5).abs() < 1e-6);
+        assert!((minimal.y_norm - 0.5).abs() < 1e-6);
+        assert!((minimal.scale - 0.35).abs() < 1e-6);
+        assert!((minimal.opacity - 1.0).abs() < 1e-6);
+        assert!(minimal.keyframes.is_empty());
+
+        // TtsProviderKind 严格 snake_case 对齐 tts_service.rs
+        assert_eq!(
+            serde_json::to_value(TtsProviderKind::ElevenLabsCompat).unwrap(),
+            json!("eleven_labs_compat")
+        );
+        assert_eq!(
+            serde_json::to_value(TtsProviderKind::OpenAiSpeech).unwrap(),
+            json!("open_ai_speech")
+        );
+        assert_eq!(
+            serde_json::to_value(TtsProviderKind::WindowsSapi).unwrap(),
+            json!("windows_sapi")
+        );
+
+        // TtsVoiceInfo 严格 camelCase 对齐 tts_service.rs
+        let voice = TtsVoiceInfo {
+            id: "v-01".to_owned(),
+            name: "清冷月声".to_owned(),
+            category: Some("narrator".to_owned()),
+            preview_url: Some("https://example.invalid/preview.mp3".to_owned()),
+        };
+        let v_json = serde_json::to_value(&voice).unwrap();
+        assert_eq!(v_json["previewUrl"], "https://example.invalid/preview.mp3");
+        assert!(v_json.get("preview_url").is_none());
+        let v_back: TtsVoiceInfo = serde_json::from_value(v_json).unwrap();
+        assert_eq!(v_back, voice);
+    }
+
+    #[test]
+    fn sample_pip_transform_matches_backend_piecewise_linear_interpolation() {
+        // 1. 无关键帧：返回钳位后的基础参数
+        let static_pip = VideoPipClip {
+            id: "p0".to_owned(),
+            name: "静态贴纸".to_owned(),
+            media_id: "m0".to_owned(),
+            start_ms: 1000,
+            duration_ms: 4000,
+            x_norm: 0.2,
+            y_norm: 0.8,
+            scale: 0.3,
+            opacity: 0.75,
+            keyframes: Vec::new(),
+        };
+        let (x, y, s, o) = sample_pip_transform(&static_pip, 2500);
+        assert!((x - 0.2).abs() < 1e-5);
+        assert!((y - 0.8).abs() < 1e-5);
+        assert!((s - 0.3).abs() < 1e-5);
+        assert!((o - 0.75).abs() < 1e-5);
+
+        // 2. 多关键帧（含乱序与重复时间戳，验证排序与留最新逻辑及区间线性插值）
+        let anim_pip = VideoPipClip {
+            id: "p1".to_owned(),
+            name: "动效贴纸".to_owned(),
+            media_id: "m1".to_owned(),
+            start_ms: 1000,
+            duration_ms: 4000,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            scale: 0.35,
+            opacity: 1.0,
+            keyframes: vec![
+                PipKeyframe { time_ms: 2000, x_norm: 0.9, y_norm: 0.7, scale: 0.6, opacity: 0.4 },
+                PipKeyframe { time_ms: 0, x_norm: 0.0, y_norm: 0.0, scale: 0.1, opacity: 0.1 },
+                // 同时间戳 0ms，按后端 normalize_pip_keyframes 规则保留后一条
+                PipKeyframe { time_ms: 0, x_norm: 0.1, y_norm: 0.3, scale: 0.2, opacity: 1.0 },
+            ],
+        };
+        // 早于首帧 (t < 1000) -> 保持首帧最新值
+        let (x0, y0, s0, o0) = sample_pip_transform(&anim_pip, 500);
+        assert!((x0 - 0.1).abs() < 1e-5);
+        assert!((y0 - 0.3).abs() < 1e-5);
+        assert!((s0 - 0.2).abs() < 1e-5);
+        assert!((o0 - 1.0).abs() < 1e-5);
+
+        // 中点 (t = 2000ms => 相对 1000ms，50% 插值)
+        let (xm, ym, sm, om) = sample_pip_transform(&anim_pip, 2000);
+        assert!((xm - 0.5).abs() < 1e-5);
+        assert!((ym - 0.5).abs() < 1e-5);
+        assert!((sm - 0.4).abs() < 1e-5);
+        assert!((om - 0.7).abs() < 1e-5);
+
+        // 晚于末帧 (t = 4500ms >= 3000ms) -> 保持末帧值
+        let (x1, y1, s1, o1) = sample_pip_transform(&anim_pip, 4500);
+        assert!((x1 - 0.9).abs() < 1e-5);
+        assert!((y1 - 0.7).abs() < 1e-5);
+        assert!((s1 - 0.6).abs() < 1e-5);
+        assert!((o1 - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn beat_snap_snaps_within_120ms_threshold_and_respects_toggle() {
+        let beats = vec![500, 1000, 1500, 2000];
+        // 关闭时绝不吸附
+        assert_eq!(snap_to_beat_ms(1080, &beats, false, BEAT_SNAP_THRESHOLD_MS), (1080, None));
+        // 距 1000ms 为 120ms（边界含等号），自动吸附
+        assert_eq!(snap_to_beat_ms(1120, &beats, true, BEAT_SNAP_THRESHOLD_MS), (1000, Some(1000)));
+        assert_eq!(snap_to_beat_ms(880, &beats, true, BEAT_SNAP_THRESHOLD_MS), (1000, Some(1000)));
+        // 距 1000ms 为 121ms 且距 1500ms 为 379ms，超出阈值不吸附
+        assert_eq!(snap_to_beat_ms(1121, &beats, true, BEAT_SNAP_THRESHOLD_MS), (1121, None));
+        // 空节拍列表不吸附
+        assert_eq!(snap_to_beat_ms(1000, &[], true, BEAT_SNAP_THRESHOLD_MS), (1000, None));
+    }
+
+    #[test]
+    fn stereo_vu_meter_maps_zones_and_mutes_cleanly() {
+        // 静音归零
+        assert_eq!(map_vu_level(0.95, true), (0.0, VuMeterZone::Safe));
+        // 非有限值与负值防护
+        assert_eq!(map_vu_level(f32::NAN, false), (0.0, VuMeterZone::Safe));
+        assert_eq!(map_vu_level(-0.2, false), (0.0, VuMeterZone::Safe));
+
+        // 翡翠青低电平区
+        let (v_low, z_low) = map_vu_level(0.4, false);
+        assert!(v_low > 0.4 && v_low < 0.7);
+        assert_eq!(z_low, VuMeterZone::Safe);
+
+        // 星光金中电平区
+        let (v_mid, z_mid) = map_vu_level(0.75, false);
+        assert!(v_mid > 0.7 && v_mid < 0.9);
+        assert_eq!(z_mid, VuMeterZone::Warn);
+
+        // 过载绯红区
+        let (v_hot, z_hot) = map_vu_level(0.96, false);
+        assert!(v_hot > 0.9 && v_hot <= 1.0);
+        assert_eq!(z_hot, VuMeterZone::Overload);
+    }
+
+    #[test]
+    fn wave3_edit_builders_parse_pip_and_redact_tts_api_key() {
+        let pip = VideoPipClip {
+            id: "pip-9".to_owned(),
+            name: "透明印章".to_owned(),
+            media_id: "m-pip".to_owned(),
+            start_ms: 500,
+            duration_ms: 2500,
+            x_norm: 0.8,
+            y_norm: 0.2,
+            scale: 0.25,
+            opacity: 0.85,
+            keyframes: Vec::new(),
+        };
+        let add_j = build_edit_add_pip(&pip);
+        assert_eq!(add_j["operation"], "add_pip");
+        assert_eq!(add_j["pip"]["id"], "pip-9");
+        let upd_j = build_edit_update_pip(&pip);
+        assert_eq!(upd_j["operation"], "update_pip");
+        let rm_j = build_edit_remove_pip("pip-9");
+        assert_eq!(rm_j["operation"], "remove_pip");
+        assert_eq!(rm_j["pipId"], "pip-9");
+        let srt_j = build_edit_import_srt("1\n00:00:00,000 --> 00:00:02,000\n测试字幕", true);
+        assert_eq!(srt_j["operation"], "import_srt");
+        assert_eq!(srt_j["replace"], true);
+
+        // parse_project_json 解析 pipClips 并计入总时长
+        let proj = parse_project_json(&json!({
+            "data": {
+                "id": "p-pip",
+                "name": "画中画工程",
+                "updatedAt": "2026-12-03T06:00:00Z",
+                "zoom": 60.0,
+                "canvas": { "width": 1280, "height": 720, "fps": 30 },
+                "clips": [],
+                "pipClips": [pip],
+                "overlays": [],
+                "audioClips": []
+            }
+        }))
+        .expect("parse project with pipClips");
+        assert_eq!(proj.pip_clips.len(), 1);
+        assert_eq!(project_total_duration_ms(&proj), 3000);
+
+        // parse_tts_voices_json & build_tts_synthesize_payload
+        let voices = parse_tts_voices_json(&json!({
+            "data": {
+                "voices": [
+                    { "id": "v1", "name": "月下女声", "category": "studio" }
+                ]
+            }
+        }));
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].name, "月下女声");
+
+        let synth_payload = build_tts_synthesize_payload(
+            TtsProviderKind::OpenAiSpeech,
+            "月落星河",
+            Some("https://example.invalid/v1"),
+            Some("test-placeholder-token"),
+            Some("alloy"),
+            Some("tts-1"),
+            1.15,
+        );
+        assert_eq!(synth_payload["provider"], "open_ai_speech");
+        assert_eq!(synth_payload["text"], "月落星河");
+        assert_eq!(synth_payload["voiceId"], "alloy");
+
+        // Debug 脱敏校验：绝不泄露 api_key 明文
+        let mut st = VideoStudioState::default();
+        assert!(st.tts_base_url.is_empty());
+        assert!(st.tts_api_key.is_empty());
+        st.tts_api_key = "super-secret-value-never-leak".to_owned();
+        let st_dbg = format!("{st:?}");
+        assert!(!st_dbg.contains("super-secret-value-never-leak"));
+        assert!(st_dbg.contains("[REDACTED]"));
+
+        let act = VideoStudioAction::FetchTtsVoices {
+            provider: TtsProviderKind::ElevenLabsCompat,
+            base_url: "https://example.invalid/v1".to_owned(),
+            api_key: "super-secret-value-never-leak".to_owned(),
+        };
+        let act_dbg = format!("{act:?}");
+        assert!(!act_dbg.contains("super-secret-value-never-leak"));
+        assert!(act_dbg.contains("[REDACTED]"));
+
+        let act2 = VideoStudioAction::SynthesizeTtsVoiceover {
+            project_id: "p-1".to_owned(),
+            provider: TtsProviderKind::OpenAiSpeech,
+            base_url: Some("https://example.invalid/v1".to_owned()),
+            api_key: Some("another-secret-never-leak".to_owned()),
+            voice_id: Some("alloy".to_owned()),
+            model_id: None,
+            script: "你好世界".to_owned(),
+            speed: 1.0,
+            attach_subtitles: true,
+            replace_subtitles: false,
+        };
+        let act2_dbg = format!("{act2:?}");
+        assert!(!act2_dbg.contains("another-secret-never-leak"));
+        assert!(act2_dbg.contains("[REDACTED]"));
     }
 }

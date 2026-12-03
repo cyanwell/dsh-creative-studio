@@ -506,7 +506,7 @@
   },
   {
     "name": "studio_video_project",
-    "description": "全链路驱动多轨视频剪辑工程（列举/创建/查看/删除工程、撤销/重做编辑历史 undo/redo、从图库导入图片或视频片段并加 Ken Burns 运镜、应用裁剪/分割/重排/复制片段 duplicate_clip/片段静音 set_clip_mute/滤镜特效/xfade 转场/变速/音量/字幕花字与移动 move_overlay/音轨增删改 update_audio/画幅规格、触发 FFmpeg 工业导出 MP4/WebM）。",
+    "description": "全链路驱动多轨视频剪辑工程（列举/创建/查看/删除工程、撤销/重做编辑历史 undo/redo、从图库导入 V1 片段并加 Ken Burns 运镜、从图库添加 V2 画中画贴纸 attach_pip、应用裁剪/分割/重排/复制片段 duplicate_clip/片段静音 set_clip_mute/滤镜特效/xfade 转场/变速/音量/字幕花字与移动 move_overlay/画中画 add_pip/update_pip/remove_pip/SRT 字幕导入导出 import_srt/export_srt/TTS 配音自动对齐字幕 tts_voiceover/音轨增删改 update_audio/画幅规格、触发 FFmpeg 工业导出 MP4/WebM）。",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -519,17 +519,20 @@
             "get",
             "delete",
             "attach_gallery",
+            "attach_pip",
             "edit",
             "undo",
             "redo",
+            "export_srt",
+            "tts_voiceover",
             "export"
           ],
-          "description": "工程操作类型（必填）：list / create / get / delete / attach_gallery / edit / undo / redo / export。"
+          "description": "工程操作类型（必填）：list / create / get / delete / attach_gallery / attach_pip / edit / undo / redo / export_srt / tts_voiceover / export。"
         },
         "projectId": {
           "type": "string",
           "maxLength": 128,
-          "description": "目标视频工程 id（get / delete / attach_gallery / edit / undo / redo / export 必填）。"
+          "description": "目标视频工程 id（get / delete / attach_gallery / attach_pip / edit / undo / redo / export_srt / tts_voiceover / export 必填）。"
         },
         "name": {
           "type": "string",
@@ -557,18 +560,18 @@
         "jobId": {
           "type": "string",
           "maxLength": 64,
-          "description": "图库作品 jobId UUID（attach_gallery 必填）。"
+          "description": "图库作品 jobId UUID（attach_gallery / attach_pip 必填）。"
         },
         "assetId": {
           "type": "string",
           "maxLength": 64,
-          "description": "图库作品 assetId UUID（attach_gallery 必填）。"
+          "description": "图库作品 assetId UUID（attach_gallery / attach_pip 必填）。"
         },
         "durationMs": {
           "type": "integer",
           "minimum": 100,
           "maximum": 600000,
-          "description": "从图库导入静态图时的片段时长（毫秒）。"
+          "description": "从图库导入静态图时的片段时长（毫秒），或 attach_pip 未传 endMs 时的持续时长。"
         },
         "kenBurns": {
           "type": "string",
@@ -581,10 +584,127 @@
           ],
           "description": "静态图转视频片段时的 Ken Burns 运镜预设。"
         },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800000,
+          "description": "起始时间偏移（毫秒，attach_pip / tts_voiceover 可选，默认 0）。"
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800000,
+          "description": "画中画结束时间（毫秒，attach_pip 可选，默认 4000，须大于 startMs）。"
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "画中画归一化中心横坐标（0.0-1.0，attach_pip 可选，默认 0.68）。"
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "画中画归一化中心纵坐标（0.0-1.0，attach_pip 可选，默认 0.08）。"
+        },
+        "scale": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 2,
+          "description": "画中画缩放比例（0.05-2.0，attach_pip 可选，默认 0.28）。"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "画中画不透明度（0.0-1.0，attach_pip 可选，默认 1.0）。"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "画中画显示名称（attach_pip 可选）。"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "eleven_labs_compat",
+            "open_ai_speech",
+            "windows_sapi"
+          ],
+          "description": "TTS 配音通道（action=tts_voiceover 必填）：eleven_labs_compat / open_ai_speech / windows_sapi。"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "TTS 配音脚本文本（action=tts_voiceover 必填，≤10000 字）。"
+        },
+        "baseUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "外部 TTS 服务基址（eleven_labs_compat / open_ai_speech 必填；外部仅 HTTPS，HTTP 仅允许本机回环）。"
+        },
+        "apiKey": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "外部 TTS 服务 API Key（eleven_labs_compat / open_ai_speech 必填；不落盘且严格脱敏）。"
+        },
+        "voiceId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标音色 id（tts_voiceover 可选）。"
+        },
+        "voiceName": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标音色名称（tts_voiceover 可选，支持按名称模糊匹配）。"
+        },
+        "modelId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "可选 TTS 模型标识。"
+        },
+        "speed": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 4,
+          "description": "TTS 语速倍率（0.25-4.0）。"
+        },
+        "stability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "ElevenLabs stability 参数（0.0-1.0）。"
+        },
+        "similarityBoost": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "ElevenLabs similarity_boost 参数（0.0-1.0）。"
+        },
+        "volume": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "description": "TTS 配音写入 A1 音轨的音量倍率（0.0-2.0，默认 1.0）。"
+        },
+        "attachSubtitles": {
+          "type": "boolean",
+          "description": "tts_voiceover 是否自动对齐并写入 T1 字幕（默认 true）。"
+        },
+        "replaceSubtitles": {
+          "type": "boolean",
+          "description": "tts_voiceover 是否先清空工程已有 T1 字幕（默认 false）。"
+        },
+        "clipName": {
+          "type": "string",
+          "maxLength": 180,
+          "description": "tts_voiceover 写入 A1 音轨的片段名称（可选）。"
+        },
         "edit": {
           "type": "object",
           "additionalProperties": true,
-          "description": "单条 VideoEdit 对象（action=edit 时必填，tag 字段为 operation，其余字段为 camelCase）：trim(clipId,startMs,endMs) / split(clipId,atMs) / reorder(clipId,toIndex) / delete(clipId) / duplicate_clip(clipId) / set_clip_mute(clipId,muted) / zoom(scale) / set_effects(clipId,effects) / set_transition(clipId,transition) / set_speed(clipId,speed) / set_volume(clipId,volume) / set_ken_burns(clipId,motion) / set_clip_duration(clipId,durationMs) / add_overlay(overlay) / update_overlay(overlay) / move_overlay(overlayId,startMs,endMs) / remove_overlay(overlayId) / add_audio(audio) / update_audio(audio) / remove_audio(audioId) / set_canvas_spec(spec)。示例：{\"operation\":\"duplicate_clip\",\"clipId\":\"...\"}、{\"operation\":\"set_clip_mute\",\"clipId\":\"...\",\"muted\":true}、{\"operation\":\"move_overlay\",\"overlayId\":\"...\",\"startMs\":0,\"endMs\":2000}、{\"operation\":\"update_audio\",\"audio\":{...}}。"
+          "description": "单条 VideoEdit 对象（action=edit 时必填，tag 字段为 operation，其余字段为 camelCase）：trim(clipId,startMs,endMs) / split(clipId,atMs) / reorder(clipId,toIndex) / delete(clipId) / duplicate_clip(clipId) / set_clip_mute(clipId,muted) / zoom(scale) / set_effects(clipId,effects) / set_transition(clipId,transition) / set_speed(clipId,speed) / set_volume(clipId,volume) / set_ken_burns(clipId,motion) / set_clip_duration(clipId,durationMs) / add_overlay(overlay) / update_overlay(overlay) / move_overlay(overlayId,startMs,endMs) / remove_overlay(overlayId) / add_audio(audio) / update_audio(audio) / remove_audio(audioId) / add_pip(pip) / update_pip(pip) / remove_pip(pipId) / import_srt(srt,replace) / set_canvas_spec(spec)。示例：{\"operation\":\"duplicate_clip\",\"clipId\":\"...\"}、{\"operation\":\"set_clip_mute\",\"clipId\":\"...\",\"muted\":true}、{\"operation\":\"move_overlay\",\"overlayId\":\"...\",\"startMs\":0,\"endMs\":2000}、{\"operation\":\"update_audio\",\"audio\":{...}}、{\"operation\":\"add_pip\",\"pip\":{...}}、{\"operation\":\"import_srt\",\"srt\":\"1\\n00:00:00,000 --> 00:00:02,000\\n你好\\n\",\"replace\":false}。"
         },
         "format": {
           "type": "string",
@@ -673,6 +793,184 @@
           "description": "是否生成对应反向提示词，默认 true。"
         }
       }
+    }
+  },
+  {
+    "name": "studio_midi_project",
+    "description": "全链路驱动离线 MIDI 多轨编曲与合成工坊：列举内置风格模板（templates）、列举/创建/查看/删除 MIDI 工程、应用结构化音轨与音符编辑（edit: set_meta / add_track / update_track / remove_track / add_notes / update_note / remove_notes / clear_track / replace_tracks，支持 8 种内置合成音色）、撤销/重做（undo/redo）、纯本地合成 WAV 并输出节拍点（render_wav）、一键渲染并注入视频工程 A1 音轨实现声画节拍联动（send_to_video）、导出/导入标准 SMF MIDI 文件（export_mid / import_mid）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "templates",
+            "list",
+            "create",
+            "get",
+            "edit",
+            "undo",
+            "redo",
+            "render_wav",
+            "send_to_video",
+            "export_mid",
+            "import_mid",
+            "delete"
+          ],
+          "description": "MIDI 工程操作类型（必填）：templates / list / create / get / edit / undo / redo / render_wav / send_to_video / export_mid / import_mid / delete。"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标 MIDI 工程 id（get / edit / undo / redo / render_wav / send_to_video / export_mid / delete 必填）。"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "MIDI 工程名称（create / import_mid 时可选，≤120 字）。"
+        },
+        "bpm": {
+          "type": "number",
+          "minimum": 30,
+          "maximum": 300,
+          "description": "工程曲速 BPM（create 时可选，30-300，省略时使用模板默认或 112）。"
+        },
+        "templateId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "内置编曲模板 id（create 时可选，先用 action=\"templates\" 查询可用模板）。"
+        },
+        "edit": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "单条 MidiEdit 对象（action=edit 时必填，tag 字段为 operation，其余字段为 camelCase）：set_meta(name/bpm/timeSigNum/timeSigDen/scaleRoot/scaleKind/loopEnabled/loopStartTick/loopEndTick) / add_track(track) / update_track(trackId,name/instrument/volume/pan/muted/solo/colorHex) / remove_track(trackId) / add_notes(trackId,notes:[{pitch,startTick,durationTick,velocity}]) / update_note(trackId,note) / remove_notes(trackId,noteIds) / clear_track(trackId) / replace_tracks(tracks)。支持 8 种内置合成音色 slug（snake_case）：moonlight_piano（月光钢琴）/ celesta_box（星尘八音盒）/ warm_pad（温暖铺底）/ electric_piano（罗德斯电钢）/ pluck_harp（琉璃竖琴）/ synth_bass（深潜合成贝斯）/ string_ensemble（丝绒弦乐群）/ drum_kit（律动鼓组）。"
+        },
+        "videoProjectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标视频工程 id（action=send_to_video 时必填，渲染 WAV 后直接挂入该视频工程 A1 音轨）。"
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800000,
+          "description": "注入视频工程 A1 音轨的起始时间偏移（毫秒，action=send_to_video 时可选，默认 0）。"
+        },
+        "volume": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "description": "注入视频工程 A1 音轨的音量倍率（0.0-2.0，action=send_to_video 时可选，默认 0.85）。"
+        },
+        "midBase64": {
+          "type": "string",
+          "maxLength": 6000000,
+          "description": "标准 MIDI 文件（.mid / SMF）的 Base64 内容（action=import_mid 时必填，解码后上限 4 MiB）。"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "studio_storyboard",
+    "description": "剧本分镜流水线导演工具：从灵感/脚本文本智能拆镜生成分镜工程（create）、列举/读取/更新/删除分镜工程（list / get / update / delete）、为分镜镜头绑定图库作品素材（bind_shot），以及一键装配成多轨视频工程（assemble：自动挂载 V1 片段+Ken Burns 运镜+导演风格滤镜+转场+T1 字幕+可选 MIDI 原创配乐）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "create",
+            "get",
+            "update",
+            "bind_shot",
+            "assemble",
+            "delete"
+          ],
+          "description": "分镜操作类型（必填）：list / create / get / update / bind_shot / assemble / delete。"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标分镜工程 id（get / update / bind_shot / assemble / delete 必填）。"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "分镜工程标题（create 必填，update 可选，≤120 字）。"
+        },
+        "script": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "灵感或完整剧本内容（create 必填，update 可选，≤20000 字）。"
+        },
+        "stylePreset": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "导演视觉风格预设（create / update 可选，如 moonlight_cinema / cyber_pulse / film_orange / vintage_film / monochrome_art）。"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 3840,
+          "description": "画幅宽（create 可选，64-3840 偶数，默认 1280）。"
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 3840,
+          "description": "画幅高（create 可选，64-3840 偶数，默认 720）。"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 60,
+          "description": "帧率（create 可选，10-60，默认 30）。"
+        },
+        "bgmTemplateId": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "可选内置 MIDI 配乐模板 id（assemble 时自动合成配乐并注入 A1 音轨）。"
+        },
+        "targetShots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24,
+          "description": "期望拆镜数（create 可选，1-24；省略时按剧本自动规划 3-8 镜）。"
+        },
+        "shots": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "description": "结构化分镜列表（update 可选，含 id/index/title/kind/visualPrompt/narration/durationMs/kenBurns/transition 等字段）。"
+        },
+        "shotId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标分镜镜头 id（bind_shot 必填）。"
+        },
+        "jobId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库作品 jobId UUID（bind_shot 必填）。"
+        },
+        "assetId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "图库作品 assetId UUID（bind_shot 必填）。"
+        }
+      },
+      "required": [
+        "action"
+      ]
     }
   }
 ]
