@@ -10,8 +10,8 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-    pos2, vec2,
+    self, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2,
+    vec2,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -460,16 +460,18 @@ pub enum TimelineInspectorTab {
     Effects,
     Motion,
     Overlays,
+    Audio,
 }
 
 impl TimelineInspectorTab {
-    pub const ALL: [Self; 3] = [Self::Effects, Self::Motion, Self::Overlays];
+    pub const ALL: [Self; 4] = [Self::Effects, Self::Motion, Self::Overlays, Self::Audio];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Effects => "调色特效",
-            Self::Motion => "转场变速",
-            Self::Overlays => "花字字幕",
+            Self::Effects => "调色",
+            Self::Motion => "转场",
+            Self::Overlays => "花字",
+            Self::Audio => "音轨",
         }
     }
 }
@@ -484,6 +486,10 @@ pub struct VideoProjectView {
     pub canvas_width: u32,
     pub canvas_height: u32,
     pub canvas_fps: u32,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_count: usize,
+    pub redo_count: usize,
     pub clips: Vec<VideoClipView>,
     pub overlays: Vec<OverlayView>,
     pub audio_clips: Vec<AudioClipView>,
@@ -502,6 +508,7 @@ pub struct VideoClipView {
     pub out_ms: u64,
     pub speed: f32,
     pub volume: f32,
+    pub muted: bool,
     pub preset: String,
     pub brightness: f32,
     pub contrast: f32,
@@ -560,6 +567,7 @@ pub struct AudioClipView {
     pub id: String,
     pub media_id: String,
     pub name: String,
+    pub source_duration_ms: u64,
     pub start_ms: u64,
     pub in_ms: u64,
     pub out_ms: u64,
@@ -571,6 +579,27 @@ pub struct AudioClipView {
 impl AudioClipView {
     pub fn duration_ms(&self) -> u64 {
         self.out_ms.saturating_sub(self.in_ms).max(200)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.volume <= 0.001
+    }
+
+    pub fn to_video_audio_clip(&self) -> VideoAudioClip {
+        let safe_src = self.source_duration_ms.max(self.out_ms).max(200);
+        let safe_out = self.out_ms.min(safe_src).max(self.in_ms.saturating_add(1));
+        VideoAudioClip {
+            id: self.id.clone(),
+            media_id: self.media_id.clone(),
+            name: self.name.clone(),
+            source_duration_ms: safe_src,
+            start_ms: self.start_ms,
+            in_ms: self.in_ms.min(safe_out.saturating_sub(1)),
+            out_ms: safe_out,
+            volume: self.volume.clamp(0.0, 2.0),
+            fade_in_ms: self.fade_in_ms,
+            fade_out_ms: self.fade_out_ms,
+        }
     }
 }
 
@@ -720,6 +749,12 @@ pub enum VideoStudioAction {
         project_id: String,
         edit_json: Value,
     },
+    UndoProject {
+        project_id: String,
+    },
+    RedoProject {
+        project_id: String,
+    },
     RequestFramePreview {
         project_id: String,
         at_ms: u64,
@@ -742,6 +777,38 @@ pub enum VideoStudioAction {
     EnableVideoExport,
 }
 
+/// V1 片段左右边缘拖拽方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrimEdge {
+    Left,
+    Right,
+}
+
+/// V1 片段边缘实时裁剪拖拽临时状态（60fps 纯前端预览，松手一次性发 `trim`）。
+#[derive(Clone, Debug, PartialEq)]
+struct ClipTrimDrag {
+    clip_id: String,
+    edge: TrimEdge,
+    origin_pointer_x: f32,
+    orig_in_ms: u64,
+    orig_out_ms: u64,
+    preview_in_ms: u64,
+    preview_out_ms: u64,
+    source_duration_ms: u64,
+    speed: f32,
+}
+
+/// T1 字幕水平平移拖拽临时状态（60fps 纯前端预览，松手一次性发 `move_overlay`）。
+#[derive(Clone, Debug, PartialEq)]
+struct OverlayMoveDrag {
+    overlay_id: String,
+    origin_pointer_x: f32,
+    orig_start_ms: u64,
+    orig_end_ms: u64,
+    preview_start_ms: u64,
+    preview_end_ms: u64,
+}
+
 /// 视频工坊持久化前端状态。
 #[derive(Clone, Debug)]
 pub struct VideoStudioState {
@@ -749,6 +816,11 @@ pub struct VideoStudioState {
     pub inspector_tab: TimelineInspectorTab,
     pub playhead_ms: u64,
     pub playing: bool,
+    pub playback_rate: f32,
+    pub show_shortcuts_help: bool,
+    pub shortcut_toast: Option<(String, f64)>,
+    pub timeline_auto_follow: bool,
+    pub timeline_zoom: f32,
     pub selected_clip_id: Option<String>,
     pub selected_overlay_id: Option<String>,
     pub selected_audio_id: Option<String>,
@@ -774,6 +846,15 @@ pub struct VideoStudioState {
     pub edit_in_ms: u64,
     pub edit_out_ms: u64,
     pub edit_still_duration_ms: u64,
+
+    // A1 音频检视器编辑缓冲
+    synced_audio_id: Option<String>,
+    pub edit_audio_start_ms: u64,
+    pub edit_audio_volume: f32,
+    pub edit_audio_fade_in_ms: u64,
+    pub edit_audio_fade_out_ms: u64,
+    pub edit_audio_muted: bool,
+    edit_audio_pre_mute_volume: f32,
 
     // 花字新增表单
     pub overlay_text: String,
@@ -815,9 +896,12 @@ pub struct VideoStudioState {
     // 导出选项
     pub export_format: String,
 
-    // 内部高精度播放时钟与节流
+    // 内部高精度播放时钟、时间轴滚动与拖拽状态
     playhead_frac_ms: f64,
     last_preview_sent_ms: Option<u64>,
+    timeline_scroll_x: f32,
+    clip_trim_drag: Option<ClipTrimDrag>,
+    overlay_move_drag: Option<OverlayMoveDrag>,
 }
 
 impl Default for VideoStudioState {
@@ -836,6 +920,11 @@ impl Default for VideoStudioState {
             inspector_tab: TimelineInspectorTab::Effects,
             playhead_ms: 0,
             playing: false,
+            playback_rate: 1.0,
+            show_shortcuts_help: false,
+            shortcut_toast: None,
+            timeline_auto_follow: true,
+            timeline_zoom: 1.0,
             selected_clip_id: None,
             selected_overlay_id: None,
             selected_audio_id: None,
@@ -858,6 +947,14 @@ impl Default for VideoStudioState {
             edit_in_ms: 0,
             edit_out_ms: 3000,
             edit_still_duration_ms: 3500,
+
+            synced_audio_id: None,
+            edit_audio_start_ms: 0,
+            edit_audio_volume: 0.85,
+            edit_audio_fade_in_ms: 400,
+            edit_audio_fade_out_ms: 600,
+            edit_audio_muted: false,
+            edit_audio_pre_mute_volume: 0.85,
 
             overlay_text: "月下清辉 · 视觉企划".to_owned(),
             overlay_start_ms: 0,
@@ -897,6 +994,9 @@ impl Default for VideoStudioState {
 
             playhead_frac_ms: 0.0,
             last_preview_sent_ms: None,
+            timeline_scroll_x: 0.0,
+            clip_trim_drag: None,
+            overlay_move_drag: None,
         }
     }
 }
@@ -1141,12 +1241,198 @@ pub fn build_edit_remove_audio(audio_id: &str) -> Value {
     })
 }
 
+/// 构造 `DuplicateClip` 编辑 JSON。
+pub fn build_edit_duplicate_clip(clip_id: &str) -> Value {
+    json!({
+        "operation": "duplicate_clip",
+        "clipId": clip_id,
+    })
+}
+
+/// 构造 `SetClipMute` 编辑 JSON。
+pub fn build_edit_set_clip_mute(clip_id: &str, muted: bool) -> Value {
+    json!({
+        "operation": "set_clip_mute",
+        "clipId": clip_id,
+        "muted": muted,
+    })
+}
+
+/// 构造 `MoveOverlay` 编辑 JSON。
+pub fn build_edit_move_overlay(overlay_id: &str, start_ms: u64, end_ms: u64) -> Value {
+    let safe_end = end_ms.max(start_ms.saturating_add(100));
+    json!({
+        "operation": "move_overlay",
+        "overlayId": overlay_id,
+        "startMs": start_ms,
+        "endMs": safe_end,
+    })
+}
+
+/// 构造 `UpdateAudio` 编辑 JSON（严格使用 `VideoAudioClip` 10 字段契约，零多余键）。
+pub fn build_edit_update_audio(audio: &VideoAudioClip) -> Value {
+    json!({
+        "operation": "update_audio",
+        "audio": audio,
+    })
+}
+
 /// 构造 `SetCanvasSpec` 编辑 JSON（字段名与后端 `VideoEdit::SetCanvasSpec` 严格一致为 `spec`）。
 pub fn build_edit_set_canvas_spec(width: u32, height: u32, fps: u32) -> Value {
     json!({
         "operation": "set_canvas_spec",
         "spec": VideoCanvasSpec { width, height, fps },
     })
+}
+
+/// 计算单帧或粗调（Shift）步进毫秒数。
+pub fn frame_step_ms(fps: u32, coarse: bool) -> u64 {
+    if coarse {
+        500
+    } else {
+        (1000.0 / (fps.clamp(10, 60) as f64)).round().max(1.0) as u64
+    }
+}
+
+/// J/K/L 专业穿梭播放控制：按 `L` 时若未播放则以 `1.0×` 开播，已在播放则循环切换 `1.0× → 2.0× → 4.0×`。
+pub fn next_shuttle_forward(playing: bool, current_rate: f32) -> (bool, f32) {
+    if !playing {
+        (true, 1.0)
+    } else if current_rate < 1.5 {
+        (true, 2.0)
+    } else if current_rate < 3.0 {
+        (true, 4.0)
+    } else {
+        (true, 1.0)
+    }
+}
+
+/// `[` / `]` 快捷键：将指定 V1 片段的入点（`trim_in = true`）或出点（`trim_in = false`）
+/// 快速裁切到当前 `playhead_ms`，保证至少保留 100ms 有效时长。
+pub fn compute_quick_trim_to_playhead(
+    project: &VideoProjectView,
+    clip_id: &str,
+    playhead_ms: u64,
+    trim_in: bool,
+) -> Result<(u64, u64), &'static str> {
+    let (spans, _) = compute_v1_layout(&project.clips, project.canvas_fps);
+    let Some((clip_idx, clip)) = project.clips.iter().enumerate().find(|(_, c)| c.id == clip_id)
+    else {
+        return Err("请先选中需要裁切的 V1 片段");
+    };
+    let Some(span) = spans.get(clip_idx) else {
+        return Err("未找到选中片段的时间线跨度");
+    };
+    if playhead_ms <= span.start_ms || playhead_ms >= span.end_ms {
+        return Err("请将播放头移至选中片段内部再裁切");
+    }
+    let speed = clip.speed.clamp(0.25, 4.0) as f64;
+    let rel_tl = playhead_ms.saturating_sub(span.start_ms);
+    let max_src = clip.source_duration_ms.max(clip.out_ms);
+    let src_at = clip
+        .in_ms
+        .saturating_add(((rel_tl as f64) * speed).round() as u64)
+        .min(max_src);
+    let min_src_span = (100.0 * speed).ceil().max(100.0) as u64;
+
+    if trim_in {
+        if clip.out_ms <= min_src_span {
+            return Err("片段有效时长过短，无法继续裁切入点");
+        }
+        let max_in = clip.out_ms.saturating_sub(min_src_span);
+        let new_in = src_at.clamp(0, max_in);
+        if clip.out_ms.saturating_sub(new_in) < 100 {
+            return Err("片段至少需要保留 100ms 有效时长");
+        }
+        Ok((new_in, clip.out_ms))
+    } else {
+        let min_out = clip.in_ms.saturating_add(min_src_span);
+        if min_out > max_src {
+            return Err("片段有效时长过短，无法继续裁切出点");
+        }
+        let new_out = src_at.clamp(min_out, max_src);
+        if new_out.saturating_sub(clip.in_ms) < 100 {
+            return Err("片段至少需要保留 100ms 有效时长");
+        }
+        Ok((clip.in_ms, new_out))
+    }
+}
+
+/// V1 片段左右边缘拖拽裁剪换算：根据时间线增量毫秒计算合法 `(new_in_ms, new_out_ms)`。
+pub fn compute_drag_trim_bounds(
+    orig_in_ms: u64,
+    orig_out_ms: u64,
+    source_duration_ms: u64,
+    speed: f32,
+    delta_timeline_ms: i64,
+    trim_left: bool,
+) -> (u64, u64) {
+    let speed_f = speed.clamp(0.25, 4.0) as f64;
+    let delta_src = ((delta_timeline_ms as f64) * speed_f).round() as i64;
+    let min_span = (100.0 * speed_f).ceil().max(100.0) as u64;
+    let max_src = source_duration_ms.max(orig_out_ms).max(100);
+    if trim_left {
+        let max_in = orig_out_ms.saturating_sub(min_span);
+        let new_in = (orig_in_ms as i64)
+            .saturating_add(delta_src)
+            .clamp(0, max_in as i64) as u64;
+        (new_in, orig_out_ms)
+    } else {
+        let min_out = orig_in_ms.saturating_add(min_span).min(max_src);
+        let new_out = (orig_out_ms as i64)
+            .saturating_add(delta_src)
+            .clamp(min_out as i64, max_src as i64) as u64;
+        (orig_in_ms, new_out)
+    }
+}
+
+/// T1 字幕水平平移换算：严格保持时长不变并钳位起点 `>= 0`。
+pub fn compute_overlay_drag_range(
+    orig_start_ms: u64,
+    orig_end_ms: u64,
+    delta_ms: i64,
+) -> (u64, u64) {
+    let duration = orig_end_ms.saturating_sub(orig_start_ms).max(100);
+    let new_start = (orig_start_ms as i64).saturating_add(delta_ms).max(0) as u64;
+    (new_start, new_start.saturating_add(duration))
+}
+
+/// 生成 A1 音频片段第 `bar_idx` 根确定性风格化波形竖条的归一化振幅（0.0..=1.0），
+/// 融合音频 id 哈希纹理、音量系数以及淡入/淡出包络斜坡。
+pub fn audio_waveform_envelope(
+    audio_id: &str,
+    bar_idx: u32,
+    total_bars: u32,
+    duration_ms: u64,
+    volume: f32,
+    fade_in_ms: u64,
+    fade_out_ms: u64,
+) -> f32 {
+    if volume <= 0.001 || total_bars == 0 {
+        return 0.0;
+    }
+    let seed: u32 = audio_id
+        .bytes()
+        .fold(2166136261u32, |h, b| h.wrapping_mul(16777619) ^ b as u32);
+    let coarse = wave_hash(seed ^ (bar_idx / 4).wrapping_mul(131));
+    let fine = wave_hash(seed.wrapping_add(bar_idx.wrapping_mul(37)));
+    let raw = 0.18 + 0.32 * coarse + 0.50 * fine;
+
+    let dur = duration_ms.max(1) as f64;
+    let t_ms = ((bar_idx as f64 + 0.5) / (total_bars as f64)) * dur;
+    let in_gain = if fade_in_ms > 0 && t_ms < fade_in_ms as f64 {
+        (t_ms / fade_in_ms as f64).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let rem_ms = (dur - t_ms).max(0.0);
+    let out_gain = if fade_out_ms > 0 && rem_ms < fade_out_ms as f64 {
+        (rem_ms / fade_out_ms as f64).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let vol_gain = (volume.clamp(0.0, 2.0) * 0.72).clamp(0.0, 1.0);
+    (raw * in_gain * out_gain * vol_gain).clamp(0.0, 1.0)
 }
 
 /// 从 Core `/api/v1/video/projects` 响应解析工程列表（兼容 `{ data: [...] }` / `{ data: { projects: [...] } }` / 裸数组）。
@@ -1199,6 +1485,23 @@ pub fn parse_project_json(val: &Value) -> Option<VideoProjectView> {
         .and_then(Value::as_u64)
         .unwrap_or(30) as u32;
 
+    let undo_count = root
+        .get("undoCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let redo_count = root
+        .get("redoCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let can_undo = root
+        .get("canUndo")
+        .and_then(Value::as_bool)
+        .unwrap_or(undo_count > 0);
+    let can_redo = root
+        .get("canRedo")
+        .and_then(Value::as_bool)
+        .unwrap_or(redo_count > 0);
+
     let clips = root
         .get("clips")
         .and_then(Value::as_array)
@@ -1225,6 +1528,10 @@ pub fn parse_project_json(val: &Value) -> Option<VideoProjectView> {
         canvas_width,
         canvas_height,
         canvas_fps,
+        can_undo,
+        can_redo,
+        undo_count,
+        redo_count,
         clips,
         overlays,
         audio_clips,
@@ -1269,6 +1576,7 @@ fn parse_clip_json(idx: usize, c: &Value) -> VideoClipView {
         .unwrap_or(source_duration_ms.max(in_ms + 500));
     let speed = c.get("speed").and_then(Value::as_f64).unwrap_or(1.0) as f32;
     let volume = c.get("volume").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+    let muted = c.get("muted").and_then(Value::as_bool).unwrap_or(false);
 
     let eff = c.get("effects");
     let preset = eff
@@ -1338,6 +1646,7 @@ fn parse_clip_json(idx: usize, c: &Value) -> VideoClipView {
         out_ms,
         speed,
         volume,
+        muted,
         preset,
         brightness,
         contrast,
@@ -1401,11 +1710,20 @@ fn parse_audio_clip_json(a: &Value) -> Option<AudioClipView> {
         .to_owned();
     let start_ms = a.get("startMs").and_then(Value::as_u64).unwrap_or(0);
     let in_ms = a.get("inMs").and_then(Value::as_u64).unwrap_or(0);
-    let out_ms = a
+    let raw_out = a
         .get("outMs")
         .or_else(|| a.get("sourceDurationMs"))
+        .or_else(|| a.get("durationMs"))
         .and_then(Value::as_u64)
         .unwrap_or(in_ms + 5000);
+    let source_duration_ms = a
+        .get("sourceDurationMs")
+        .or_else(|| a.get("durationMs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(raw_out)
+        .max(raw_out)
+        .max(in_ms + 200);
+    let out_ms = raw_out.max(in_ms + 1).min(source_duration_ms);
     let volume = a.get("volume").and_then(Value::as_f64).unwrap_or(1.0) as f32;
     let fade_in_ms = a.get("fadeInMs").and_then(Value::as_u64).unwrap_or(0);
     let fade_out_ms = a.get("fadeOutMs").and_then(Value::as_u64).unwrap_or(0);
@@ -1413,6 +1731,7 @@ fn parse_audio_clip_json(a: &Value) -> Option<AudioClipView> {
         id,
         media_id,
         name,
+        source_duration_ms,
         start_ms,
         in_ms,
         out_ms,
@@ -1759,28 +2078,38 @@ pub fn draw_video_studio(
         }
     }
 
-    // 实时播放推进引擎（仅在多轨剪辑台且处于播放态时按真实 dt 60fps 丝滑推进，绝不向控制面狂塞抽帧 HTTP）
+    // 实时播放推进引擎（仅在多轨剪辑台且处于播放态时按真实 dt × playback_rate 60fps 丝滑推进，绝不向控制面狂塞抽帧 HTTP）
     if state.active_tab != VideoSubTab::Timeline {
         state.playing = false;
+        state.playback_rate = 1.0;
+        state.show_shortcuts_help = false;
     }
     if state.active_tab == VideoSubTab::Timeline && state.playing {
         if let Some(project) = current_project {
             let total = project_total_duration_ms(project);
             if total == 0 {
                 state.playing = false;
+                state.playback_rate = 1.0;
                 state.playhead_frac_ms = 0.0;
             } else {
                 let dt_s = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05) as f64;
+                let rate = if state.playback_rate.is_finite() && state.playback_rate > 0.0 {
+                    state.playback_rate.clamp(0.25, 4.0) as f64
+                } else {
+                    state.playback_rate = 1.0;
+                    1.0
+                };
                 let base_ms = if (state.playhead_frac_ms - state.playhead_ms as f64).abs() > 2.0 {
                     state.playhead_ms as f64
                 } else {
                     state.playhead_frac_ms
                 };
-                let next_f = base_ms + dt_s * 1000.0;
+                let next_f = base_ms + dt_s * 1000.0 * rate;
                 if next_f >= total as f64 {
                     state.playhead_ms = 0;
                     state.playhead_frac_ms = 0.0;
                     state.playing = false;
+                    state.playback_rate = 1.0;
                 } else {
                     state.playhead_frac_ms = next_f;
                     state.playhead_ms = next_f.round() as u64;
@@ -1789,6 +2118,7 @@ pub fn draw_video_studio(
             }
         } else {
             state.playing = false;
+            state.playback_rate = 1.0;
             state.playhead_frac_ms = 0.0;
         }
     } else {
@@ -1853,6 +2183,11 @@ pub fn draw_video_studio(
         VideoSubTab::ExportHub => {
             draw_export_hub_workspace(ui, state, ctx, current_project, &mut actions);
         }
+    }
+
+    // 3. 快捷键速查浮卡（月光琉璃半透明层）
+    if state.show_shortcuts_help {
+        draw_shortcuts_help_modal(ui.ctx(), state);
     }
 
     actions
@@ -1920,7 +2255,7 @@ fn draw_studio_header(
                         theme::glass_sunken()
                             .inner_margin(Margin::symmetric(8, 3))
                             .stroke(Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 if ctx.hw_accelerated {
                                     Color32::from_rgba_unmultiplied(110, 224, 190, 118)
                                 } else {
@@ -1972,14 +2307,15 @@ fn draw_timeline_workspace(
     current_project: Option<&VideoProjectView>,
     actions: &mut Vec<VideoStudioAction>,
 ) {
-    // 若当前选中片段已不在工程中，自动切到首个片段
+    // 若当前选中片段/字幕/音频已不在工程中，自动同步修正
     if let Some(project) = current_project {
-        let valid = state
+        let valid_clip = state
             .selected_clip_id
             .as_deref()
             .is_some_and(|cid| project.clips.iter().any(|c| c.id == cid));
-        if !valid {
+        if !valid_clip {
             state.selected_clip_id = project.clips.first().map(|c| c.id.clone());
+            state.synced_clip_id = None;
         }
         if let Some(sel_id) = state.selected_clip_id.as_deref() {
             if state.synced_clip_id.as_deref() != Some(sel_id) {
@@ -1988,15 +2324,42 @@ fn draw_timeline_workspace(
                 }
             }
         }
+        if state
+            .selected_overlay_id
+            .as_deref()
+            .is_some_and(|oid| !project.overlays.iter().any(|o| o.id == oid))
+        {
+            state.selected_overlay_id = None;
+        }
+        let valid_audio = state
+            .selected_audio_id
+            .as_deref()
+            .is_some_and(|aid| project.audio_clips.iter().any(|a| a.id == aid));
+        if !valid_audio {
+            state.selected_audio_id = None;
+            state.synced_audio_id = None;
+        } else if let Some(sel_aid) = state.selected_audio_id.as_deref() {
+            if state.synced_audio_id.as_deref() != Some(sel_aid) {
+                if let Some(ac) = project.audio_clips.iter().find(|a| a.id == sel_aid) {
+                    sync_inspector_from_audio(state, ac);
+                }
+            }
+        }
     } else {
         state.selected_clip_id = None;
         state.synced_clip_id = None;
+        state.selected_overlay_id = None;
+        state.selected_audio_id = None;
+        state.synced_audio_id = None;
     }
 
+    // 专业 NLE 快捷键调度（仅在多轨剪辑台、非文本输入焦点且存在活动工程时响应）
+    handle_timeline_shortcuts(ui, state, ctx, current_project, actions);
+
     let total_w = ui.available_width();
-    let total_h = ui.available_height().max(520.0);
-    let timeline_h = 204.0_f32;
-    let upper_h = (total_h - timeline_h - 10.0).max(296.0);
+    let total_h = ui.available_height().max(540.0);
+    let timeline_h = 238.0_f32;
+    let upper_h = (total_h - timeline_h - 10.0).max(292.0);
     let gap = 10.0_f32;
     let left_w = 218.0_f32.min((total_w * 0.22).max(190.0));
     let right_w = 308.0_f32.min((total_w * 0.30).max(252.0));
@@ -2048,6 +2411,600 @@ fn sync_inspector_from_clip(state: &mut VideoStudioState, clip: &VideoClipView) 
     state.edit_in_ms = clip.in_ms;
     state.edit_out_ms = clip.out_ms.max(clip.in_ms + 200);
     state.edit_still_duration_ms = clip.out_ms.saturating_sub(clip.in_ms).clamp(500, 30_000);
+}
+
+fn sync_inspector_from_audio(state: &mut VideoStudioState, ac: &AudioClipView) {
+    state.synced_audio_id = Some(ac.id.clone());
+    state.edit_audio_start_ms = ac.start_ms;
+    state.edit_audio_volume = ac.volume.clamp(0.0, 2.0);
+    state.edit_audio_muted = ac.is_muted();
+    if ac.volume > 0.05 {
+        state.edit_audio_pre_mute_volume = ac.volume.clamp(0.1, 2.0);
+    }
+    state.edit_audio_fade_in_ms = ac.fade_in_ms;
+    state.edit_audio_fade_out_ms = ac.fade_out_ms;
+}
+
+fn trigger_shortcut_toast(ui: &egui::Ui, state: &mut VideoStudioState, label: impl Into<String>) {
+    let now = ui.ctx().input(|i| i.time);
+    state.shortcut_toast = Some((label.into(), now));
+    ui.ctx().request_repaint();
+}
+
+/// 专业 NLE 键盘快捷键引擎：仅在 `Timeline` 页签、非文本框输入焦点且存在活动工程时生效。
+fn handle_timeline_shortcuts(
+    ui: &egui::Ui,
+    state: &mut VideoStudioState,
+    ctx: &VideoStudioContext<'_>,
+    current_project: Option<&VideoProjectView>,
+    actions: &mut Vec<VideoStudioAction>,
+) {
+    if state.active_tab != VideoSubTab::Timeline || ui.ctx().wants_keyboard_input() {
+        return;
+    }
+
+    // 浮卡开启时优先响应 Esc 关闭
+    if state.show_shortcuts_help && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.show_shortcuts_help = false;
+        return;
+    }
+
+    let Some(project) = current_project else {
+        return;
+    };
+
+    let (
+        ctrl,
+        shift,
+        alt,
+        key_f1,
+        key_question,
+        key_z,
+        key_y,
+        key_b,
+        key_s,
+        key_space,
+        key_k,
+        key_l,
+        key_j,
+        key_left,
+        key_right,
+        key_home,
+        key_end,
+        key_delete,
+        key_open_bracket,
+        key_close_bracket,
+        key_zoom_in,
+        key_zoom_out,
+    ) = ui.ctx().input(|i| {
+        let m = i.modifiers;
+        let ctrl = m.command || m.ctrl;
+        let question_evt = i
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if t == "?" || t == "？"));
+        let key_question = i.key_pressed(egui::Key::Questionmark)
+            || (m.shift && i.key_pressed(egui::Key::Slash))
+            || question_evt;
+        (
+            ctrl,
+            m.shift,
+            m.alt,
+            i.key_pressed(egui::Key::F1),
+            key_question,
+            i.key_pressed(egui::Key::Z),
+            i.key_pressed(egui::Key::Y),
+            i.key_pressed(egui::Key::B),
+            i.key_pressed(egui::Key::S),
+            i.key_pressed(egui::Key::Space),
+            i.key_pressed(egui::Key::K),
+            i.key_pressed(egui::Key::L),
+            i.key_pressed(egui::Key::J),
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::Home),
+            i.key_pressed(egui::Key::End),
+            i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+            i.key_pressed(egui::Key::OpenBracket),
+            i.key_pressed(egui::Key::CloseBracket),
+            i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus),
+            i.key_pressed(egui::Key::Minus),
+        )
+    });
+
+    // F1 / ? 开关快捷键速查卡
+    if key_f1 || (!ctrl && !alt && key_question) {
+        state.show_shortcuts_help = !state.show_shortcuts_help;
+        trigger_shortcut_toast(
+            ui,
+            state,
+            if state.show_shortcuts_help {
+                "已打开快捷键速查卡 (Esc 关闭)"
+            } else {
+                "已关闭快捷键速查卡"
+            },
+        );
+        return;
+    }
+
+    // 速查卡打开时屏蔽其它剪辑快捷键，避免误操作
+    if state.show_shortcuts_help {
+        return;
+    }
+
+    let total_ms = project_total_duration_ms(project);
+
+    // Ctrl+Z 撤回 / Ctrl+Y 或 Ctrl+Shift+Z 恢复
+    if ctrl && !alt && !shift && key_z {
+        if project.can_undo {
+            actions.push(VideoStudioAction::UndoProject {
+                project_id: project.id.clone(),
+            });
+            trigger_shortcut_toast(ui, state, "↩ 撤回上一步编辑");
+        } else {
+            trigger_shortcut_toast(ui, state, "已到最早步骤");
+        }
+        return;
+    }
+    if ctrl && !alt && (key_y || (shift && key_z)) {
+        if project.can_redo {
+            actions.push(VideoStudioAction::RedoProject {
+                project_id: project.id.clone(),
+            });
+            trigger_shortcut_toast(ui, state, "↪ 恢复已撤回编辑");
+        } else {
+            trigger_shortcut_toast(ui, state, "没有可恢复的步骤");
+        }
+        return;
+    }
+
+    // Ctrl+B 或 S：在当前播放头切分 V1 片段
+    if (ctrl && !alt && key_b) || (!ctrl && !alt && !shift && key_s) {
+        if let Some((_, clip, src_at)) = clip_at_playhead(project, state.playhead_ms) {
+            if src_at > clip.in_ms.saturating_add(100) && src_at.saturating_add(100) < clip.out_ms {
+                actions.push(VideoStudioAction::ApplyEdit {
+                    project_id: project.id.clone(),
+                    edit_json: build_edit_split(&clip.id, src_at.saturating_sub(clip.in_ms)),
+                });
+                let msg = format!("✂ 已在 {} 处切分片段", format_timecode(state.playhead_ms));
+                state.notice = msg.clone();
+                trigger_shortcut_toast(ui, state, msg);
+            } else {
+                trigger_shortcut_toast(ui, state, "播放头位置过近端点，无法切分片段");
+            }
+        } else {
+            trigger_shortcut_toast(ui, state, "播放头不在可切分的片段内部");
+        }
+        return;
+    }
+
+    // 其余单键 / Shift 快捷键要求不按 Ctrl/Alt
+    if ctrl || alt {
+        return;
+    }
+
+    // Space：播放 / 暂停
+    if key_space {
+        if total_ms == 0 {
+            trigger_shortcut_toast(ui, state, "时间线暂无可播放片段");
+            return;
+        }
+        if state.playing {
+            state.playing = false;
+            trigger_shortcut_toast(ui, state, "⏸ 暂停播放");
+        } else {
+            if !state.playback_rate.is_finite() || state.playback_rate <= 0.0 {
+                state.playback_rate = 1.0;
+            }
+            if state.playhead_ms >= total_ms {
+                state.playhead_ms = 0;
+                state.playhead_frac_ms = 0.0;
+            }
+            state.playing = true;
+            trigger_shortcut_toast(
+                ui,
+                state,
+                format!("▶ 播放 ({:.1}×)", state.playback_rate),
+            );
+        }
+        return;
+    }
+
+    // K：暂停并重置 1.0×
+    if !shift && key_k {
+        state.playing = false;
+        state.playback_rate = 1.0;
+        trigger_shortcut_toast(ui, state, "⏸ 暂停 · 复位 1.0×");
+        return;
+    }
+
+    // L：穿梭正向播放（1.0× → 2.0× → 4.0× 循环）
+    if !shift && key_l {
+        if total_ms == 0 {
+            trigger_shortcut_toast(ui, state, "时间线暂无可播放片段");
+            return;
+        }
+        if !state.playing && state.playhead_ms >= total_ms {
+            state.playhead_ms = 0;
+            state.playhead_frac_ms = 0.0;
+        }
+        let (playing, rate) = next_shuttle_forward(state.playing, state.playback_rate);
+        state.playing = playing;
+        state.playback_rate = rate;
+        let label = if (rate - 1.0).abs() < 0.05 {
+            "▶ 正向播放 1.0×".to_owned()
+        } else {
+            format!("⏩ 快进播放 {rate:.0}×")
+        };
+        trigger_shortcut_toast(ui, state, label);
+        return;
+    }
+
+    // J：暂停并后退 500ms
+    if !shift && key_j {
+        state.playing = false;
+        state.playback_rate = 1.0;
+        state.playhead_ms = state.playhead_ms.saturating_sub(500);
+        state.playhead_frac_ms = state.playhead_ms as f64;
+        maybe_request_scrub_frame(ctx, project, state.playhead_ms, actions);
+        trigger_shortcut_toast(
+            ui,
+            state,
+            format!("⏪ 后退 0.5s · {}", format_timecode(state.playhead_ms)),
+        );
+        return;
+    }
+
+    // ← / →：逐帧步进（Shift 时 ±500ms）
+    if key_left || key_right {
+        let step = frame_step_ms(project.canvas_fps, shift);
+        state.playing = false;
+        state.playback_rate = 1.0;
+        if key_left {
+            state.playhead_ms = state.playhead_ms.saturating_sub(step);
+        } else {
+            state.playhead_ms = state.playhead_ms.saturating_add(step).min(total_ms);
+        }
+        state.playhead_frac_ms = state.playhead_ms as f64;
+        maybe_request_scrub_frame(ctx, project, state.playhead_ms, actions);
+        let label = match (key_left, shift) {
+            (true, true) => format!("← 快退 0.5s · {}", format_timecode(state.playhead_ms)),
+            (false, true) => format!("→ 快进 0.5s · {}", format_timecode(state.playhead_ms)),
+            (true, false) => format!("← 上一帧 (-{step}ms)"),
+            (false, false) => format!("→ 下一帧 (+{step}ms)"),
+        };
+        trigger_shortcut_toast(ui, state, label);
+        return;
+    }
+
+    // Home / End：跳至起点 / 终点
+    if key_home {
+        state.playing = false;
+        state.playback_rate = 1.0;
+        state.playhead_ms = 0;
+        state.playhead_frac_ms = 0.0;
+        maybe_request_scrub_frame(ctx, project, 0, actions);
+        trigger_shortcut_toast(ui, state, "|< 已跳至时间线起点");
+        return;
+    }
+    if key_end {
+        state.playing = false;
+        state.playback_rate = 1.0;
+        state.playhead_ms = total_ms;
+        state.playhead_frac_ms = total_ms as f64;
+        maybe_request_scrub_frame(ctx, project, total_ms, actions);
+        trigger_shortcut_toast(
+            ui,
+            state,
+            format!(">| 已跳至终点 ({})", format_timecode(total_ms)),
+        );
+        return;
+    }
+
+    // Delete / Backspace：优先删除当前选中的字幕 / 音频 / 视频片段
+    if key_delete {
+        if let Some(ov_id) = state.selected_overlay_id.clone() {
+            if project.overlays.iter().any(|o| o.id == ov_id) {
+                actions.push(VideoStudioAction::ApplyEdit {
+                    project_id: project.id.clone(),
+                    edit_json: build_edit_remove_overlay(&ov_id),
+                });
+                state.selected_overlay_id = None;
+                state.notice = "已删除选中花字字幕".to_owned();
+                trigger_shortcut_toast(ui, state, "已删除选中花字字幕");
+                return;
+            }
+        }
+        if let Some(audio_id) = state.selected_audio_id.clone() {
+            if project.audio_clips.iter().any(|a| a.id == audio_id) {
+                actions.push(VideoStudioAction::ApplyEdit {
+                    project_id: project.id.clone(),
+                    edit_json: build_edit_remove_audio(&audio_id),
+                });
+                state.selected_audio_id = None;
+                state.synced_audio_id = None;
+                state.notice = "已删除选中音频片段".to_owned();
+                trigger_shortcut_toast(ui, state, "已删除选中音频片段");
+                return;
+            }
+        }
+        if let Some(clip_id) = state.selected_clip_id.clone() {
+            if project.clips.iter().any(|c| c.id == clip_id) {
+                actions.push(VideoStudioAction::ApplyEdit {
+                    project_id: project.id.clone(),
+                    edit_json: build_edit_delete(&clip_id),
+                });
+                state.selected_clip_id = None;
+                state.synced_clip_id = None;
+                state.notice = "已删除选中视频片段".to_owned();
+                trigger_shortcut_toast(ui, state, "已删除选中视频片段");
+                return;
+            }
+        }
+        trigger_shortcut_toast(ui, state, "没有可删除的选中对象");
+        return;
+    }
+
+    // [ / ]：快速将选中 V1 片段的入点 / 出点裁切到当前播放头
+    if key_open_bracket || key_close_bracket {
+        let trim_in = key_open_bracket;
+        let target_id = state
+            .selected_clip_id
+            .clone()
+            .or_else(|| clip_at_playhead(project, state.playhead_ms).map(|(_, c, _)| c.id.clone()));
+        let Some(clip_id) = target_id else {
+            trigger_shortcut_toast(ui, state, "请先选中需要裁切的 V1 片段");
+            return;
+        };
+        match compute_quick_trim_to_playhead(project, &clip_id, state.playhead_ms, trim_in) {
+            Ok((new_in, new_out)) => {
+                actions.push(VideoStudioAction::ApplyEdit {
+                    project_id: project.id.clone(),
+                    edit_json: build_edit_trim(&clip_id, new_in, new_out),
+                });
+                state.edit_in_ms = new_in;
+                state.edit_out_ms = new_out;
+                let msg = if trim_in {
+                    format!("[ 入点已裁切至 {}", format_timecode(state.playhead_ms))
+                } else {
+                    format!("] 出点已裁切至 {}", format_timecode(state.playhead_ms))
+                };
+                state.notice = msg.clone();
+                trigger_shortcut_toast(ui, state, msg);
+            }
+            Err(reason) => {
+                trigger_shortcut_toast(ui, state, reason);
+            }
+        }
+        return;
+    }
+
+    // = / + 与 -：缩放时间轴倍率
+    if key_zoom_in {
+        state.timeline_zoom = (state.timeline_zoom * 1.25).clamp(0.5, 6.0);
+        trigger_shortcut_toast(
+            ui,
+            state,
+            format!("时间轴放大 {:.2}×", state.timeline_zoom),
+        );
+        return;
+    }
+    if key_zoom_out {
+        state.timeline_zoom = (state.timeline_zoom / 1.25).clamp(0.5, 6.0);
+        trigger_shortcut_toast(
+            ui,
+            state,
+            format!("时间轴缩小 {:.2}×", state.timeline_zoom),
+        );
+    }
+}
+
+/// 绘制覆盖在视频工坊上层的月光琉璃半透明「剪辑快捷键速查卡」。
+fn draw_shortcuts_help_modal(ctx: &egui::Context, state: &mut VideoStudioState) {
+    let screen = ctx.screen_rect();
+    let card_w = 640.0_f32.min((screen.width() - 40.0).max(360.0));
+    let card_h = 436.0_f32.min((screen.height() - 48.0).max(320.0));
+    let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+    let mut should_close = false;
+
+    egui::Area::new(egui::Id::new("video_shortcuts_help_modal"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                bg_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(8, 9, 24, 172),
+            );
+
+            let mut card_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(card_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let inner = theme::glass_raised()
+                .fill(Color32::from_rgba_unmultiplied(24, 24, 58, 242))
+                .stroke(Stroke::new(
+                    1.2_f32,
+                    Color32::from_rgba_unmultiplied(210, 204, 255, 138),
+                ))
+                .inner_margin(Margin::same(18))
+                .show(&mut card_ui, |ui| {
+                    ui.set_min_size(vec2(card_w - 36.0, card_h - 36.0));
+                    ui.horizontal(|ui| {
+                        let (sr, _) = ui.allocate_exact_size(vec2(16.0, 22.0), Sense::hover());
+                        theme::sparkle(ui.painter(), sr.center(), 6.0_f32, theme::LAVENDER);
+                        ui.label(
+                            RichText::new("剪辑快捷键速查卡")
+                                .size(theme::text::TITLE)
+                                .strong()
+                                .color(theme::INK),
+                        );
+                        ui.label(
+                            RichText::new("多轨剪辑台专业走带与轨道交互")
+                                .size(theme::text::CAPTION)
+                                .color(theme::FAINT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::pill_button(ui, "关闭 (Esc)", false, vec2(84.0, 26.0))
+                                .clicked()
+                            {
+                                should_close = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    let col_gap = 18.0_f32;
+                    let col_w = ((ui.available_width() - col_gap) * 0.5).max(160.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        // 左列：走带与播放 + 视图缩放
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_shortcut_group(
+                                    ui,
+                                    "走带与穿梭播放",
+                                    theme::ACCENT,
+                                    &[
+                                        ("Space", "播放 / 暂停（自动复位倍率）"),
+                                        ("J", "暂停并快速后退 0.5 秒"),
+                                        ("K", "暂停并复位 1.0× 倍速"),
+                                        ("L", "1.0× → 2.0× → 4.0× 穿梭播放"),
+                                        ("← / →", "逐帧步进（按工程帧率换算）"),
+                                        ("Shift + ← / →", "快速步进 ±0.5 秒"),
+                                        ("Home / End", "跳至时间线起点 / 终点"),
+                                    ],
+                                );
+                                ui.add_space(10.0);
+                                draw_shortcut_group(
+                                    ui,
+                                    "时间轴视图",
+                                    theme::LAVENDER,
+                                    &[
+                                        ("= / -", "放大 / 缩小时间轴倍率"),
+                                        ("Ctrl + 滚轮", "在时间轴上平滑缩放视口"),
+                                        ("? / F1", "打开或关闭本快捷键速查卡"),
+                                    ],
+                                );
+                            },
+                        );
+
+                        // 右列：剪辑与轨道 + 撤回恢复
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_shortcut_group(
+                                    ui,
+                                    "剪辑与多轨操作",
+                                    theme::WARN,
+                                    &[
+                                        ("S / Ctrl+B", "在播放头处切分 V1 片段"),
+                                        ("[ / ]", "选中片段入点 / 出点裁切至播放头"),
+                                        ("Del / Backspace", "删除选中字幕 / 音频 / 视频片段"),
+                                        ("拖 V1 左右边缘", "60fps 预览裁剪入出点，松手提交"),
+                                        ("拖 T1 字幕条", "水平平移字幕起止时间，保持时长"),
+                                        ("点 A1 音轨条", "在右上检视器调节音量与淡入淡出"),
+                                    ],
+                                );
+                                ui.add_space(10.0);
+                                draw_shortcut_group(
+                                    ui,
+                                    "历史撤回与恢复",
+                                    theme::OK,
+                                    &[
+                                        ("Ctrl + Z", "撤回上一步工程编辑"),
+                                        ("Ctrl + Y", "恢复已撤回的编辑步骤"),
+                                        ("Ctrl + Shift + Z", "恢复已撤回的编辑步骤"),
+                                    ],
+                                );
+                            },
+                        );
+                    });
+
+                    ui.add_space(12.0);
+                    theme::glass_sunken()
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "提示：仅在「多轨剪辑台」且未聚焦文本输入框时触发快捷键，绝不干扰正常打字输入。",
+                                )
+                                .size(10.5)
+                                .color(theme::DIM),
+                            );
+                        });
+                });
+            theme::refract_after(ui, inner.response.rect);
+
+            if bg_resp.clicked()
+                && !card_rect.contains(bg_resp.interact_pointer_pos().unwrap_or_default())
+            {
+                should_close = true;
+            }
+        });
+
+    if should_close {
+        state.show_shortcuts_help = false;
+    }
+}
+
+fn draw_shortcut_group(
+    ui: &mut egui::Ui,
+    title: &str,
+    accent: Color32,
+    items: &[(&str, &str)],
+) {
+    ui.label(RichText::new(title).size(11.5).strong().color(accent));
+    ui.add_space(5.0);
+    for (keys, desc) in items {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let key_galley = ui.painter().layout_no_wrap(
+                (*keys).to_owned(),
+                FontId::monospace(10.0),
+                theme::INK,
+            );
+            let cap_w = (key_galley.size().x + 14.0).max(58.0);
+            let (cap_r, _) = ui.allocate_exact_size(vec2(cap_w, 21.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(
+                cap_r,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(36, 38, 82, 232),
+            );
+            p.rect_stroke(
+                cap_r,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(198, 196, 255, 118)),
+                StrokeKind::Inside,
+            );
+            p.line_segment(
+                [
+                    pos2(cap_r.left() + 5.0, cap_r.top() + 1.0),
+                    pos2(cap_r.right() - 5.0, cap_r.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 76)),
+            );
+            p.galley(
+                pos2(
+                    cap_r.center().x - key_galley.size().x * 0.5,
+                    cap_r.center().y - key_galley.size().y * 0.5,
+                ),
+                key_galley,
+                theme::INK,
+            );
+            ui.label(RichText::new(*desc).size(11.0).color(theme::DIM));
+        });
+        ui.add_space(4.0);
+    }
 }
 
 /// 左上（218px）：工程管理 + 本地音视频上传 + 图库作品快速加入时间线。
@@ -2279,7 +3236,7 @@ fn draw_timeline_left_panel(
                             painter.rect_stroke(
                                 row_rect,
                                 CornerRadius::same(8),
-                                Stroke::new(1.0, theme::EDGE),
+                                Stroke::new(1.0_f32, theme::EDGE),
                                 StrokeKind::Inside,
                             );
 
@@ -2464,7 +3421,7 @@ fn draw_timeline_monitor(
             painter.rect_stroke(
                 stage_rect,
                 CornerRadius::same(12),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(212, 208, 255, 44)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(212, 208, 255, 44)),
                 StrokeKind::Inside,
             );
 
@@ -2671,7 +3628,7 @@ fn draw_timeline_monitor(
                 painter.rect_stroke(
                     frame_rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 226, 255, 58)),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(230, 226, 255, 58)),
                     StrokeKind::Inside,
                 );
                 let tc_badge = Rect::from_min_size(
@@ -2713,7 +3670,7 @@ fn draw_timeline_monitor(
                         perf_rect,
                         CornerRadius::same(6),
                         Stroke::new(
-                            1.0,
+                            1.0_f32,
                             if ctx.hw_accelerated {
                                 Color32::from_rgba_unmultiplied(110, 224, 190, 96)
                             } else {
@@ -2741,6 +3698,66 @@ fn draw_timeline_monitor(
                 );
             }
 
+            // 监视器顶部居中：快捷键操作 HUD 月光胶囊（持续 1.6s，末段柔和淡出）
+            if let Some((toast_text, triggered_at)) = state.shortcut_toast.clone() {
+                let now = ui.ctx().input(|i| i.time);
+                let elapsed = (now - triggered_at).max(0.0);
+                if elapsed > 1.6 {
+                    state.shortcut_toast = None;
+                } else {
+                    let fade_in = (elapsed / 0.12).clamp(0.0, 1.0) as f32;
+                    let fade_out = ((1.6 - elapsed) / 0.45).clamp(0.0, 1.0) as f32;
+                    let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+                    let slide_y = (1.0 - fade_in) * -6.0;
+                    let text_col = Color32::from_rgba_unmultiplied(
+                        246,
+                        244,
+                        255,
+                        (255.0 * alpha) as u8,
+                    );
+                    let galley = painter.layout_no_wrap(
+                        toast_text,
+                        FontId::proportional(11.0),
+                        text_col,
+                    );
+                    let pill_w = (galley.size().x + 30.0).min((stage_rect.width() - 24.0).max(80.0));
+                    let pill_h = 24.0_f32;
+                    let pill_rect = Rect::from_center_size(
+                        pos2(stage_rect.center().x, stage_rect.top() + 20.0 + slide_y),
+                        vec2(pill_w, pill_h),
+                    );
+                    painter.rect_filled(
+                        pill_rect,
+                        CornerRadius::same(12),
+                        Color32::from_rgba_unmultiplied(24, 24, 62, (228.0 * alpha) as u8),
+                    );
+                    painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(12),
+                        Stroke::new(
+                            1.1_f32,
+                            Color32::from_rgba_unmultiplied(185, 164, 245, (196.0 * alpha) as u8),
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    theme::sparkle(
+                        painter,
+                        pos2(pill_rect.left() + 12.0, pill_rect.center().y),
+                        4.0_f32,
+                        Color32::from_rgba_unmultiplied(185, 164, 245, (255.0 * alpha) as u8),
+                    );
+                    painter.with_clip_rect(pill_rect.shrink2(vec2(4.0, 2.0))).galley(
+                        pos2(
+                            pill_rect.left() + 21.0,
+                            pill_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        text_col,
+                    );
+                    ui.ctx().request_repaint();
+                }
+            }
+
             ui.add_space(6.0);
 
             // 下方播放走带与画幅控制栏（紧凑单行，确保时间码与画幅快选零重叠）
@@ -2750,19 +3767,20 @@ fn draw_timeline_monitor(
                 let has_proj = current_project.is_some();
 
                 if theme::pill_button(ui, "|<", false, vec2(32.0, 25.0))
-                    .on_hover_text("回到首帧")
+                    .on_hover_text("回到首帧 (Home)")
                     .clicked()
                     && has_proj
                 {
                     state.playhead_ms = 0;
                     state.playhead_frac_ms = 0.0;
                     state.playing = false;
+                    state.playback_rate = 1.0;
                     if let Some(p) = current_project {
                         maybe_request_scrub_frame(ctx, p, 0, actions);
                     }
                 }
                 if theme::pill_button(ui, "-0.5s", false, vec2(46.0, 25.0))
-                    .on_hover_text("后退 0.5 秒")
+                    .on_hover_text("后退 0.5 秒 (J / Shift+←)")
                     .clicked()
                     && has_proj
                 {
@@ -2774,19 +3792,36 @@ fn draw_timeline_monitor(
                 }
 
                 let play_lbl = if state.playing { "⏸ 暂停" } else { "▶ 播放" };
-                if theme::pill_button(ui, play_lbl, state.playing, vec2(60.0, 25.0)).clicked()
+                if theme::pill_button(ui, play_lbl, state.playing, vec2(60.0, 25.0))
+                    .on_hover_text("播放 / 暂停 (Space · J/K/L 穿梭变速)")
+                    .clicked()
                     && has_proj
                     && total_ms > 0
                 {
                     state.playing = !state.playing;
-                    if state.playing && state.playhead_ms >= total_ms {
-                        state.playhead_ms = 0;
-                        state.playhead_frac_ms = 0.0;
+                    if state.playing {
+                        if !state.playback_rate.is_finite() || state.playback_rate <= 0.0 {
+                            state.playback_rate = 1.0;
+                        }
+                        if state.playhead_ms >= total_ms {
+                            state.playhead_ms = 0;
+                            state.playhead_frac_ms = 0.0;
+                        }
+                    }
+                }
+
+                if state.playing && (state.playback_rate - 1.0).abs() > 0.05 {
+                    let rate_lbl = format!("{:.0}×", state.playback_rate);
+                    if theme::pill_button(ui, &rate_lbl, true, vec2(34.0, 24.0))
+                        .on_hover_text("当前穿梭播放倍率（按 L 切换 1×/2×/4×，点击或按 K 复位 1×）")
+                        .clicked()
+                    {
+                        state.playback_rate = 1.0;
                     }
                 }
 
                 if theme::pill_button(ui, "+0.5s", false, vec2(46.0, 25.0))
-                    .on_hover_text("前进 0.5 秒")
+                    .on_hover_text("前进 0.5 秒 (Shift+→)")
                     .clicked()
                     && has_proj
                 {
@@ -2940,7 +3975,7 @@ fn paint_overlay_preview(
             painter.rect_stroke(
                 pill,
                 CornerRadius::same(12),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(240, 238, 255, 160)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(240, 238, 255, 160)),
                 StrokeKind::Inside,
             );
             painter.galley(text_rect.min, galley, color);
@@ -3049,7 +4084,7 @@ fn draw_timeline_inspector(
                                 r,
                                 CornerRadius::same(11),
                                 Stroke::new(
-                                    1.0,
+                                    1.0_f32,
                                     if resp.hovered() && has_clips {
                                         accent
                                     } else {
@@ -3096,10 +4131,10 @@ fn draw_timeline_inspector(
 
             ui.add_space(6.0);
 
-            // 3 枚检视器页签胶囊
+            // 4 枚检视器页签胶囊（调色 / 转场 / 花字 / 音轨）
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let tab_w = ((ui.available_width() - 8.0) / 3.0).max(70.0);
+                let tab_w = ((ui.available_width() - 12.0) / 4.0).max(56.0);
                 for tab in TimelineInspectorTab::ALL {
                     if theme::pill_button(
                         ui,
@@ -3150,6 +4185,9 @@ fn draw_timeline_inspector(
                         }
                         TimelineInspectorTab::Overlays => {
                             draw_inspector_overlays(ui, state, project, actions);
+                        }
+                        TimelineInspectorTab::Audio => {
+                            draw_inspector_audio(ui, state, project, actions);
                         }
                     }
                 });
@@ -3514,8 +4552,33 @@ fn draw_inspector_motion(
             });
             state.notice = "已更新片段入出点".to_owned();
         }
+        if theme::pill_button(ui, "复制片段", false, vec2(66.0, 24.0))
+            .on_hover_text("在当前片段后复制一份相同参数片段")
+            .clicked()
+        {
+            actions.push(VideoStudioAction::ApplyEdit {
+                project_id: project.id.clone(),
+                edit_json: build_edit_duplicate_clip(&clip.id),
+            });
+            state.notice = format!("已复制片段「{}」", truncate_chars(&clip.name, 14));
+        }
+        let mute_lbl = if clip.muted { "取消静音" } else { "片段静音" };
+        if theme::pill_button(ui, mute_lbl, clip.muted, vec2(66.0, 24.0))
+            .on_hover_text("切换该视频片段的原声静音状态")
+            .clicked()
+        {
+            actions.push(VideoStudioAction::ApplyEdit {
+                project_id: project.id.clone(),
+                edit_json: build_edit_set_clip_mute(&clip.id, !clip.muted),
+            });
+            state.notice = if !clip.muted {
+                format!("已静音片段「{}」", truncate_chars(&clip.name, 14))
+            } else {
+                format!("已恢复片段「{}」原声", truncate_chars(&clip.name, 14))
+            };
+        }
         if ui
-            .add_enabled(clip_idx > 0, egui::Button::new(RichText::new("左移").size(10.5)))
+            .add_enabled(clip_idx > 0, egui::Button::new(RichText::new("前移").size(10.5)))
             .clicked()
         {
             actions.push(VideoStudioAction::ApplyEdit {
@@ -3526,7 +4589,7 @@ fn draw_inspector_motion(
         if ui
             .add_enabled(
                 clip_idx + 1 < project.clips.len(),
-                egui::Button::new(RichText::new("右移").size(10.5)),
+                egui::Button::new(RichText::new("后移").size(10.5)),
             )
             .clicked()
         {
@@ -3574,7 +4637,7 @@ fn draw_inspector_overlays(
             theme::glass_sunken()
                 .inner_margin(Margin::symmetric(8, 5))
                 .stroke(Stroke::new(
-                    1.0,
+                    1.0_f32,
                     if selected { theme::WARN } else { theme::EDGE },
                 ))
                 .show(ui, |ui| {
@@ -3717,7 +4780,7 @@ fn draw_inspector_overlays(
             ui.painter().rect_stroke(
                 r,
                 CornerRadius::same(5),
-                Stroke::new(if active { 2.0 } else { 1.0 }, if active { Color32::WHITE } else { theme::EDGE }),
+                Stroke::new(if active { 2.0_f32 } else { 1.0_f32 }, if active { Color32::WHITE } else { theme::EDGE }),
                 StrokeKind::Inside,
             );
             if resp.clicked() {
@@ -3751,7 +4814,331 @@ fn draw_inspector_overlays(
     }
 }
 
-/// 底部全宽（204px）：工业多轨 NLE 时间线（标尺 + V1 / T1 / A1 + 可拖拽发光红紫播放头）。
+fn draw_inspector_audio(
+    ui: &mut egui::Ui,
+    state: &mut VideoStudioState,
+    project: &VideoProjectView,
+    actions: &mut Vec<VideoStudioAction>,
+) {
+    ui.label(
+        RichText::new(format!("A1 背景音轨（{}）", project.audio_clips.len()))
+            .size(10.5)
+            .strong()
+            .color(theme::OK),
+    );
+    ui.add_space(4.0);
+
+    if project.audio_clips.is_empty() {
+        ui.label(
+            RichText::new("暂无音频片段，请在左栏点击「+ 上传 BGM 音频」添加到 A1 音轨。")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+        return;
+    }
+
+    // 若尚未选中音频，自动聚焦第一条方便直接调节
+    if state.selected_audio_id.is_none() {
+        if let Some(first) = project.audio_clips.first() {
+            state.selected_audio_id = Some(first.id.clone());
+            sync_inspector_from_audio(state, first);
+        }
+    }
+
+    for ac in &project.audio_clips {
+        let selected = state.selected_audio_id.as_deref() == Some(ac.id.as_str());
+        theme::glass_sunken()
+            .inner_margin(Margin::symmetric(8, 5))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if selected { theme::OK } else { theme::EDGE },
+            ))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(truncate_chars(&ac.name, 14))
+                                    .size(11.0)
+                                    .color(if ac.is_muted() { theme::FAINT } else { theme::INK }),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        state.selected_audio_id = Some(ac.id.clone());
+                        state.selected_overlay_id = None;
+                        sync_inspector_from_audio(state, ac);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("删除").size(10.0).color(theme::ERR),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            actions.push(VideoStudioAction::ApplyEdit {
+                                project_id: project.id.clone(),
+                                edit_json: build_edit_remove_audio(&ac.id),
+                            });
+                            if selected {
+                                state.selected_audio_id = None;
+                                state.synced_audio_id = None;
+                            }
+                        }
+                        let meta_txt = if ac.is_muted() {
+                            "静音".to_owned()
+                        } else {
+                            format!(
+                                "{} · {}%",
+                                format_timecode(ac.start_ms),
+                                (ac.volume * 100.0).round() as i32
+                            )
+                        };
+                        ui.label(
+                            RichText::new(meta_txt)
+                                .size(9.5)
+                                .monospace()
+                                .color(if ac.is_muted() { theme::ERR } else { theme::FAINT }),
+                        );
+                    });
+                });
+            });
+        ui.add_space(3.0);
+    }
+
+    let Some(active_audio) = state
+        .selected_audio_id
+        .as_deref()
+        .and_then(|aid| project.audio_clips.iter().find(|a| a.id == aid))
+    else {
+        return;
+    };
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(
+        RichText::new(format!(
+            "混音参数 · {}",
+            truncate_chars(&active_audio.name, 16)
+        ))
+        .size(10.5)
+        .strong()
+        .color(theme::INK),
+    );
+    ui.label(
+        RichText::new(format!(
+            "有效时长 {:.1}s（源长 {:.1}s）",
+            active_audio.duration_ms() as f64 / 1000.0,
+            active_audio.source_duration_ms.max(active_audio.duration_ms()) as f64 / 1000.0
+        ))
+        .size(9.8)
+        .color(theme::FAINT),
+    );
+    ui.add_space(6.0);
+
+    // 起始位置
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("起始位置").size(10.5).color(theme::DIM));
+        ui.add(
+            egui::DragValue::new(&mut state.edit_audio_start_ms)
+                .speed(100.0)
+                .range(0..=600_000)
+                .suffix("ms"),
+        );
+        if ui
+            .small_button("对齐播放头")
+            .on_hover_text("将音频起点对齐到当前播放头位置")
+            .clicked()
+        {
+            state.edit_audio_start_ms = state.playhead_ms;
+        }
+    });
+    ui.add_space(5.0);
+
+    // 静音开关 + 音量滑块
+    ui.horizontal(|ui| {
+        let mute_lbl = if state.edit_audio_muted {
+            "已静音 · 点击恢复"
+        } else {
+            "静音此音轨"
+        };
+        if theme::pill_button(ui, mute_lbl, state.edit_audio_muted, vec2(118.0, 24.0))
+            .on_hover_text("静音会将该音轨音量设为 0%，再次点击恢复原音量")
+            .clicked()
+        {
+            state.edit_audio_muted = !state.edit_audio_muted;
+            if state.edit_audio_muted {
+                if state.edit_audio_volume > 0.05 {
+                    state.edit_audio_pre_mute_volume = state.edit_audio_volume;
+                }
+                state.edit_audio_volume = 0.0;
+            } else {
+                state.edit_audio_volume = state.edit_audio_pre_mute_volume.clamp(0.1, 2.0);
+            }
+        }
+        ui.label(
+            RichText::new(if state.edit_audio_muted {
+                "0%（静音）".to_owned()
+            } else {
+                format!("{}%", (state.edit_audio_volume * 100.0).round() as u32)
+            })
+            .size(10.5)
+            .monospace()
+            .color(if state.edit_audio_muted {
+                theme::ERR
+            } else {
+                theme::OK
+            }),
+        );
+    });
+    ui.add_space(4.0);
+
+    let mut vol_pct = if state.edit_audio_muted {
+        0u32
+    } else {
+        (state.edit_audio_volume * 100.0).round() as u32
+    };
+    if ui
+        .add(egui::Slider::new(&mut vol_pct, 0..=200).text("音量").suffix("%"))
+        .changed()
+    {
+        state.edit_audio_volume = (vol_pct as f32) / 100.0;
+        if vol_pct == 0 {
+            state.edit_audio_muted = true;
+        } else {
+            state.edit_audio_muted = false;
+            state.edit_audio_pre_mute_volume = state.edit_audio_volume;
+        }
+    }
+
+    let max_fade = active_audio.duration_ms().min(10_000);
+    let mut fade_in = state.edit_audio_fade_in_ms.min(max_fade) as u32;
+    if ui
+        .add(
+            egui::Slider::new(&mut fade_in, 0..=(max_fade as u32))
+                .text("淡入")
+                .suffix("ms"),
+        )
+        .changed()
+    {
+        state.edit_audio_fade_in_ms = fade_in as u64;
+    }
+
+    let mut fade_out = state.edit_audio_fade_out_ms.min(max_fade) as u32;
+    if ui
+        .add(
+            egui::Slider::new(&mut fade_out, 0..=(max_fade as u32))
+                .text("淡出")
+                .suffix("ms"),
+        )
+        .changed()
+    {
+        state.edit_audio_fade_out_ms = fade_out as u64;
+    }
+
+    ui.add_space(8.0);
+    if theme::primary_button(ui, "应用音轨参数", true, vec2(ui.available_width(), 28.0)).clicked()
+    {
+        let mut updated = active_audio.to_video_audio_clip();
+        let clip_dur = updated.out_ms.saturating_sub(updated.in_ms);
+        updated.start_ms = state.edit_audio_start_ms;
+        updated.volume = if state.edit_audio_muted {
+            0.0
+        } else {
+            state.edit_audio_volume.clamp(0.0, 2.0)
+        };
+        updated.fade_in_ms = state.edit_audio_fade_in_ms.min(clip_dur);
+        updated.fade_out_ms = state.edit_audio_fade_out_ms.min(clip_dur);
+        actions.push(VideoStudioAction::ApplyEdit {
+            project_id: project.id.clone(),
+            edit_json: build_edit_update_audio(&updated),
+        });
+        state.notice = format!(
+            "已更新音轨「{}」混音参数",
+            truncate_chars(&active_audio.name, 14)
+        );
+    }
+}
+
+/// 月光玻璃紧凑工具条按钮：支持禁用态（保持悬停提示）与激活高亮态。
+fn glass_tool_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    active: bool,
+    accent: Option<Color32>,
+    min_w: f32,
+) -> egui::Response {
+    let text_col = if !enabled {
+        theme::FAINT
+    } else if active {
+        theme::INK
+    } else {
+        accent.unwrap_or(theme::DIM)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), text_col);
+    let desired = vec2(min_w.max(galley.size().x + 16.0), 24.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let painter = ui.painter();
+    let radius = CornerRadius::same(8);
+    let fill = if !enabled {
+        Color32::from_rgba_unmultiplied(20, 22, 46, 128)
+    } else if active {
+        let base = accent.unwrap_or(theme::ACCENT);
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 88)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(54, 56, 102, 188)
+    } else {
+        Color32::from_rgba_unmultiplied(26, 28, 58, 198)
+    };
+    let stroke_col = if !enabled {
+        Color32::from_rgba_unmultiplied(180, 182, 220, 34)
+    } else if active {
+        accent.unwrap_or(theme::LAVENDER)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(226, 224, 255, 148)
+    } else {
+        theme::EDGE
+    };
+    painter.rect_filled(rect, radius, fill);
+    if enabled && (active || resp.hovered()) {
+        painter.line_segment(
+            [
+                pos2(rect.left() + 6.0, rect.top() + 1.0),
+                pos2(rect.right() - 6.0, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 92)),
+        );
+    }
+    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_col,
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 底部全宽（238px）：专业 NLE 工具栏（撤回/恢复/快捷键/片段操作/缩放跟随）+ 工业多轨时间线（V1 / T1 / A1）。
 fn draw_nle_multitrack(
     ui: &mut egui::Ui,
     state: &mut VideoStudioState,
@@ -3763,519 +5150,1449 @@ fn draw_nle_multitrack(
     let inner = theme::glass_card()
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            let avail_w = ui.available_width();
-            let canvas_h = (height - 22.0).max(168.0);
-            let (full_rect, _) = ui.allocate_exact_size(vec2(avail_w, canvas_h), Sense::hover());
+            // ── 顶部 NLE 专业工具栏（撤回 / 恢复 / V1 快捷操作 / 缩放与自动跟随 / 快捷键浮卡） ──
+            let selected_v1 = current_project.and_then(|p| {
+                state.selected_clip_id.as_deref().and_then(|cid| {
+                    p.clips.iter().enumerate().find(|(_, c)| c.id == cid)
+                })
+            });
 
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+
+                let can_undo = current_project.is_some_and(|p| p.can_undo);
+                let undo_count = current_project.map_or(0, |p| p.undo_count);
+                let undo_lbl = if undo_count > 0 {
+                    format!("↩ 撤回 ({undo_count})")
+                } else {
+                    "↩ 撤回".to_owned()
+                };
+                if glass_tool_button(ui, &undo_lbl, can_undo, false, Some(theme::INK), 66.0)
+                    .on_hover_text("撤回上一步编辑 (Ctrl+Z)")
+                    .clicked()
+                    && can_undo
+                {
+                    if let Some(p) = current_project {
+                        actions.push(VideoStudioAction::UndoProject {
+                            project_id: p.id.clone(),
+                        });
+                        trigger_shortcut_toast(ui, state, "↩ 撤回上一步编辑");
+                    }
+                }
+
+                let can_redo = current_project.is_some_and(|p| p.can_redo);
+                let redo_count = current_project.map_or(0, |p| p.redo_count);
+                let redo_lbl = if redo_count > 0 {
+                    format!("↪ 恢复 ({redo_count})")
+                } else {
+                    "↪ 恢复".to_owned()
+                };
+                if glass_tool_button(ui, &redo_lbl, can_redo, false, Some(theme::INK), 66.0)
+                    .on_hover_text("恢复已撤回的编辑 (Ctrl+Y / Ctrl+Shift+Z)")
+                    .clicked()
+                    && can_redo
+                {
+                    if let Some(p) = current_project {
+                        actions.push(VideoStudioAction::RedoProject {
+                            project_id: p.id.clone(),
+                        });
+                        trigger_shortcut_toast(ui, state, "↪ 恢复已撤回编辑");
+                    }
+                }
+
+                ui.separator();
+
+                // V1 选中片段快捷操作：复制 / 静音 / 前移 / 后移
+                let has_clip = selected_v1.is_some();
+                if glass_tool_button(ui, "复制", has_clip, false, Some(theme::ACCENT), 44.0)
+                    .on_hover_text("复制当前选中的 V1 视频片段")
+                    .clicked()
+                {
+                    if let (Some(p), Some((_, clip))) = (current_project, selected_v1) {
+                        actions.push(VideoStudioAction::ApplyEdit {
+                            project_id: p.id.clone(),
+                            edit_json: build_edit_duplicate_clip(&clip.id),
+                        });
+                        let msg = format!("已复制片段「{}」", truncate_chars(&clip.name, 12));
+                        state.notice = msg.clone();
+                        trigger_shortcut_toast(ui, state, msg);
+                    }
+                }
+
+                let clip_muted = selected_v1.is_some_and(|(_, c)| c.muted);
+                let mute_lbl = if clip_muted { "已静音" } else { "静音" };
+                if glass_tool_button(
+                    ui,
+                    mute_lbl,
+                    has_clip,
+                    clip_muted,
+                    Some(if clip_muted { theme::ERR } else { theme::DIM }),
+                    48.0,
+                )
+                .on_hover_text("切换当前 V1 片段的静音状态")
+                .clicked()
+                {
+                    if let (Some(p), Some((_, clip))) = (current_project, selected_v1) {
+                        let next_muted = !clip.muted;
+                        actions.push(VideoStudioAction::ApplyEdit {
+                            project_id: p.id.clone(),
+                            edit_json: build_edit_set_clip_mute(&clip.id, next_muted),
+                        });
+                        let msg = if next_muted {
+                            "已静音选中片段"
+                        } else {
+                            "已恢复选中片段声音"
+                        };
+                        state.notice = msg.to_owned();
+                        trigger_shortcut_toast(ui, state, msg);
+                    }
+                }
+
+                let can_move_prev = selected_v1.is_some_and(|(idx, _)| idx > 0);
+                let can_move_next = current_project
+                    .zip(selected_v1)
+                    .is_some_and(|(p, (idx, _))| idx + 1 < p.clips.len());
+                if glass_tool_button(ui, "◀", can_move_prev, false, None, 26.0)
+                    .on_hover_text("将选中片段向前移动一位")
+                    .clicked()
+                {
+                    if let (Some(p), Some((idx, clip))) = (current_project, selected_v1) {
+                        if idx > 0 {
+                            actions.push(VideoStudioAction::ApplyEdit {
+                                project_id: p.id.clone(),
+                                edit_json: build_edit_reorder(&clip.id, idx - 1),
+                            });
+                            trigger_shortcut_toast(ui, state, "片段已前移");
+                        }
+                    }
+                }
+                if glass_tool_button(ui, "▶", can_move_next, false, None, 26.0)
+                    .on_hover_text("将选中片段向后移动一位")
+                    .clicked()
+                {
+                    if let (Some(p), Some((idx, clip))) = (current_project, selected_v1) {
+                        if idx + 1 < p.clips.len() {
+                            actions.push(VideoStudioAction::ApplyEdit {
+                                project_id: p.id.clone(),
+                                edit_json: build_edit_reorder(&clip.id, idx + 1),
+                            });
+                            trigger_shortcut_toast(ui, state, "片段已后移");
+                        }
+                    }
+                }
+
+                // 右侧：快捷键速查 + 自动跟随开关 + 时间轴缩放控制
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+
+                    if glass_tool_button(
+                        ui,
+                        "? 快捷键",
+                        true,
+                        state.show_shortcuts_help,
+                        Some(theme::LAVENDER),
+                        72.0,
+                    )
+                    .on_hover_text("查看全部专业 NLE 剪辑快捷键 (? / F1)")
+                    .clicked()
+                    {
+                        state.show_shortcuts_help = !state.show_shortcuts_help;
+                    }
+
+                    if glass_tool_button(
+                        ui,
+                        "跟随播放头",
+                        true,
+                        state.timeline_auto_follow,
+                        Some(theme::ACCENT),
+                        76.0,
+                    )
+                    .on_hover_text("播放时自动滚动时间轴以跟随播放头")
+                    .clicked()
+                    {
+                        state.timeline_auto_follow = !state.timeline_auto_follow;
+                        trigger_shortcut_toast(
+                            ui,
+                            state,
+                            if state.timeline_auto_follow {
+                                "已开启跟随播放头"
+                            } else {
+                                "已关闭跟随播放头"
+                            },
+                        );
+                    }
+
+                    ui.separator();
+
+                    ui.label(
+                        RichText::new(format!("{:.1}×", state.timeline_zoom))
+                            .size(10.5)
+                            .monospace()
+                            .color(theme::DIM),
+                    );
+                    if glass_tool_button(ui, "+", state.timeline_zoom < 5.95, false, None, 24.0)
+                        .on_hover_text("放大时间轴 (= / + 或 Ctrl+滚轮)")
+                        .clicked()
+                    {
+                        state.timeline_zoom = (state.timeline_zoom * 1.25).clamp(0.5, 6.0);
+                    }
+                    ui.allocate_ui(vec2(68.0, 22.0), |ui| {
+                        ui.spacing_mut().slider_width = 64.0;
+                        ui.add(
+                            egui::Slider::new(&mut state.timeline_zoom, 0.5..=6.0)
+                                .show_value(false),
+                        )
+                        .on_hover_text("拖拽调节时间轴缩放倍率 (Ctrl+滚轮)");
+                    });
+                    if glass_tool_button(ui, "-", state.timeline_zoom > 0.55, false, None, 24.0)
+                        .on_hover_text("缩小时间轴 (- 或 Ctrl+滚轮)")
+                        .clicked()
+                    {
+                        state.timeline_zoom = (state.timeline_zoom / 1.25).clamp(0.5, 6.0);
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // ── 多轨时间轴主体（固定左侧轨道头 + 右侧水平缩放 ScrollArea） ──
+            let avail_w = ui.available_width();
+            let canvas_h = (height - 56.0).max(162.0);
             let header_w = 78.0_f32;
+            let viewport_w = (avail_w - header_w).max(160.0);
             let ruler_h = 26.0_f32;
             let v1_h = 54.0_f32;
             let t1_h = 34.0_f32;
             let a1_h = (canvas_h - ruler_h - v1_h - t1_h - 12.0).max(36.0);
 
-            let track_left = full_rect.left() + header_w;
-            let track_w = (full_rect.width() - header_w).max(120.0);
-
-            let ruler_rect =
-                Rect::from_min_size(pos2(track_left, full_rect.top()), vec2(track_w, ruler_h));
-            let v1_rect = Rect::from_min_size(
-                pos2(track_left, ruler_rect.bottom() + 4.0),
-                vec2(track_w, v1_h),
-            );
-            let t1_rect = Rect::from_min_size(
-                pos2(track_left, v1_rect.bottom() + 4.0),
-                vec2(track_w, t1_h),
-            );
-            let a1_rect = Rect::from_min_size(
-                pos2(track_left, t1_rect.bottom() + 4.0),
-                vec2(track_w, a1_h),
-            );
-
-            let painter = ui.painter().clone();
-            painter.rect_filled(full_rect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(12, 13, 28, 224));
-            painter.rect_filled(
-                Rect::from_min_size(full_rect.min, vec2(header_w - 2.0, canvas_h)),
-                CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 },
-                Color32::from_rgba_unmultiplied(20, 22, 48, 236),
-            );
-            painter.rect_filled(ruler_rect, CornerRadius { nw: 0, ne: 10, sw: 0, se: 0 }, Color32::from_rgba_unmultiplied(16, 18, 40, 240));
-            for lane in [v1_rect, t1_rect, a1_rect] {
-                painter.rect_filled(lane, CornerRadius::same(6), Color32::from_rgba_unmultiplied(16, 18, 36, 195));
-                painter.rect_stroke(
-                    lane,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 212, 255, 24)),
-                    StrokeKind::Inside,
-                );
-            }
-
-            // 左侧轨道头标签与色条
-            painter.text(
-                pos2(full_rect.left() + 10.0, ruler_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "时间标尺",
-                FontId::proportional(10.0),
-                theme::FAINT,
-            );
-            for (lane, name, accent) in [
-                (v1_rect, "V1 主轨", theme::ACCENT),
-                (t1_rect, "T1 花字", theme::WARN),
-                (a1_rect, "A1 音轨", theme::OK),
-            ] {
-                let hdr = Rect::from_min_size(
-                    pos2(full_rect.left() + 4.0, lane.top()),
-                    vec2(header_w - 10.0, lane.height()),
-                );
-                painter.rect_filled(
-                    Rect::from_min_size(hdr.min + vec2(0.0, 6.0), vec2(3.0, (hdr.height() - 12.0).max(8.0))),
-                    CornerRadius::same(2),
-                    accent,
-                );
-                painter.text(
-                    pos2(hdr.left() + 10.0, hdr.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    name,
-                    FontId::proportional(11.0),
-                    theme::DIM,
-                );
-            }
-
             let total_ms = current_project.map_or(0, project_total_duration_ms);
             let span_ms = total_ms.max(10_000);
-            let ms_to_x = |ms: u64| -> f32 {
-                let ratio = (ms as f64 / span_ms as f64).clamp(0.0, 1.0) as f32;
-                track_left + ratio * track_w
-            };
-            let x_to_ms = |x: f32| -> u64 {
-                let ratio = ((x - track_left) / track_w.max(1.0)).clamp(0.0, 1.0) as f64;
-                (ratio * span_ms as f64).round() as u64
-            };
+            let zoom = state.timeline_zoom.clamp(0.5, 6.0);
+            let content_w = (viewport_w * zoom).max(viewport_w);
+            let max_scroll = (content_w - viewport_w).max(0.0);
+            state.timeline_scroll_x = state.timeline_scroll_x.clamp(0.0, max_scroll);
 
-            // 绘制时间标尺刻度
-            let step_ms = choose_ruler_step_ms(span_ms);
-            let mut tick = 0u64;
-            while tick <= span_ms {
-                let x = ms_to_x(tick);
-                painter.line_segment(
-                    [pos2(x, ruler_rect.bottom() - 8.0), pos2(x, ruler_rect.bottom())],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(185, 184, 232, 110)),
+            let mut force_scroll = false;
+
+            // 播放时自动平滑滚动跟随播放头
+            if state.playing && state.timeline_auto_follow && max_scroll > 1.0 {
+                let px_rel =
+                    ((state.playhead_ms as f64 / span_ms as f64).clamp(0.0, 1.0) as f32) * content_w;
+                let right_margin = state.timeline_scroll_x + viewport_w * 0.82;
+                let left_margin = state.timeline_scroll_x + 12.0;
+                if px_rel > right_margin || px_rel < left_margin {
+                    let target = (px_rel - viewport_w * 0.24).clamp(0.0, max_scroll);
+                    if (target - state.timeline_scroll_x).abs() > viewport_w * 0.65 {
+                        state.timeline_scroll_x = target;
+                    } else {
+                        state.timeline_scroll_x += (target - state.timeline_scroll_x) * 0.25;
+                    }
+                    force_scroll = true;
+                }
+            }
+
+            let outer_top_left = ui.cursor().min;
+            let viewport_screen_rect = Rect::from_min_size(
+                pos2(outer_top_left.x + header_w, outer_top_left.y),
+                vec2(viewport_w, canvas_h),
+            );
+
+            // 时间轴悬停时支持 Ctrl + 滚轮锚点缩放
+            let wheel_zoom = ui.ctx().input(|i| {
+                let ctrl = i.modifiers.command || i.modifiers.ctrl;
+                let hovered = i
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|p| viewport_screen_rect.contains(p));
+                if ctrl && hovered && i.raw_scroll_delta.y.abs() > 0.1 {
+                    Some((i.raw_scroll_delta.y, i.pointer.hover_pos().unwrap_or(viewport_screen_rect.center())))
+                } else {
+                    None
+                }
+            });
+            if let Some((dy, pointer_pos)) = wheel_zoom {
+                let rel_x = (pointer_pos.x - viewport_screen_rect.left()).clamp(0.0, viewport_w);
+                let anchor_ratio = ((state.timeline_scroll_x + rel_x) / content_w.max(1.0)).clamp(0.0, 1.0);
+                let factor = if dy > 0.0 { 1.16_f32 } else { 1.0 / 1.16_f32 };
+                let next_zoom = (state.timeline_zoom * factor).clamp(0.5, 6.0);
+                if (next_zoom - state.timeline_zoom).abs() > 0.005 {
+                    state.timeline_zoom = next_zoom;
+                    let next_content_w = (viewport_w * next_zoom).max(viewport_w);
+                    let next_max_scroll = (next_content_w - viewport_w).max(0.0);
+                    state.timeline_scroll_x =
+                        (anchor_ratio * next_content_w - rel_x).clamp(0.0, next_max_scroll);
+                    force_scroll = true;
+                    trigger_shortcut_toast(ui, state, format!("时间轴缩放 {:.2}×", next_zoom));
+                }
+            }
+
+            let content_w = (viewport_w * state.timeline_zoom.clamp(0.5, 6.0)).max(viewport_w);
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                // ── 固定左侧轨道头 ──
+                let (hdr_rect, _) = ui.allocate_exact_size(vec2(header_w, canvas_h), Sense::hover());
+                let hp = ui.painter();
+                hp.rect_filled(
+                    hdr_rect,
+                    CornerRadius {
+                        nw: 10,
+                        sw: 10,
+                        ne: 0,
+                        se: 0,
+                    },
+                    Color32::from_rgba_unmultiplied(20, 22, 48, 236),
                 );
-                let secs = tick / 1000;
-                painter.text(
-                    pos2(x + 3.0, ruler_rect.top() + 4.0),
-                    egui::Align2::LEFT_TOP,
-                    format!("{secs}s"),
-                    FontId::monospace(9.5),
+                hp.line_segment(
+                    [
+                        pos2(hdr_rect.right() - 1.0, hdr_rect.top()),
+                        pos2(hdr_rect.right() - 1.0, hdr_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 212, 255, 36)),
+                );
+
+                let ruler_y = hdr_rect.top();
+                let v1_y = ruler_y + ruler_h + 4.0;
+                let t1_y = v1_y + v1_h + 4.0;
+                let a1_y = t1_y + t1_h + 4.0;
+
+                hp.text(
+                    pos2(hdr_rect.left() + 10.0, ruler_y + ruler_h * 0.5),
+                    egui::Align2::LEFT_CENTER,
+                    "时间标尺",
+                    FontId::proportional(10.0),
                     theme::FAINT,
                 );
-                // 极淡纵向网格
-                painter.line_segment(
-                    [pos2(x, v1_rect.top()), pos2(x, a1_rect.bottom())],
-                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(170, 174, 224, 16)),
-                );
-                tick = tick.saturating_add(step_ms);
-            }
-
-            // 标尺点击/拖拽移动播放头（严格夹紧在 [0, total_ms]，仅未命中帧环时发独立 Scrub 补帧）
-            let ruler_resp = ui.interact(
-                ruler_rect,
-                ui.id().with("nle_timeline_ruler"),
-                Sense::click_and_drag(),
-            );
-            if ruler_resp.clicked() || ruler_resp.dragged() {
-                let pointer_opt = ruler_resp
-                    .interact_pointer_pos()
-                    .or_else(|| ui.ctx().pointer_hover_pos());
-                if let Some(pointer) = pointer_opt {
-                    let next_ms = x_to_ms(pointer.x).min(total_ms);
-                    state.playhead_ms = next_ms;
-                    state.playhead_frac_ms = next_ms as f64;
-                    state.playing = false;
-                    if let Some(p) = current_project {
-                        let moved_far = state
-                            .last_preview_sent_ms
-                            .map_or(true, |last| next_ms.abs_diff(last) >= 120);
-                        if ruler_resp.clicked() || moved_far {
-                            state.last_preview_sent_ms = Some(next_ms);
-                            maybe_request_scrub_frame(ctx, p, next_ms, actions);
-                        }
-                    }
-                }
-            }
-            if ruler_resp.drag_stopped() {
-                if let Some(p) = current_project {
-                    state.last_preview_sent_ms = Some(state.playhead_ms);
-                    maybe_request_scrub_frame(ctx, p, state.playhead_ms, actions);
-                }
-            }
-            if ruler_resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-
-            if let Some(project) = current_project {
-                // ── V1 视频主轨片段块（与转场重叠布局严格一致） + 入场转场菱形徽章 ──
-                let (spans, _) = compute_v1_layout(&project.clips, project.canvas_fps);
-                let mut junctions: Vec<(f32, usize, VideoTransitionKind, u64)> = Vec::new();
-                for span in &spans {
-                    let idx = span.clip_idx;
-                    let clip = &project.clips[idx];
-                    let dur = span.duration_ms;
-                    let x0 = ms_to_x(span.start_ms);
-                    let x1 = ms_to_x(span.end_ms).max(x0 + 26.0).min(v1_rect.right());
-                    let clip_rect = Rect::from_min_max(
-                        pos2(x0 + 1.5, v1_rect.top() + 3.0),
-                        pos2((x1 - 1.5).max(x0 + 12.0), v1_rect.bottom() - 3.0),
-                    );
-                    let selected = state.selected_clip_id.as_deref() == Some(clip.id.as_str());
-                    let resp = ui.interact(
-                        clip_rect,
-                        ui.id().with(("v1_clip", &clip.id)),
-                        Sense::click(),
-                    );
-
-                    let base_col = match clip.kind.as_str() {
-                        "image" => Color32::from_rgba_unmultiplied(158, 128, 240, 175),
-                        "html_anim" => Color32::from_rgba_unmultiplied(74, 198, 168, 175),
-                        _ => Color32::from_rgba_unmultiplied(112, 146, 248, 175),
-                    };
-                    let fill = if selected {
-                        Color32::from_rgba_unmultiplied(
-                            base_col.r().saturating_add(24),
-                            base_col.g().saturating_add(20),
-                            base_col.b().saturating_add(16),
-                            225,
-                        )
-                    } else if resp.hovered() {
-                        Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 205)
-                    } else {
-                        base_col
-                    };
-
-                    painter.rect_filled(clip_rect, CornerRadius::same(7), fill);
-                    // 顶部 1px 玻璃高光
-                    painter.line_segment(
-                        [
-                            pos2(clip_rect.left() + 6.0, clip_rect.top() + 1.0),
-                            pos2(clip_rect.right() - 6.0, clip_rect.top() + 1.0),
-                        ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
-                    );
-                    painter.rect_stroke(
-                        clip_rect,
-                        CornerRadius::same(7),
-                        Stroke::new(
-                            if selected { 1.8 } else { 1.0 },
-                            if selected {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgba_unmultiplied(240, 238, 255, 108)
-                            },
+                for (lane_y, lane_h, name, accent) in [
+                    (v1_y, v1_h, "V1 主轨", theme::ACCENT),
+                    (t1_y, t1_h, "T1 花字", theme::WARN),
+                    (a1_y, a1_h, "A1 音轨", theme::OK),
+                ] {
+                    hp.rect_filled(
+                        Rect::from_min_size(
+                            pos2(hdr_rect.left() + 4.0, lane_y + 6.0),
+                            vec2(3.0, (lane_h - 12.0).max(8.0)),
                         ),
-                        StrokeKind::Inside,
+                        CornerRadius::same(2),
+                        accent,
                     );
-
-                    // 若存在入场转场重叠，绘制柔和紫罗兰叠影指示带
-                    if idx >= 1 && span.transition_overlap_ms > 0 {
-                        let ov_x1 = ms_to_x(span.start_ms.saturating_add(span.transition_overlap_ms))
-                            .min(clip_rect.right());
-                        if ov_x1 > clip_rect.left() + 2.0 {
-                            let ov_rect = Rect::from_min_max(
-                                pos2(clip_rect.left(), clip_rect.top() + 1.0),
-                                pos2(ov_x1, clip_rect.bottom() - 1.0),
-                            );
-                            painter.rect_filled(
-                                ov_rect,
-                                CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 },
-                                Color32::from_rgba_unmultiplied(198, 168, 255, 84),
-                            );
-                        }
-                    }
-
-                    // 片内名称、时长与角标
-                    let cp = painter.with_clip_rect(clip_rect.shrink(4.0));
-                    cp.text(
-                        clip_rect.left_top() + vec2(6.0, 5.0),
-                        egui::Align2::LEFT_TOP,
-                        truncate_chars(&clip.name, 14),
-                        FontId::proportional(11.0),
-                        Color32::WHITE,
-                    );
-                    let mut meta_parts = vec![format!("{:.1}s", (dur as f64) / 1000.0)];
-                    if (clip.speed - 1.0).abs() > 0.02 {
-                        meta_parts.push(format!("{:.2}x", clip.speed));
-                    }
-                    let preset = VideoFilterPreset::from_slug(&clip.preset);
-                    if preset != VideoFilterPreset::None {
-                        meta_parts.push(preset.label().to_owned());
-                    }
-                    let kb = KenBurnsMotion::from_slug(&clip.ken_burns);
-                    if kb != KenBurnsMotion::None {
-                        meta_parts.push(kb.label().to_owned());
-                    }
-                    cp.text(
-                        clip_rect.left_bottom() + vec2(6.0, -5.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        meta_parts.join(" · "),
-                        FontId::proportional(9.5),
-                        Color32::from_rgba_unmultiplied(240, 240, 255, 215),
-                    );
-
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        state.selected_clip_id = Some(clip.id.clone());
-                        sync_inspector_from_clip(state, clip);
-                    }
-
-                    // 入场转场菱形绑定在 clips[idx]（idx >= 1）的入场衔接处
-                    if idx >= 1 {
-                        let tr_kind = VideoTransitionKind::from_slug(&clip.transition_kind);
-                        let jx = ms_to_x(
-                            span.start_ms
-                                .saturating_add(span.transition_overlap_ms / 2),
-                        );
-                        junctions.push((jx, idx, tr_kind, clip.transition_ms));
-                    }
-                }
-
-                // 绘制相邻片段入场衔接发光菱形转场徽章（可点击直达对应片段的转场检视器）
-                for (jx, target_idx, kind, tr_ms) in junctions {
-                    let center = pos2(jx, v1_rect.center().y);
-                    let has_tr = kind != VideoTransitionKind::None;
-                    let j_resp = ui.interact(
-                        Rect::from_center_size(center, vec2(20.0, 20.0)),
-                        ui.id().with(("v1_junction", target_idx)),
-                        Sense::click(),
-                    );
-                    let r = if has_tr {
-                        if j_resp.hovered() { 8.5 } else { 7.5 }
-                    } else if j_resp.hovered() {
-                        6.2
-                    } else {
-                        5.0
-                    };
-                    let diamond = vec![
-                        pos2(center.x, center.y - r),
-                        pos2(center.x + r, center.y),
-                        pos2(center.x, center.y + r),
-                        pos2(center.x - r, center.y),
-                    ];
-                    if has_tr || j_resp.hovered() {
-                        painter.circle_filled(
-                            center,
-                            r + 3.5,
-                            Color32::from_rgba_unmultiplied(190, 152, 255, if has_tr { 86 } else { 52 }),
-                        );
-                    }
-                    painter.add(egui::Shape::convex_polygon(
-                        diamond,
-                        if has_tr {
-                            Color32::from_rgb(206, 178, 255)
-                        } else {
-                            Color32::from_rgba_unmultiplied(46, 50, 86, 225)
-                        },
-                        Stroke::new(
-                            1.1,
-                            if has_tr || j_resp.hovered() {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgba_unmultiplied(200, 204, 240, 130)
-                            },
-                        ),
-                    ));
-                    if j_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let clicked = j_resp.clicked();
-                    if has_tr {
-                        j_resp.on_hover_text(format!(
-                            "片段 #{} 入场转场：{}（{tr_ms}ms）· 点击编辑",
-                            target_idx + 1,
-                            kind.label()
-                        ));
-                    } else {
-                        j_resp.on_hover_text(format!(
-                            "硬切 · 点击为片段 #{} 设置入场转场",
-                            target_idx + 1
-                        ));
-                    }
-                    if clicked {
-                        if let Some(target_clip) = project.clips.get(target_idx) {
-                            state.selected_clip_id = Some(target_clip.id.clone());
-                            sync_inspector_from_clip(state, target_clip);
-                            state.inspector_tab = TimelineInspectorTab::Motion;
-                        }
-                    }
-                }
-
-                // ── T1 字幕花字轨 ──
-                for ov in &project.overlays {
-                    let x0 = ms_to_x(ov.start_ms);
-                    let x1 = ms_to_x(ov.end_ms).max(x0 + 24.0).min(t1_rect.right());
-                    let r = Rect::from_min_max(
-                        pos2(x0 + 1.0, t1_rect.top() + 3.0),
-                        pos2((x1 - 1.0).max(x0 + 14.0), t1_rect.bottom() - 3.0),
-                    );
-                    let selected = state.selected_overlay_id.as_deref() == Some(ov.id.as_str());
-                    let resp = ui.interact(r, ui.id().with(("t1_ov", &ov.id)), Sense::click());
-                    painter.rect_filled(
-                        r,
-                        CornerRadius::same(6),
-                        if selected {
-                            Color32::from_rgba_unmultiplied(244, 204, 118, 215)
-                        } else {
-                            Color32::from_rgba_unmultiplied(216, 172, 92, 150)
-                        },
-                    );
-                    painter.rect_stroke(
-                        r,
-                        CornerRadius::same(6),
-                        Stroke::new(
-                            if selected { 1.5 } else { 1.0 },
-                            if selected { Color32::WHITE } else { theme::WARN },
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    painter.with_clip_rect(r.shrink(4.0)).text(
-                        pos2(r.left() + 6.0, r.center().y),
+                    hp.text(
+                        pos2(hdr_rect.left() + 14.0, lane_y + lane_h * 0.5),
                         egui::Align2::LEFT_CENTER,
-                        truncate_chars(&ov.text, 16),
-                        FontId::proportional(10.0),
-                        Color32::from_rgb(20, 16, 12),
+                        name,
+                        FontId::proportional(11.0),
+                        theme::DIM,
                     );
-                    if resp.clicked() {
-                        state.selected_overlay_id = Some(ov.id.clone());
-                        state.inspector_tab = TimelineInspectorTab::Overlays;
-                        state.playhead_ms = ov.start_ms;
-                    }
                 }
 
-                // ── A1 音频 / BGM 轨（带确定性音频波形竖线） ──
-                for ac in &project.audio_clips {
-                    let x0 = ms_to_x(ac.start_ms);
-                    let x1 = ms_to_x(ac.start_ms.saturating_add(ac.duration_ms()))
-                        .max(x0 + 30.0)
-                        .min(a1_rect.right());
-                    let r = Rect::from_min_max(
-                        pos2(x0 + 1.0, a1_rect.top() + 3.0),
-                        pos2((x1 - 1.0).max(x0 + 18.0), a1_rect.bottom() - 3.0),
+                // ── 右侧可缩放水平滚动轨道区 ──
+                let mut scroll_area = egui::ScrollArea::horizontal()
+                    .id_salt("nle_tracks_hscroll")
+                    .max_width(viewport_w)
+                    .max_height(canvas_h)
+                    .auto_shrink([false, false]);
+                if force_scroll {
+                    scroll_area = scroll_area.horizontal_scroll_offset(state.timeline_scroll_x);
+                }
+                let scroll_out = scroll_area.show(ui, |ui| {
+                    let (tracks_rect, _) =
+                        ui.allocate_exact_size(vec2(content_w, canvas_h), Sense::hover());
+
+                    let track_left = tracks_rect.left();
+                    let track_w = tracks_rect.width().max(120.0);
+
+                    let ruler_rect = Rect::from_min_size(
+                        pos2(track_left, tracks_rect.top()),
+                        vec2(track_w, ruler_h),
                     );
-                    let selected = state.selected_audio_id.as_deref() == Some(ac.id.as_str());
-                    let resp = ui.interact(r, ui.id().with(("a1_clip", &ac.id)), Sense::click());
+                    let v1_rect = Rect::from_min_size(
+                        pos2(track_left, ruler_rect.bottom() + 4.0),
+                        vec2(track_w, v1_h),
+                    );
+                    let t1_rect = Rect::from_min_size(
+                        pos2(track_left, v1_rect.bottom() + 4.0),
+                        vec2(track_w, t1_h),
+                    );
+                    let a1_rect = Rect::from_min_size(
+                        pos2(track_left, t1_rect.bottom() + 4.0),
+                        vec2(track_w, a1_h),
+                    );
+
+                    let painter = ui.painter().clone();
                     painter.rect_filled(
-                        r,
-                        CornerRadius::same(6),
-                        if selected {
-                            Color32::from_rgba_unmultiplied(84, 212, 178, 195)
-                        } else {
-                            Color32::from_rgba_unmultiplied(54, 168, 146, 138)
+                        tracks_rect,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 10,
+                            sw: 0,
+                            se: 10,
                         },
+                        Color32::from_rgba_unmultiplied(12, 13, 28, 224),
                     );
-                    painter.rect_stroke(
-                        r,
-                        CornerRadius::same(6),
-                        Stroke::new(
-                            if selected { 1.5 } else { 1.0 },
-                            if selected { Color32::WHITE } else { theme::OK },
-                        ),
-                        StrokeKind::Inside,
+                    painter.rect_filled(
+                        ruler_rect,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 10,
+                            sw: 0,
+                            se: 0,
+                        },
+                        Color32::from_rgba_unmultiplied(16, 18, 40, 240),
                     );
-
-                    // 绘制确定性模拟音频波形竖线阵列
-                    let wave_clip = painter.with_clip_rect(r.shrink2(vec2(4.0, 3.0)));
-                    let mid_y = r.center().y;
-                    let max_amp = (r.height() * 0.36).max(3.0);
-                    let seed: u32 = ac
-                        .id
-                        .bytes()
-                        .fold(2166136261u32, |h, b| h.wrapping_mul(16777619) ^ b as u32);
-                    let mut wx = r.left() + 5.0;
-                    let mut step_i = 0u32;
-                    while wx < r.right() - 5.0 {
-                        let h = wave_hash(seed.wrapping_add(step_i.wrapping_mul(37)));
-                        let amp = (0.2 + 0.8 * h) * max_amp * ac.volume.clamp(0.15, 1.4);
-                        wave_clip.line_segment(
-                            [pos2(wx, mid_y - amp), pos2(wx, mid_y + amp)],
-                            Stroke::new(1.4, Color32::from_rgba_unmultiplied(222, 255, 244, 156)),
-                        );
-                        wx += 3.5;
-                        step_i = step_i.wrapping_add(1);
-                    }
-                    wave_clip.text(
-                        pos2(r.left() + 6.0, r.top() + 3.0),
-                        egui::Align2::LEFT_TOP,
-                        format!(
-                            "{} ({}%)",
-                            truncate_chars(&ac.name, 14),
-                            (ac.volume * 100.0).round() as i32
-                        ),
-                        FontId::proportional(9.5),
-                        Color32::WHITE,
-                    );
-
-                    // 右键点击音轨删除或选中后点右上角小叉
-                    if selected && r.width() > 48.0 {
-                        let del_r = Rect::from_min_size(
-                            pos2(r.right() - 28.0, r.top() + 3.0),
-                            vec2(24.0, 14.0),
-                        );
-                        let del_resp = ui.interact(
-                            del_r,
-                            ui.id().with(("a1_del", &ac.id)),
-                            Sense::click(),
-                        );
+                    for lane in [v1_rect, t1_rect, a1_rect] {
                         painter.rect_filled(
-                            del_r,
-                            CornerRadius::same(4),
-                            Color32::from_rgba_unmultiplied(16, 18, 36, 210),
+                            lane,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(16, 18, 36, 195),
                         );
+                        painter.rect_stroke(
+                            lane,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 212, 255, 24)),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    let ms_to_x = |ms: u64| -> f32 {
+                        let ratio = (ms as f64 / span_ms as f64).clamp(0.0, 1.0) as f32;
+                        track_left + ratio * track_w
+                    };
+                    let x_to_ms = |x: f32| -> u64 {
+                        let ratio = ((x - track_left) / track_w.max(1.0)).clamp(0.0, 1.0) as f64;
+                        (ratio * span_ms as f64).round() as u64
+                    };
+
+                    // 自适应像素密度的标尺刻度（放大时支持 0.5s 半秒刻度与次刻度线）
+                    let step_ms = choose_ruler_step_ms_for_px(span_ms, track_w);
+                    let half_step = step_ms / 2;
+                    let mut tick = 0u64;
+                    while tick <= span_ms {
+                        let x = ms_to_x(tick);
+                        painter.line_segment(
+                            [pos2(x, ruler_rect.bottom() - 8.0), pos2(x, ruler_rect.bottom())],
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(185, 184, 232, 118),
+                            ),
+                        );
+                        let label = if tick % 1000 == 0 {
+                            format!("{}s", tick / 1000)
+                        } else {
+                            format!("{:.1}s", tick as f64 / 1000.0)
+                        };
                         painter.text(
-                            del_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "删",
-                            FontId::proportional(9.0),
-                            theme::ERR,
+                            pos2(x + 3.0, ruler_rect.top() + 4.0),
+                            egui::Align2::LEFT_TOP,
+                            label,
+                            FontId::monospace(9.5),
+                            theme::FAINT,
                         );
-                        if del_resp.clicked() {
+                        painter.line_segment(
+                            [pos2(x, v1_rect.top()), pos2(x, a1_rect.bottom())],
+                            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(170, 174, 224, 18)),
+                        );
+                        if half_step >= 250 && tick.saturating_add(half_step) < span_ms {
+                            let mx = ms_to_x(tick.saturating_add(half_step));
+                            painter.line_segment(
+                                [
+                                    pos2(mx, ruler_rect.bottom() - 4.0),
+                                    pos2(mx, ruler_rect.bottom()),
+                                ],
+                                Stroke::new(
+                                    0.8_f32,
+                                    Color32::from_rgba_unmultiplied(185, 184, 232, 62),
+                                ),
+                            );
+                        }
+                        tick = tick.saturating_add(step_ms);
+                    }
+
+                    // 标尺点击/拖拽移动播放头
+                    let ruler_resp = ui.interact(
+                        ruler_rect,
+                        ui.id().with("nle_timeline_ruler"),
+                        Sense::click_and_drag(),
+                    );
+                    if ruler_resp.clicked() || ruler_resp.dragged() {
+                        let pointer_opt = ruler_resp
+                            .interact_pointer_pos()
+                            .or_else(|| ui.ctx().pointer_hover_pos());
+                        if let Some(pointer) = pointer_opt {
+                            let next_ms = x_to_ms(pointer.x).min(total_ms);
+                            state.playhead_ms = next_ms;
+                            state.playhead_frac_ms = next_ms as f64;
+                            state.playing = false;
+                            state.playback_rate = 1.0;
+                            if let Some(p) = current_project {
+                                let moved_far = state
+                                    .last_preview_sent_ms
+                                    .map_or(true, |last| next_ms.abs_diff(last) >= 120);
+                                if ruler_resp.clicked() || moved_far {
+                                    state.last_preview_sent_ms = Some(next_ms);
+                                    maybe_request_scrub_frame(ctx, p, next_ms, actions);
+                                }
+                            }
+                        }
+                    }
+                    if ruler_resp.drag_stopped() {
+                        if let Some(p) = current_project {
+                            state.last_preview_sent_ms = Some(state.playhead_ms);
+                            maybe_request_scrub_frame(ctx, p, state.playhead_ms, actions);
+                        }
+                    }
+                    if ruler_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+
+                    // 拖拽实时浮标列表（统一在所有轨道之上绘制，防止被相邻片段遮挡）
+                    let mut drag_tooltips: Vec<(egui::Pos2, String, Color32)> = Vec::new();
+
+                    if let Some(project) = current_project {
+                        // ── V1 视频主轨片段块 + 8px 左右边缘裁剪拖拽 + 静音徽章 + 转场菱形 ──
+                        let (spans, _) = compute_v1_layout(&project.clips, project.canvas_fps);
+                        let mut junctions: Vec<(f32, usize, VideoTransitionKind, u64)> = Vec::new();
+                        let mut commit_trim: Option<(String, u64, u64, String)> = None;
+
+                        for span in &spans {
+                            let idx = span.clip_idx;
+                            let clip = &project.clips[idx];
+                            let dur = span.duration_ms;
+                            let x0 = ms_to_x(span.start_ms);
+                            let x1 = ms_to_x(span.end_ms).max(x0 + 26.0).min(v1_rect.right());
+                            let clip_rect = Rect::from_min_max(
+                                pos2(x0 + 1.5, v1_rect.top() + 3.0),
+                                pos2((x1 - 1.5).max(x0 + 12.0), v1_rect.bottom() - 3.0),
+                            );
+                            let selected =
+                                state.selected_clip_id.as_deref() == Some(clip.id.as_str());
+
+                            // 8px 左右边缘拖拽裁剪热区（仅当片段够宽时避让中间点击区）
+                            let has_edge_handles = clip_rect.width() >= 28.0;
+                            let handle_w = 8.0_f32;
+                            let left_handle_rect = Rect::from_min_max(
+                                clip_rect.left_top(),
+                                pos2(clip_rect.left() + handle_w, clip_rect.bottom()),
+                            );
+                            let right_handle_rect = Rect::from_min_max(
+                                pos2(clip_rect.right() - handle_w, clip_rect.top()),
+                                clip_rect.right_bottom(),
+                            );
+                            let body_rect = if has_edge_handles {
+                                Rect::from_min_max(
+                                    pos2(clip_rect.left() + handle_w, clip_rect.top()),
+                                    pos2(clip_rect.right() - handle_w, clip_rect.bottom()),
+                                )
+                            } else {
+                                clip_rect
+                            };
+
+                            let body_resp = ui.interact(
+                                body_rect,
+                                ui.id().with(("v1_clip", &clip.id)),
+                                Sense::click(),
+                            );
+                            let left_resp = has_edge_handles.then(|| {
+                                ui.interact(
+                                    left_handle_rect,
+                                    ui.id().with(("v1_trim_l", &clip.id)),
+                                    Sense::click_and_drag(),
+                                )
+                            });
+                            let right_resp = has_edge_handles.then(|| {
+                                ui.interact(
+                                    right_handle_rect,
+                                    ui.id().with(("v1_trim_r", &clip.id)),
+                                    Sense::click_and_drag(),
+                                )
+                            });
+
+                            // 处理左右边缘裁剪拖拽状态机
+                            for (edge, opt_resp) in [
+                                (TrimEdge::Left, left_resp.as_ref()),
+                                (TrimEdge::Right, right_resp.as_ref()),
+                            ] {
+                                let Some(hresp) = opt_resp else {
+                                    continue;
+                                };
+                                if hresp.hovered() || hresp.dragged() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                }
+                                if hresp.drag_started() {
+                                    let px = hresp
+                                        .interact_pointer_pos()
+                                        .or_else(|| ui.ctx().pointer_hover_pos())
+                                        .map_or(
+                                            if edge == TrimEdge::Left {
+                                                clip_rect.left()
+                                            } else {
+                                                clip_rect.right()
+                                            },
+                                            |p| p.x,
+                                        );
+                                    state.selected_clip_id = Some(clip.id.clone());
+                                    state.selected_overlay_id = None;
+                                    state.selected_audio_id = None;
+                                    sync_inspector_from_clip(state, clip);
+                                    state.clip_trim_drag = Some(ClipTrimDrag {
+                                        clip_id: clip.id.clone(),
+                                        edge,
+                                        origin_pointer_x: px,
+                                        orig_in_ms: clip.in_ms,
+                                        orig_out_ms: clip.out_ms,
+                                        preview_in_ms: clip.in_ms,
+                                        preview_out_ms: clip.out_ms,
+                                        source_duration_ms: clip.source_duration_ms.max(clip.out_ms),
+                                        speed: clip.speed,
+                                    });
+                                }
+                                if hresp.dragged() {
+                                    if let Some(drag) = state.clip_trim_drag.as_mut() {
+                                        if drag.clip_id == clip.id && drag.edge == edge {
+                                            if let Some(ptr) = hresp
+                                                .interact_pointer_pos()
+                                                .or_else(|| ui.ctx().pointer_hover_pos())
+                                            {
+                                                let dx = ptr.x - drag.origin_pointer_x;
+                                                let delta_tl = ((dx as f64 / track_w.max(1.0) as f64)
+                                                    * span_ms as f64)
+                                                    .round()
+                                                    as i64;
+                                                let (ni, no) = compute_drag_trim_bounds(
+                                                    drag.orig_in_ms,
+                                                    drag.orig_out_ms,
+                                                    drag.source_duration_ms,
+                                                    drag.speed,
+                                                    delta_tl,
+                                                    edge == TrimEdge::Left,
+                                                );
+                                                drag.preview_in_ms = ni;
+                                                drag.preview_out_ms = no;
+                                                ui.ctx().request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
+                                if hresp.drag_stopped() {
+                                    if let Some(drag) = state.clip_trim_drag.take() {
+                                        if drag.clip_id == clip.id
+                                            && (drag.preview_in_ms != drag.orig_in_ms
+                                                || drag.preview_out_ms != drag.orig_out_ms)
+                                        {
+                                            commit_trim = Some((
+                                                drag.clip_id,
+                                                drag.preview_in_ms,
+                                                drag.preview_out_ms,
+                                                clip.name.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            let base_col = match clip.kind.as_str() {
+                                "image" => Color32::from_rgba_unmultiplied(158, 128, 240, 175),
+                                "html_anim" => Color32::from_rgba_unmultiplied(74, 198, 168, 175),
+                                _ => Color32::from_rgba_unmultiplied(112, 146, 248, 175),
+                            };
+                            let active_trim = state
+                                .clip_trim_drag
+                                .as_ref()
+                                .filter(|d| d.clip_id == clip.id);
+                            let fill = if clip.muted {
+                                Color32::from_rgba_unmultiplied(
+                                    base_col.r() / 2 + 24,
+                                    base_col.g() / 2 + 22,
+                                    base_col.b() / 2 + 30,
+                                    if selected { 215 } else { 155 },
+                                )
+                            } else if selected || active_trim.is_some() {
+                                Color32::from_rgba_unmultiplied(
+                                    base_col.r().saturating_add(24),
+                                    base_col.g().saturating_add(20),
+                                    base_col.b().saturating_add(16),
+                                    225,
+                                )
+                            } else if body_resp.hovered() {
+                                Color32::from_rgba_unmultiplied(
+                                    base_col.r(),
+                                    base_col.g(),
+                                    base_col.b(),
+                                    205,
+                                )
+                            } else {
+                                base_col
+                            };
+
+                            painter.rect_filled(clip_rect, CornerRadius::same(7), fill);
+                            painter.line_segment(
+                                [
+                                    pos2(clip_rect.left() + 6.0, clip_rect.top() + 1.0),
+                                    pos2(clip_rect.right() - 6.0, clip_rect.top() + 1.0),
+                                ],
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 115),
+                                ),
+                            );
+                            painter.rect_stroke(
+                                clip_rect,
+                                CornerRadius::same(7),
+                                Stroke::new(
+                                    if selected { 1.8_f32 } else { 1.0_f32 },
+                                    if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(240, 238, 255, 108)
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+
+                            // 若存在入场转场重叠，绘制柔和紫罗兰叠影指示带
+                            if idx >= 1 && span.transition_overlap_ms > 0 {
+                                let ov_x1 = ms_to_x(
+                                    span.start_ms.saturating_add(span.transition_overlap_ms),
+                                )
+                                .min(clip_rect.right());
+                                if ov_x1 > clip_rect.left() + 2.0 {
+                                    let ov_rect = Rect::from_min_max(
+                                        pos2(clip_rect.left(), clip_rect.top() + 1.0),
+                                        pos2(ov_x1, clip_rect.bottom() - 1.0),
+                                    );
+                                    painter.rect_filled(
+                                        ov_rect,
+                                        CornerRadius {
+                                            nw: 6,
+                                            sw: 6,
+                                            ne: 0,
+                                            se: 0,
+                                        },
+                                        Color32::from_rgba_unmultiplied(198, 168, 255, 84),
+                                    );
+                                }
+                            }
+
+                            // 正在边缘裁剪拖拽时的 60fps 预览高亮框与被裁除区域暗罩
+                            if let Some(drag) = active_trim {
+                                let speed_f = drag.speed.clamp(0.25, 4.0) as f64;
+                                let d_in_tl = ((drag.preview_in_ms as i64 - drag.orig_in_ms as i64)
+                                    as f64)
+                                    / speed_f;
+                                let d_out_tl = ((drag.preview_out_ms as i64
+                                    - drag.orig_out_ms as i64)
+                                    as f64)
+                                    / speed_f;
+                                let px_per_ms = track_w as f64 / span_ms as f64;
+                                let preview_l = (clip_rect.left() as f64 + d_in_tl * px_per_ms)
+                                    .clamp(v1_rect.left() as f64, (clip_rect.right() - 8.0) as f64)
+                                    as f32;
+                                let preview_r = (clip_rect.right() as f64 + d_out_tl * px_per_ms)
+                                    .clamp((preview_l + 8.0) as f64, v1_rect.right() as f64)
+                                    as f32;
+                                // 裁掉部分的半透明深色遮罩
+                                if preview_l > clip_rect.left() + 1.0 {
+                                    painter.rect_filled(
+                                        Rect::from_min_max(
+                                            clip_rect.left_top(),
+                                            pos2(preview_l, clip_rect.bottom()),
+                                        ),
+                                        CornerRadius {
+                                            nw: 7,
+                                            sw: 7,
+                                            ne: 0,
+                                            se: 0,
+                                        },
+                                        Color32::from_rgba_unmultiplied(8, 10, 22, 168),
+                                    );
+                                }
+                                if preview_r < clip_rect.right() - 1.0 {
+                                    painter.rect_filled(
+                                        Rect::from_min_max(
+                                            pos2(preview_r, clip_rect.top()),
+                                            clip_rect.right_bottom(),
+                                        ),
+                                        CornerRadius {
+                                            nw: 0,
+                                            sw: 0,
+                                            ne: 7,
+                                            se: 7,
+                                        },
+                                        Color32::from_rgba_unmultiplied(8, 10, 22, 168),
+                                    );
+                                }
+                                let preview_rect = Rect::from_min_max(
+                                    pos2(preview_l, clip_rect.top()),
+                                    pos2(preview_r, clip_rect.bottom()),
+                                );
+                                painter.rect_stroke(
+                                    preview_rect,
+                                    CornerRadius::same(7),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(198, 224, 255)),
+                                    StrokeKind::Inside,
+                                );
+                                let preview_eff_s = ((drag
+                                    .preview_out_ms
+                                    .saturating_sub(drag.preview_in_ms)
+                                    as f64)
+                                    / speed_f)
+                                    / 1000.0;
+                                let tip = match drag.edge {
+                                    TrimEdge::Left => format!(
+                                        "入点 {} · 长 {:.2}s",
+                                        format_timecode(drag.preview_in_ms),
+                                        preview_eff_s
+                                    ),
+                                    TrimEdge::Right => format!(
+                                        "出点 {} · 长 {:.2}s",
+                                        format_timecode(drag.preview_out_ms),
+                                        preview_eff_s
+                                    ),
+                                };
+                                let anchor_x = if drag.edge == TrimEdge::Left {
+                                    preview_l
+                                } else {
+                                    preview_r
+                                };
+                                drag_tooltips.push((
+                                    pos2(anchor_x, v1_rect.top() - 10.0),
+                                    tip,
+                                    theme::ACCENT,
+                                ));
+                            }
+
+                            // 悬停或拖动 8px 边缘手柄时绘发光月光竖条
+                            if let Some(lr) = left_resp.as_ref() {
+                                if lr.hovered()
+                                    || active_trim.is_some_and(|d| d.edge == TrimEdge::Left)
+                                {
+                                    let bar = Rect::from_min_max(
+                                        pos2(clip_rect.left() + 1.5, clip_rect.top() + 6.0),
+                                        pos2(clip_rect.left() + 5.0, clip_rect.bottom() - 6.0),
+                                    );
+                                    painter.rect_filled(
+                                        bar.expand(2.0),
+                                        CornerRadius::same(4),
+                                        Color32::from_rgba_unmultiplied(166, 198, 255, 96),
+                                    );
+                                    painter.rect_filled(
+                                        bar,
+                                        CornerRadius::same(2),
+                                        Color32::from_rgb(236, 242, 255),
+                                    );
+                                }
+                            }
+                            if let Some(rr) = right_resp.as_ref() {
+                                if rr.hovered()
+                                    || active_trim.is_some_and(|d| d.edge == TrimEdge::Right)
+                                {
+                                    let bar = Rect::from_min_max(
+                                        pos2(clip_rect.right() - 5.0, clip_rect.top() + 6.0),
+                                        pos2(clip_rect.right() - 1.5, clip_rect.bottom() - 6.0),
+                                    );
+                                    painter.rect_filled(
+                                        bar.expand(2.0),
+                                        CornerRadius::same(4),
+                                        Color32::from_rgba_unmultiplied(166, 198, 255, 96),
+                                    );
+                                    painter.rect_filled(
+                                        bar,
+                                        CornerRadius::same(2),
+                                        Color32::from_rgb(236, 242, 255),
+                                    );
+                                }
+                            }
+
+                            // 片内名称、时长与角标
+                            let cp = painter.with_clip_rect(clip_rect.shrink(4.0));
+                            cp.text(
+                                clip_rect.left_top() + vec2(8.0, 5.0),
+                                egui::Align2::LEFT_TOP,
+                                truncate_chars(&clip.name, 14),
+                                FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                            let mut meta_parts = vec![format!("{:.1}s", (dur as f64) / 1000.0)];
+                            if (clip.speed - 1.0).abs() > 0.02 {
+                                meta_parts.push(format!("{:.2}x", clip.speed));
+                            }
+                            let preset = VideoFilterPreset::from_slug(&clip.preset);
+                            if preset != VideoFilterPreset::None {
+                                meta_parts.push(preset.label().to_owned());
+                            }
+                            let kb = KenBurnsMotion::from_slug(&clip.ken_burns);
+                            if kb != KenBurnsMotion::None {
+                                meta_parts.push(kb.label().to_owned());
+                            }
+                            cp.text(
+                                clip_rect.left_bottom() + vec2(8.0, -5.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                meta_parts.join(" · "),
+                                FontId::proportional(9.5),
+                                Color32::from_rgba_unmultiplied(240, 240, 255, 215),
+                            );
+
+                            // 静音片段右上角柔和红/琥珀「静音」小徽章
+                            if clip.muted && clip_rect.width() >= 48.0 {
+                                let badge_r = Rect::from_min_size(
+                                    pos2(clip_rect.right() - 38.0, clip_rect.top() + 5.0),
+                                    vec2(30.0, 15.0),
+                                );
+                                painter.rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(5),
+                                    Color32::from_rgba_unmultiplied(120, 36, 56, 224),
+                                );
+                                painter.rect_stroke(
+                                    badge_r,
+                                    CornerRadius::same(5),
+                                    Stroke::new(
+                                        0.9_f32,
+                                        Color32::from_rgba_unmultiplied(255, 168, 180, 185),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    badge_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "静音",
+                                    FontId::proportional(8.8),
+                                    Color32::from_rgb(255, 226, 232),
+                                );
+                            }
+
+                            if body_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if body_resp.clicked() {
+                                state.selected_clip_id = Some(clip.id.clone());
+                                state.selected_overlay_id = None;
+                                state.selected_audio_id = None;
+                                sync_inspector_from_clip(state, clip);
+                                if state.inspector_tab == TimelineInspectorTab::Audio {
+                                    state.inspector_tab = TimelineInspectorTab::Effects;
+                                }
+                            }
+
+                            if idx >= 1 {
+                                let tr_kind = VideoTransitionKind::from_slug(&clip.transition_kind);
+                                let jx = ms_to_x(
+                                    span.start_ms
+                                        .saturating_add(span.transition_overlap_ms / 2),
+                                );
+                                junctions.push((jx, idx, tr_kind, clip.transition_ms));
+                            }
+                        }
+
+                        if let Some((cid, new_in, new_out, cname)) = commit_trim {
                             actions.push(VideoStudioAction::ApplyEdit {
                                 project_id: project.id.clone(),
-                                edit_json: build_edit_remove_audio(&ac.id),
+                                edit_json: build_edit_trim(&cid, new_in, new_out),
                             });
-                            state.selected_audio_id = None;
+                            state.edit_in_ms = new_in;
+                            state.edit_out_ms = new_out;
+                            let msg = format!(
+                                "已裁剪「{}」({}–{})",
+                                truncate_chars(&cname, 10),
+                                format_timecode(new_in),
+                                format_timecode(new_out)
+                            );
+                            state.notice = msg.clone();
+                            trigger_shortcut_toast(ui, state, msg);
+                        }
+
+                        // 绘制相邻片段入场衔接发光菱形转场徽章
+                        for (jx, target_idx, kind, tr_ms) in junctions {
+                            let center = pos2(jx, v1_rect.center().y);
+                            let has_tr = kind != VideoTransitionKind::None;
+                            let j_resp = ui.interact(
+                                Rect::from_center_size(center, vec2(20.0, 20.0)),
+                                ui.id().with(("v1_junction", target_idx)),
+                                Sense::click(),
+                            );
+                            let r = if has_tr {
+                                if j_resp.hovered() { 8.5 } else { 7.5 }
+                            } else if j_resp.hovered() {
+                                6.2
+                            } else {
+                                5.0
+                            };
+                            let diamond = vec![
+                                pos2(center.x, center.y - r),
+                                pos2(center.x + r, center.y),
+                                pos2(center.x, center.y + r),
+                                pos2(center.x - r, center.y),
+                            ];
+                            if has_tr || j_resp.hovered() {
+                                painter.circle_filled(
+                                    center,
+                                    r + 3.5,
+                                    Color32::from_rgba_unmultiplied(
+                                        190,
+                                        152,
+                                        255,
+                                        if has_tr { 86 } else { 52 },
+                                    ),
+                                );
+                            }
+                            painter.add(egui::Shape::convex_polygon(
+                                diamond,
+                                if has_tr {
+                                    Color32::from_rgb(206, 178, 255)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(46, 50, 86, 225)
+                                },
+                                Stroke::new(
+                                    1.1_f32,
+                                    if has_tr || j_resp.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(200, 204, 240, 130)
+                                    },
+                                ),
+                            ));
+                            if j_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let clicked = j_resp.clicked();
+                            if has_tr {
+                                j_resp.on_hover_text(format!(
+                                    "片段 #{} 入场转场：{}（{tr_ms}ms）· 点击编辑",
+                                    target_idx + 1,
+                                    kind.label()
+                                ));
+                            } else {
+                                j_resp.on_hover_text(format!(
+                                    "硬切 · 点击为片段 #{} 设置入场转场",
+                                    target_idx + 1
+                                ));
+                            }
+                            if clicked {
+                                if let Some(target_clip) = project.clips.get(target_idx) {
+                                    state.selected_clip_id = Some(target_clip.id.clone());
+                                    state.selected_overlay_id = None;
+                                    state.selected_audio_id = None;
+                                    sync_inspector_from_clip(state, target_clip);
+                                    state.inspector_tab = TimelineInspectorTab::Motion;
+                                }
+                            }
+                        }
+
+                        // ── T1 字幕花字轨（支持直接拖拽水平平移，松手一次性提交 move_overlay） ──
+                        let mut commit_overlay_move: Option<(String, u64, u64, String)> = None;
+                        for ov in &project.overlays {
+                            let active_drag = state
+                                .overlay_move_drag
+                                .as_ref()
+                                .filter(|d| d.overlay_id == ov.id);
+                            let (disp_start, disp_end) = match active_drag {
+                                Some(d) => (d.preview_start_ms, d.preview_end_ms),
+                                None => (ov.start_ms, ov.end_ms),
+                            };
+                            let x0 = ms_to_x(disp_start);
+                            let x1 = ms_to_x(disp_end).max(x0 + 24.0).min(t1_rect.right());
+                            let r = Rect::from_min_max(
+                                pos2(x0 + 1.0, t1_rect.top() + 3.0),
+                                pos2((x1 - 1.0).max(x0 + 14.0), t1_rect.bottom() - 3.0),
+                            );
+                            let selected =
+                                state.selected_overlay_id.as_deref() == Some(ov.id.as_str());
+                            let resp = ui.interact(
+                                r,
+                                ui.id().with(("t1_ov", &ov.id)),
+                                Sense::click_and_drag(),
+                            );
+
+                            if resp.drag_started() {
+                                let ptr_x = resp
+                                    .interact_pointer_pos()
+                                    .or_else(|| ui.ctx().pointer_hover_pos())
+                                    .map_or(r.center().x, |p| p.x);
+                                state.selected_overlay_id = Some(ov.id.clone());
+                                state.selected_audio_id = None;
+                                state.overlay_move_drag = Some(OverlayMoveDrag {
+                                    overlay_id: ov.id.clone(),
+                                    origin_pointer_x: ptr_x,
+                                    orig_start_ms: ov.start_ms,
+                                    orig_end_ms: ov.end_ms,
+                                    preview_start_ms: ov.start_ms,
+                                    preview_end_ms: ov.end_ms,
+                                });
+                            }
+                            if resp.dragged() {
+                                if let Some(drag) = state.overlay_move_drag.as_mut() {
+                                    if drag.overlay_id == ov.id {
+                                        if let Some(ptr) = resp
+                                            .interact_pointer_pos()
+                                            .or_else(|| ui.ctx().pointer_hover_pos())
+                                        {
+                                            let dx = ptr.x - drag.origin_pointer_x;
+                                            let delta_ms = ((dx as f64 / track_w.max(1.0) as f64)
+                                                * span_ms as f64)
+                                                .round()
+                                                as i64;
+                                            let (ns, ne) = compute_overlay_drag_range(
+                                                drag.orig_start_ms,
+                                                drag.orig_end_ms,
+                                                delta_ms,
+                                            );
+                                            drag.preview_start_ms = ns;
+                                            drag.preview_end_ms = ne;
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
+                            }
+                            if resp.drag_stopped() {
+                                if let Some(drag) = state.overlay_move_drag.take() {
+                                    if drag.overlay_id == ov.id
+                                        && (drag.preview_start_ms != drag.orig_start_ms
+                                            || drag.preview_end_ms != drag.orig_end_ms)
+                                    {
+                                        commit_overlay_move = Some((
+                                            drag.overlay_id,
+                                            drag.preview_start_ms,
+                                            drag.preview_end_ms,
+                                            ov.text.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+
+                            let dragging_this = state
+                                .overlay_move_drag
+                                .as_ref()
+                                .is_some_and(|d| d.overlay_id == ov.id);
+                            if dragging_this {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                painter.rect_filled(
+                                    r.expand(2.0),
+                                    CornerRadius::same(8),
+                                    Color32::from_rgba_unmultiplied(244, 204, 118, 62),
+                                );
+                                drag_tooltips.push((
+                                    pos2(r.center().x, t1_rect.top() - 10.0),
+                                    format!(
+                                        "{} – {}",
+                                        format_timecode(disp_start),
+                                        format_timecode(disp_end)
+                                    ),
+                                    theme::WARN,
+                                ));
+                            } else if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+
+                            painter.rect_filled(
+                                r,
+                                CornerRadius::same(6),
+                                if selected || dragging_this {
+                                    Color32::from_rgba_unmultiplied(246, 208, 124, 224)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(216, 172, 92, 156)
+                                },
+                            );
+                            painter.rect_stroke(
+                                r,
+                                CornerRadius::same(6),
+                                Stroke::new(
+                                    if selected || dragging_this {
+                                        1.8_f32
+                                    } else {
+                                        1.0_f32
+                                    },
+                                    if selected || dragging_this {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::WARN
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            painter.with_clip_rect(r.shrink(4.0)).text(
+                                pos2(r.left() + 6.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                truncate_chars(&ov.text, 16),
+                                FontId::proportional(10.0),
+                                Color32::from_rgb(20, 16, 12),
+                            );
+                            if resp.clicked() {
+                                state.selected_overlay_id = Some(ov.id.clone());
+                                state.selected_audio_id = None;
+                                state.inspector_tab = TimelineInspectorTab::Overlays;
+                                state.playhead_ms = ov.start_ms;
+                                state.playhead_frac_ms = ov.start_ms as f64;
+                            }
+                        }
+
+                        if let Some((oid, ns, ne, txt)) = commit_overlay_move {
+                            actions.push(VideoStudioAction::ApplyEdit {
+                                project_id: project.id.clone(),
+                                edit_json: build_edit_move_overlay(&oid, ns, ne),
+                            });
+                            let msg = format!(
+                                "已移动字幕「{}」至 {}–{}",
+                                truncate_chars(&txt, 10),
+                                format_timecode(ns),
+                                format_timecode(ne)
+                            );
+                            state.notice = msg.clone();
+                            trigger_shortcut_toast(ui, state, msg);
+                        }
+
+                        // ── A1 音频 / BGM 轨（月光风格化音频波形 + 淡入淡出斜坡可视化） ──
+                        for ac in &project.audio_clips {
+                            let dur_ms = ac.duration_ms();
+                            let x0 = ms_to_x(ac.start_ms);
+                            let x1 = ms_to_x(ac.start_ms.saturating_add(dur_ms))
+                                .max(x0 + 30.0)
+                                .min(a1_rect.right());
+                            let r = Rect::from_min_max(
+                                pos2(x0 + 1.0, a1_rect.top() + 3.0),
+                                pos2((x1 - 1.0).max(x0 + 18.0), a1_rect.bottom() - 3.0),
+                            );
+                            let selected =
+                                state.selected_audio_id.as_deref() == Some(ac.id.as_str());
+                            let muted = ac.is_muted();
+                            let resp =
+                                ui.interact(r, ui.id().with(("a1_clip", &ac.id)), Sense::click());
+                            let fill = if muted {
+                                Color32::from_rgba_unmultiplied(
+                                    64,
+                                    72,
+                                    88,
+                                    if selected { 190 } else { 132 },
+                                )
+                            } else if selected {
+                                Color32::from_rgba_unmultiplied(80, 210, 178, 200)
+                            } else {
+                                Color32::from_rgba_unmultiplied(48, 162, 142, 144)
+                            };
+                            painter.rect_filled(r, CornerRadius::same(6), fill);
+                            painter.rect_stroke(
+                                r,
+                                CornerRadius::same(6),
+                                Stroke::new(
+                                    if selected { 1.6_f32 } else { 1.0_f32 },
+                                    if selected {
+                                        Color32::WHITE
+                                    } else if muted {
+                                        theme::FAINT
+                                    } else {
+                                        theme::OK
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+
+                            // 确定性月光风格化波形竖条阵列（融合音量与淡入/淡出包络）
+                            let wave_clip = painter.with_clip_rect(r.shrink2(vec2(3.0, 2.0)));
+                            let mid_y = r.center().y + 3.0;
+                            let max_amp = (r.height() * 0.36).max(3.0);
+                            let usable_w = (r.width() - 8.0).max(0.0);
+                            let bar_step = 3.0_f32;
+                            let total_bars = ((usable_w / bar_step).floor() as u32).max(1);
+                            if !muted {
+                                for bi in 0..total_bars {
+                                    let env = audio_waveform_envelope(
+                                        &ac.id,
+                                        bi,
+                                        total_bars,
+                                        dur_ms,
+                                        ac.volume,
+                                        ac.fade_in_ms,
+                                        ac.fade_out_ms,
+                                    );
+                                    let amp = (env * max_amp).max(1.2);
+                                    let wx = r.left() + 4.5 + bi as f32 * bar_step;
+                                    let alpha = (118.0 + env * 124.0).clamp(90.0, 242.0) as u8;
+                                    wave_clip.line_segment(
+                                        [pos2(wx, mid_y - amp), pos2(wx, mid_y + amp)],
+                                        Stroke::new(
+                                            1.5_f32,
+                                            Color32::from_rgba_unmultiplied(
+                                                216, 255, 244, alpha,
+                                            ),
+                                        ),
+                                    );
+                                }
+                            } else {
+                                wave_clip.line_segment(
+                                    [pos2(r.left() + 5.0, mid_y), pos2(r.right() - 5.0, mid_y)],
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(200, 206, 224, 96),
+                                    ),
+                                );
+                            }
+
+                            // 淡入 / 淡出斜坡可视化
+                            if !muted && ac.fade_in_ms > 0 {
+                                let fi_ratio =
+                                    (ac.fade_in_ms as f32 / dur_ms.max(1) as f32).clamp(0.0, 0.5);
+                                let fi_w = (r.width() * fi_ratio).max(6.0).min(r.width() * 0.5);
+                                let tri = vec![
+                                    r.left_top(),
+                                    pos2(r.left() + fi_w, r.top()),
+                                    r.left_bottom(),
+                                ];
+                                wave_clip.add(egui::Shape::convex_polygon(
+                                    tri,
+                                    Color32::from_rgba_unmultiplied(12, 22, 34, 92),
+                                    Stroke::NONE,
+                                ));
+                                wave_clip.line_segment(
+                                    [r.left_bottom(), pos2(r.left() + fi_w, r.top() + 2.0)],
+                                    Stroke::new(
+                                        1.2_f32,
+                                        Color32::from_rgba_unmultiplied(178, 255, 232, 200),
+                                    ),
+                                );
+                            }
+                            if !muted && ac.fade_out_ms > 0 {
+                                let fo_ratio =
+                                    (ac.fade_out_ms as f32 / dur_ms.max(1) as f32).clamp(0.0, 0.5);
+                                let fo_w = (r.width() * fo_ratio).max(6.0).min(r.width() * 0.5);
+                                let tri = vec![
+                                    pos2(r.right() - fo_w, r.top()),
+                                    r.right_top(),
+                                    r.right_bottom(),
+                                ];
+                                wave_clip.add(egui::Shape::convex_polygon(
+                                    tri,
+                                    Color32::from_rgba_unmultiplied(12, 22, 34, 92),
+                                    Stroke::NONE,
+                                ));
+                                wave_clip.line_segment(
+                                    [pos2(r.right() - fo_w, r.top() + 2.0), r.right_bottom()],
+                                    Stroke::new(
+                                        1.2_f32,
+                                        Color32::from_rgba_unmultiplied(178, 255, 232, 200),
+                                    ),
+                                );
+                            }
+
+                            let audio_label = if muted {
+                                format!("{} · 静音", truncate_chars(&ac.name, 14))
+                            } else {
+                                format!(
+                                    "{} ({}%)",
+                                    truncate_chars(&ac.name, 14),
+                                    (ac.volume * 100.0).round() as i32
+                                )
+                            };
+                            wave_clip.text(
+                                pos2(r.left() + 6.0, r.top() + 2.0),
+                                egui::Align2::LEFT_TOP,
+                                audio_label,
+                                FontId::proportional(9.5),
+                                if muted { theme::DIM } else { Color32::WHITE },
+                            );
+
+                            if selected && r.width() > 48.0 {
+                                let del_r = Rect::from_min_size(
+                                    pos2(r.right() - 28.0, r.top() + 3.0),
+                                    vec2(24.0, 14.0),
+                                );
+                                let del_resp = ui.interact(
+                                    del_r,
+                                    ui.id().with(("a1_del", &ac.id)),
+                                    Sense::click(),
+                                );
+                                painter.rect_filled(
+                                    del_r,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgba_unmultiplied(16, 18, 36, 210),
+                                );
+                                painter.text(
+                                    del_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "删",
+                                    FontId::proportional(9.0),
+                                    theme::ERR,
+                                );
+                                if del_resp.clicked() {
+                                    actions.push(VideoStudioAction::ApplyEdit {
+                                        project_id: project.id.clone(),
+                                        edit_json: build_edit_remove_audio(&ac.id),
+                                    });
+                                    state.selected_audio_id = None;
+                                    state.synced_audio_id = None;
+                                }
+                            }
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                state.selected_audio_id = Some(ac.id.clone());
+                                state.selected_overlay_id = None;
+                                sync_inspector_from_audio(state, ac);
+                                state.inspector_tab = TimelineInspectorTab::Audio;
+                            }
                         }
                     }
-                    if resp.clicked() {
-                        state.selected_audio_id = Some(ac.id.clone());
-                    }
-                }
-            }
 
-            // ── 全局贯通发光红紫播放头（Playhead）与顶部三角游标 ──
-            let px = ms_to_x(state.playhead_ms);
-            // 外发光竖带
-            painter.line_segment(
-                [pos2(px, ruler_rect.top() + 10.0), pos2(px, a1_rect.bottom())],
-                Stroke::new(5.0, Color32::from_rgba_unmultiplied(236, 108, 198, 62)),
-            );
-            // 核心高亮细线
-            painter.line_segment(
-                [pos2(px, ruler_rect.top() + 10.0), pos2(px, a1_rect.bottom())],
-                Stroke::new(1.6, Color32::from_rgb(255, 166, 224)),
-            );
-            // 顶部倒三角游标
-            let head_pts = vec![
-                pos2(px - 7.0, ruler_rect.top() + 2.0),
-                pos2(px + 7.0, ruler_rect.top() + 2.0),
-                pos2(px + 7.0, ruler_rect.top() + 9.0),
-                pos2(px, ruler_rect.top() + 16.0),
-                pos2(px - 7.0, ruler_rect.top() + 9.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                head_pts,
-                Color32::from_rgb(240, 120, 206),
-                Stroke::new(1.0, Color32::WHITE),
-            ));
+                    // ── 全局贯通发光红紫播放头（Playhead）与顶部三角游标 ──
+                    let px = ms_to_x(state.playhead_ms);
+                    painter.line_segment(
+                        [pos2(px, ruler_rect.top() + 10.0), pos2(px, a1_rect.bottom())],
+                        Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(236, 108, 198, 62)),
+                    );
+                    painter.line_segment(
+                        [pos2(px, ruler_rect.top() + 10.0), pos2(px, a1_rect.bottom())],
+                        Stroke::new(1.6_f32, Color32::from_rgb(255, 166, 224)),
+                    );
+                    let head_pts = vec![
+                        pos2(px - 7.0, ruler_rect.top() + 2.0),
+                        pos2(px + 7.0, ruler_rect.top() + 2.0),
+                        pos2(px + 7.0, ruler_rect.top() + 9.0),
+                        pos2(px, ruler_rect.top() + 16.0),
+                        pos2(px - 7.0, ruler_rect.top() + 9.0),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        head_pts,
+                        Color32::from_rgb(240, 120, 206),
+                        Stroke::new(1.0_f32, Color32::WHITE),
+                    ));
+
+                    // ── 拖拽实时时间浮标（置于最顶层） ──
+                    for (anchor, text, accent) in drag_tooltips {
+                        let g = painter.layout_no_wrap(text, FontId::monospace(10.0), theme::INK);
+                        let tw = g.size().x + 14.0;
+                        let cx = anchor.x.clamp(
+                            tracks_rect.left() + tw * 0.5 + 4.0,
+                            tracks_rect.right() - tw * 0.5 - 4.0,
+                        );
+                        let cy = anchor.y.clamp(tracks_rect.top() + 12.0, tracks_rect.bottom() - 12.0);
+                        let tip_r = Rect::from_center_size(pos2(cx, cy), vec2(tw, 19.0));
+                        painter.rect_filled(
+                            tip_r,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(16, 18, 44, 238),
+                        );
+                        painter.rect_stroke(
+                            tip_r,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, accent),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(tip_r.center().x - g.size().x * 0.5, tip_r.center().y - g.size().y * 0.5),
+                            g,
+                            theme::INK,
+                        );
+                    }
+                });
+
+                if !force_scroll {
+                    state.timeline_scroll_x = scroll_out.state.offset.x;
+                }
+            });
+
+            if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                state.clip_trim_drag = None;
+                state.overlay_move_drag = None;
+            }
         });
     theme::refract_after(ui, inner.response.rect);
 }
@@ -4699,7 +7016,7 @@ fn draw_ai_video_workspace(
                                             r,
                                             CornerRadius::same(8),
                                             Stroke::new(
-                                                if is_first || is_last { 2.0 } else { 1.0 },
+                                                if is_first || is_last { 2.0_f32 } else { 1.0_f32 },
                                                 stroke_col,
                                             ),
                                             StrokeKind::Inside,
@@ -4812,7 +7129,7 @@ fn draw_keyframe_slot(
             rect,
             CornerRadius::same(10),
             Stroke::new(
-                if active_target { 1.8 } else { 1.0 },
+                if active_target { 1.8_f32 } else { 1.0_f32 },
                 if active_target { theme::ACCENT } else { theme::EDGE },
             ),
             StrokeKind::Inside,
@@ -4981,7 +7298,7 @@ fn draw_html_motion_workspace(
                                         rect,
                                         CornerRadius::same(10),
                                         Stroke::new(
-                                            1.0,
+                                            1.0_f32,
                                             if active { theme::LAVENDER } else { theme::EDGE },
                                         ),
                                         StrokeKind::Inside,
@@ -5352,7 +7669,7 @@ fn draw_export_hub_workspace(
                             theme::glass_sunken()
                                 .inner_margin(Margin::symmetric(10, 4))
                                 .stroke(Stroke::new(
-                                    1.0,
+                                    1.0_f32,
                                     if ctx.hw_accelerated {
                                         Color32::from_rgba_unmultiplied(110, 224, 190, 130)
                                     } else {
@@ -5379,7 +7696,7 @@ fn draw_export_hub_workspace(
                     // 本机导出能力检测与一键开启按钮
                     if !ctx.export_enabled || ctx.ffmpeg_available == Some(false) {
                         theme::glass_sunken()
-                            .stroke(Stroke::new(1.0, theme::WARN))
+                            .stroke(Stroke::new(1.0_f32, theme::WARN))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
@@ -5583,7 +7900,7 @@ fn draw_export_hub_workspace(
                                 let is_cur = current_project.is_some_and(|c| c.id == proj.id);
                                 theme::glass_sunken()
                                     .stroke(Stroke::new(
-                                        1.0,
+                                        1.0_f32,
                                         if is_cur { theme::ACCENT } else { theme::EDGE },
                                     ))
                                     .show(ui, |ui| {
@@ -5658,7 +7975,7 @@ fn draw_metric_chip(ui: &mut egui::Ui, label: &str, value: &str, tone: Color32) 
     let (rect, _) = ui.allocate_exact_size(vec2(106.0, 48.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(24, 26, 56, 200));
-    painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, theme::EDGE), StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0_f32, theme::EDGE), StrokeKind::Inside);
     painter.text(
         rect.left_top() + vec2(10.0, 8.0),
         egui::Align2::LEFT_TOP,
@@ -5715,18 +8032,16 @@ fn draw_progress_card(
     });
 }
 
-fn choose_ruler_step_ms(span_ms: u64) -> u64 {
-    if span_ms <= 12_000 {
-        1_000
-    } else if span_ms <= 30_000 {
-        2_000
-    } else if span_ms <= 90_000 {
-        5_000
-    } else if span_ms <= 240_000 {
-        10_000
-    } else {
-        30_000
+fn choose_ruler_step_ms_for_px(span_ms: u64, track_w: f32) -> u64 {
+    let span_s = (span_ms.max(1000) as f32) / 1000.0;
+    let px_per_sec = (track_w / span_s).max(0.5);
+    for step_ms in [500u64, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000] {
+        let step_px = (step_ms as f32 / 1000.0) * px_per_sec;
+        if step_px >= 56.0 {
+            return step_ms;
+        }
     }
+    60_000
 }
 
 fn aspect_to_dims(idx: usize) -> (u32, u32) {
@@ -5907,6 +8222,7 @@ mod tests {
             out_ms,
             speed,
             volume: 1.0,
+            muted: false,
             preset: "moonlight".to_owned(),
             brightness: 0.0,
             contrast: 1.0,
@@ -5940,6 +8256,10 @@ mod tests {
             canvas_width: 1280,
             canvas_height: 720,
             canvas_fps: 30,
+            can_undo: false,
+            can_redo: false,
+            undo_count: 0,
+            redo_count: 0,
             clips: vec![
                 // 4000ms @ 2.0x = 2000ms
                 sample_clip("c1", 0, 4000, 2.0),
@@ -6077,5 +8397,205 @@ mod tests {
         assert_eq!(payload["profileId"], "prof-1");
         assert_eq!(payload["protocol"], "google-veo");
         assert_eq!(payload["attachToProjectId"], "p-99");
+    }
+
+    #[test]
+    fn parse_project_json_extracts_undo_redo_muted_and_audio_source_duration() {
+        let raw = json!({
+            "ok": true,
+            "data": {
+                "id": "proj-undo",
+                "name": "月光精剪工程",
+                "updatedAt": "2026-12-03T02:00:00Z",
+                "zoom": 80.0,
+                "canUndo": true,
+                "canRedo": true,
+                "undoCount": 4,
+                "redoCount": 2,
+                "canvas": { "width": 1280, "height": 720, "fps": 30 },
+                "clips": [
+                    {
+                        "id": "c-mute",
+                        "mediaId": "m-1",
+                        "name": "静音片段",
+                        "kind": "video",
+                        "sourceDurationMs": 6000,
+                        "inMs": 500,
+                        "outMs": 4500,
+                        "muted": true
+                    },
+                    {
+                        "id": "c-sound",
+                        "mediaId": "m-2",
+                        "name": "默认有声",
+                        "kind": "video",
+                        "sourceDurationMs": 3000,
+                        "inMs": 0,
+                        "outMs": 3000
+                    }
+                ],
+                "overlays": [],
+                "audioClips": [
+                    {
+                        "id": "a-1",
+                        "mediaId": "ma-1",
+                        "name": "月下古筝.mp3",
+                        "sourceDurationMs": 12000,
+                        "startMs": 1000,
+                        "inMs": 0,
+                        "outMs": 10000,
+                        "volume": 0.85,
+                        "fadeInMs": 400,
+                        "fadeOutMs": 600
+                    }
+                ]
+            }
+        });
+        let proj = parse_project_json(&raw).expect("应当成功解析工程");
+        assert!(proj.can_undo);
+        assert!(proj.can_redo);
+        assert_eq!(proj.undo_count, 4);
+        assert_eq!(proj.redo_count, 2);
+        assert!(proj.clips[0].muted);
+        assert!(!proj.clips[1].muted);
+        assert_eq!(proj.audio_clips.len(), 1);
+        assert_eq!(proj.audio_clips[0].source_duration_ms, 12000);
+        assert_eq!(proj.audio_clips[0].start_ms, 1000);
+        assert_eq!(proj.audio_clips[0].fade_in_ms, 400);
+        assert_eq!(proj.audio_clips[0].fade_out_ms, 600);
+    }
+
+    #[test]
+    fn new_nle_edit_builders_strictly_match_backend_contract() {
+        let dup = build_edit_duplicate_clip("clip-7");
+        assert_eq!(dup["operation"], "duplicate_clip");
+        assert_eq!(dup["clipId"], "clip-7");
+        assert!(dup.get("op").is_none());
+
+        let mute = build_edit_set_clip_mute("clip-7", true);
+        assert_eq!(mute["operation"], "set_clip_mute");
+        assert_eq!(mute["clipId"], "clip-7");
+        assert_eq!(mute["muted"], true);
+
+        let mov = build_edit_move_overlay("ov-9", 1200, 4200);
+        assert_eq!(mov["operation"], "move_overlay");
+        assert_eq!(mov["overlayId"], "ov-9");
+        assert_eq!(mov["startMs"], 1200);
+        assert_eq!(mov["endMs"], 4200);
+
+        let ac = AudioClipView {
+            id: "a-1".to_owned(),
+            media_id: "ma-1".to_owned(),
+            name: "月下笛声.mp3".to_owned(),
+            source_duration_ms: 10000,
+            start_ms: 500,
+            in_ms: 0,
+            out_ms: 9000,
+            volume: 0.75,
+            fade_in_ms: 300,
+            fade_out_ms: 500,
+        };
+        let upd = build_edit_update_audio(&ac.to_video_audio_clip());
+        assert_eq!(upd["operation"], "update_audio");
+        let audio_obj = upd["audio"].as_object().expect("audio 应为 JSON 对象");
+        assert_eq!(audio_obj.len(), 10, "严格只含 VideoAudioClip 的 10 个契约字段");
+        assert!(audio_obj.get("sourcePath").is_none());
+        assert!(audio_obj.get("muted").is_none());
+        assert_eq!(audio_obj["sourceDurationMs"], 10000);
+        assert_eq!(audio_obj["startMs"], 500);
+        assert_eq!(audio_obj["fadeInMs"], 300);
+        assert_eq!(audio_obj["fadeOutMs"], 500);
+    }
+
+    #[test]
+    fn frame_step_and_quick_trim_to_playhead_work_with_speed_and_guards() {
+        assert_eq!(frame_step_ms(30, false), 33);
+        assert_eq!(frame_step_ms(24, false), 42);
+        assert_eq!(frame_step_ms(60, false), 17);
+        assert_eq!(frame_step_ms(30, true), 500);
+
+        let project = VideoProjectView {
+            id: "p1".to_owned(),
+            name: "裁切测试".to_owned(),
+            updated_at: String::new(),
+            zoom: 60.0,
+            canvas_width: 1280,
+            canvas_height: 720,
+            canvas_fps: 30,
+            can_undo: false,
+            can_redo: false,
+            undo_count: 0,
+            redo_count: 0,
+            clips: vec![
+                // 源 [0, 4000] @ 2.0x -> 时间线 [0, 2000]
+                sample_clip("c1", 0, 4000, 2.0),
+                // 源 [500, 3500] @ 1.0x -> 时间线 [2000, 5000]
+                sample_clip("c2", 500, 3500, 1.0),
+            ],
+            overlays: Vec::new(),
+            audio_clips: Vec::new(),
+        };
+
+        // 播放头在 500ms（c1 的 25%），因 2.0x 对应源 1000ms
+        let (in1, out1) = compute_quick_trim_to_playhead(&project, "c1", 500, true).unwrap();
+        assert_eq!((in1, out1), (1000, 4000));
+
+        // 播放头在 1980ms 距离出点仅 20ms 时间线（40ms 源），应钳位保留至少 100ms 时间线（200ms 源）
+        let (in_clamped, out_clamped) =
+            compute_quick_trim_to_playhead(&project, "c1", 1980, true).unwrap();
+        assert_eq!(out_clamped, 4000);
+        assert!(out_clamped - in_clamped >= 200);
+
+        // 播放头在 c2 内部 3500ms -> 距 c2 起点 1500ms + in_ms 500 = 源 2000ms
+        let (in2, out2) = compute_quick_trim_to_playhead(&project, "c2", 3500, false).unwrap();
+        assert_eq!((in2, out2), (500, 2000));
+
+        // 播放头不在 c2 内部时应返回友好提示
+        assert!(compute_quick_trim_to_playhead(&project, "c2", 1000, true).is_err());
+    }
+
+    #[test]
+    fn edge_trim_drag_and_overlay_drag_clamp_safely() {
+        // 左边缘右拖 500ms（1.0x）
+        let (l_in, l_out) = compute_drag_trim_bounds(200, 4000, 5000, 1.0, 500, true);
+        assert_eq!((l_in, l_out), (700, 4000));
+        // 左边缘过度右拖应至少保留 100ms
+        let (l_in2, l_out2) = compute_drag_trim_bounds(200, 4000, 5000, 1.0, 9000, true);
+        assert_eq!(l_out2, 4000);
+        assert!(l_out2 - l_in2 >= 100);
+        // 右边缘超出源总长应钳位至 source_duration_ms
+        let (r_in, r_out) = compute_drag_trim_bounds(200, 4000, 5000, 1.0, 3000, false);
+        assert_eq!((r_in, r_out), (200, 5000));
+
+        // T1 字幕右移 1200ms 保持时长 3000ms
+        let (s1, e1) = compute_overlay_drag_range(1000, 4000, 1200);
+        assert_eq!((s1, e1), (2200, 5200));
+        // 左移越界钳位到 0 且仍保持时长 3000ms
+        let (s2, e2) = compute_overlay_drag_range(1000, 4000, -5000);
+        assert_eq!((s2, e2), (0, 3000));
+    }
+
+    #[test]
+    fn jkl_shuttle_cycles_rates_and_waveform_envelope_respects_fades_and_mute() {
+        assert_eq!(next_shuttle_forward(false, 1.0), (true, 1.0));
+        assert_eq!(next_shuttle_forward(true, 1.0), (true, 2.0));
+        assert_eq!(next_shuttle_forward(true, 2.0), (true, 4.0));
+        assert_eq!(next_shuttle_forward(true, 4.0), (true, 1.0));
+
+        // 确定性：相同音频 id 与索引始终产生一致振幅
+        let a = audio_waveform_envelope("bgm-moon", 10, 40, 10_000, 1.0, 2000, 2000);
+        let b = audio_waveform_envelope("bgm-moon", 10, 40, 10_000, 1.0, 2000, 2000);
+        assert!((a - b).abs() < 1e-6);
+
+        // 淡入首条应明显低于中段，淡出末条应明显低于中段
+        let edge_in = audio_waveform_envelope("bgm-moon", 0, 100, 10_000, 1.0, 3000, 3000);
+        let mid = audio_waveform_envelope("bgm-moon", 50, 100, 10_000, 1.0, 3000, 3000);
+        let edge_out = audio_waveform_envelope("bgm-moon", 99, 100, 10_000, 1.0, 3000, 3000);
+        assert!(edge_in < mid, "淡入区首条({edge_in})应低于中段({mid})");
+        assert!(edge_out < mid, "淡出区末条({edge_out})应低于中段({mid})");
+
+        // 静音（volume == 0）归零
+        let muted = audio_waveform_envelope("bgm-moon", 50, 100, 10_000, 0.0, 0, 0);
+        assert_eq!(muted, 0.0);
     }
 }

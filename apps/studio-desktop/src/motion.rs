@@ -4,14 +4,18 @@
 //! - [`Spring1D`]：半隐式辛欧拉二阶物理弹簧（内置 `<= 1/120s` 子步防爆炸与收敛吸附）。
 //! - [`NavRailSpring`]：左侧导览栏月光玻璃胶囊平滑滑行器（带速度感应星辉尾迹）。
 //! - [`PageTransition`]：主内容区 200ms 电影叠化薄幕与微幅位移过渡状态机。
+//! - [`CrossfadeImageTransition`]：图片切换 220ms 交叉淡化 + 方向微滑 + 缩放呼吸过渡器。
+//! - [`ViewModeTransition`]：3D 星环 ↔ 平面总览 280ms 月夜星雾幕帘与中心月晕换景器。
 //! - [`ken_burns_uv`]：纯 GPU 60fps 静态图运镜（推近 / 拉远 / 左摇 / 右摇）UV 计算器。
 //! - [`paint_gpu_transition`]：8 种 GPU 实时视频转场合成器（与 FFmpeg `xfade` 视觉一致）。
 
 use std::f32::consts::{PI, TAU};
+use std::fmt;
 
 use eframe::egui::{
     self, Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId,
-    epaint::Vertex, pos2, vec2,
+    epaint::{RectShape, Vertex},
+    pos2, vec2,
 };
 
 /// 弹簧数值积分允许的最大单次子步长（120Hz）。
@@ -279,7 +283,7 @@ impl NavRailSpring {
         painter.rect_stroke(
             capsule,
             radius,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(244, 240, 255, 126)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 240, 255, 126)),
             StrokeKind::Inside,
         );
         if capsule.width() > 26.0 {
@@ -288,7 +292,7 @@ impl NavRailSpring {
                     pos2(capsule.left() + 12.0, capsule.top() + 1.0),
                     pos2(capsule.right() - 12.0, capsule.top() + 1.0),
                 ],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 98)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 98)),
             );
         }
 
@@ -438,6 +442,411 @@ impl PageTransition {
         let progress = self.progress(now);
         Self::paint_veil(painter, content_rect, progress);
         ctx.request_repaint();
+        true
+    }
+}
+
+// ───────────────────────────── 3.5 图片切换交叉淡化与方向滑移 ─────────────────────────────
+
+/// 面向平面图库详情预览、全屏灯箱切图的高质感交叉淡化 + 方向滑移动效组件。
+///
+/// 切图时在 220ms（可自定义）内将旧图以 `(1 - eased)` 透明度向反方向轻滑淡出，
+/// 同时将新图以 `eased` 透明度、方向滑入与 `0.97 -> 1.0` 微幅缩放呼吸柔和落位。
+///
+/// 支持两种极简接入方式：
+/// 1. 显式切图按钮触发：先调用 [`Self::trigger`] 或 [`Self::sync_or_trigger`] 指定方向（`-1.0` / `+1.0`），
+///    再调用 [`Self::paint_image`]；
+/// 2. 零配置自动感知：每帧直接调用 [`Self::paint_image`]，当 `current_key` 变化时自动承接上一张纹理平滑淡化。
+pub struct CrossfadeImageTransition {
+    current_key: Option<String>,
+    prev_texture: Option<egui::TextureHandle>,
+    prev_key: Option<String>,
+    /// 缓存最近一次见到的当前纹理，供 `sync_or_trigger` / `paint_image` 换图时自动衔接旧画。
+    last_texture: Option<egui::TextureHandle>,
+    started_at: f64,
+    duration: f64,
+    direction: f32,
+    active: bool,
+}
+
+impl fmt::Debug for CrossfadeImageTransition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrossfadeImageTransition")
+            .field("current_key", &self.current_key)
+            .field("prev_key", &self.prev_key)
+            .field("has_prev_texture", &self.prev_texture.is_some())
+            .field("has_last_texture", &self.last_texture.is_some())
+            .field("started_at", &self.started_at)
+            .field("duration", &self.duration)
+            .field("direction", &self.direction)
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
+impl Default for CrossfadeImageTransition {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CrossfadeImageTransition {
+    /// 默认图片切换交叉淡化时长（220ms）。
+    pub const DEFAULT_DURATION_SECS: f64 = 0.22;
+
+    /// 创建默认 220ms 图片交叉过渡器（初始静止）。
+    pub fn new() -> Self {
+        Self::with_duration(Self::DEFAULT_DURATION_SECS)
+    }
+
+    /// 创建自定义时长的图片交叉过渡器（单位：秒）。
+    pub fn with_duration(duration_secs: f64) -> Self {
+        Self {
+            current_key: None,
+            prev_texture: None,
+            prev_key: None,
+            last_texture: None,
+            started_at: 0.0,
+            duration: duration_secs,
+            direction: 0.0,
+            active: false,
+        }
+    }
+
+    /// 重置过渡状态并释放缓存纹理（关闭灯箱或清空列表时调用，避免下次打开残留旧图）。
+    pub fn reset(&mut self) {
+        self.current_key = None;
+        self.prev_texture = None;
+        self.prev_key = None;
+        self.last_texture = None;
+        self.started_at = 0.0;
+        self.direction = 0.0;
+        self.active = false;
+    }
+
+    /// 显式触发一次带方向的图片交叉淡化过渡。
+    ///
+    /// - `direction`: `-1.0` 向左（上一张）/ `+1.0` 向右（下一张）/ `0.0` 原地淡化；
+    /// - 若 `prev_key` / `prev_tex` 为 `None`，会自动兜底承接当前记录的 key 与纹理。
+    pub fn trigger(
+        &mut self,
+        prev_key: Option<String>,
+        prev_tex: Option<egui::TextureHandle>,
+        next_key: String,
+        direction: f32,
+        now: f64,
+    ) {
+        if self.current_key.as_deref() == Some(next_key.as_str())
+            && prev_key.as_deref().is_none_or(|k| k == next_key.as_str())
+        {
+            return;
+        }
+        let fallback_key = self.current_key.take();
+        let fallback_tex = self.last_texture.take();
+        self.prev_key = prev_key.or(fallback_key);
+        self.prev_texture = prev_tex.or(fallback_tex);
+        self.current_key = Some(next_key);
+        self.direction = normalize_direction(direction);
+        if now.is_finite() {
+            self.started_at = now;
+            self.active = true;
+        } else {
+            self.active = false;
+        }
+    }
+
+    /// 自动同步当前作品 key：若与上次不同则自动启动交叉过渡，同时记录最新渲染过的纹理。
+    ///
+    /// 首次调用时静默绑定不触发闪入；同 key 重复调用不会打断正在进行的过渡。
+    pub fn sync_or_trigger(
+        &mut self,
+        next_key: &str,
+        current_tex: Option<&egui::TextureHandle>,
+        direction: f32,
+        now: f64,
+    ) {
+        match self.current_key.as_deref() {
+            None => {
+                self.current_key = Some(next_key.to_owned());
+                self.last_texture = current_tex.cloned();
+                self.prev_key = None;
+                self.prev_texture = None;
+                self.direction = 0.0;
+                self.active = false;
+            }
+            Some(cur) if cur == next_key => {
+                if let Some(tex) = current_tex {
+                    self.last_texture = Some(tex.clone());
+                }
+                if !self.is_active(now) {
+                    self.active = false;
+                    self.prev_texture = None;
+                    self.prev_key = None;
+                }
+            }
+            Some(_) => {
+                self.prev_key = self.current_key.replace(next_key.to_owned());
+                self.prev_texture = self.last_texture.take();
+                self.last_texture = current_tex.cloned();
+                self.direction = normalize_direction(direction);
+                if now.is_finite() {
+                    self.started_at = now;
+                    self.active = true;
+                } else {
+                    self.active = false;
+                }
+            }
+        }
+    }
+
+    /// 当前过渡是否仍在活跃期内。
+    pub fn is_active(&self, now: f64) -> bool {
+        if !self.active || !now.is_finite() || !self.duration.is_finite() || self.duration <= 0.0 {
+            return false;
+        }
+        let elapsed = now - self.started_at;
+        elapsed >= 0.0 && elapsed + 1e-9 < self.duration
+    }
+
+    /// 当前过渡进度（应用 `ease_out_cubic`，范围 `0.0..=1.0`）。未激活或已完成时返回 `1.0`。
+    pub fn progress(&self, now: f64) -> f32 {
+        if !self.active || !now.is_finite() || !self.duration.is_finite() || self.duration <= 0.0 {
+            return 1.0;
+        }
+        let raw = ((now - self.started_at) / self.duration).clamp(0.0, 1.0) as f32;
+        ease_out_cubic(raw)
+    }
+
+    /// 当前过渡方向（`-1.0` 向左 / `+1.0` 向右 / `0.0` 原地淡化）。
+    #[inline]
+    pub fn direction(&self) -> f32 {
+        self.direction
+    }
+
+    /// 当前正在显示的作品 key。
+    #[inline]
+    pub fn current_key(&self) -> Option<&str> {
+        self.current_key.as_deref()
+    }
+
+    /// 过渡期刚刚离开的上一张作品 key（收敛后为 `None`）。
+    #[inline]
+    pub fn prev_key(&self) -> Option<&str> {
+        self.prev_key.as_deref()
+    }
+
+    /// 在 `bounds` 内按等比居中适应绘制图片并自动执行交叉淡化 + 方向微滑 + 缩放呼吸。
+    ///
+    /// 返回是否仍在动画中（调用方在返回 `true` 时执行 `ctx.request_repaint()` 即可）。
+    pub fn paint_image(
+        &mut self,
+        painter: &Painter,
+        bounds: Rect,
+        current_key: &str,
+        current_tex: &egui::TextureHandle,
+        now: f64,
+        radius: u8,
+    ) -> bool {
+        self.sync_or_trigger(current_key, Some(current_tex), 0.0, now);
+        if bounds.width() <= 0.5 || bounds.height() <= 0.5 {
+            return self.is_active(now);
+        }
+
+        let clipped = painter.with_clip_rect(bounds.intersect(painter.clip_rect()));
+        if !self.is_active(now) {
+            self.active = false;
+            self.prev_texture = None;
+            self.prev_key = None;
+            let rect = fit_aspect_rect(bounds, current_tex.size_vec2());
+            paint_rounded_texture(&clipped, rect, current_tex.id(), radius, 1.0);
+            return false;
+        }
+
+        let eased = self.progress(now);
+        let dir = self.direction;
+
+        // 1. 先绘制旧图：以 (1 - eased) 透明度 + (-dir * 22 * eased) 水平滑出
+        if let Some(prev_tex) = &self.prev_texture {
+            let prev_base = fit_aspect_rect(bounds, prev_tex.size_vec2());
+            let prev_scale = 1.0 - 0.015 * eased;
+            let prev_center = prev_base.center() + vec2(-dir * 22.0 * eased, 0.0);
+            let prev_rect = Rect::from_center_size(prev_center, prev_base.size() * prev_scale);
+            paint_rounded_texture(&clipped, prev_rect, prev_tex.id(), radius, 1.0 - eased);
+        }
+
+        // 2. 再绘制新图：以 eased 透明度 + (dir * 22 * (1 - eased)) 水平滑入并带 0.97 -> 1.0 缩放呼吸
+        let next_base = fit_aspect_rect(bounds, current_tex.size_vec2());
+        let next_scale = 0.97 + 0.03 * eased;
+        let next_center = next_base.center() + vec2(dir * 22.0 * (1.0 - eased), 0.0);
+        let next_rect = Rect::from_center_size(next_center, next_base.size() * next_scale);
+        paint_rounded_texture(&clipped, next_rect, current_tex.id(), radius, eased);
+
+        true
+    }
+}
+
+// ───────────────────────────── 3.6 3D 星环 ↔ 平面总览切场动效 ─────────────────────────────
+
+/// 3D 星环展厅 ↔ 平面总览视图切换动效状态机（默认 280ms）。
+///
+/// 切场时提供：
+/// - [`Self::content_alpha`] / [`Self::slide_offset_y`]：驱动新视图内容柔和浮现；
+/// - [`Self::paint_curtain`]：在视图上方铺一层极轻柔的月夜星雾幕帘，从峰值柔淡散开，
+///   并叠加微弱的中心月晕脉冲，让 3D 与 2D 切场如丝绒换景般顺滑零闪屏。
+#[derive(Clone, Copy, Debug)]
+pub struct ViewModeTransition {
+    started_at: f64,
+    duration: f64,
+    to_3d: bool,
+    active: bool,
+}
+
+impl Default for ViewModeTransition {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewModeTransition {
+    /// 默认视图模式切场时长（280ms）。
+    pub const DEFAULT_DURATION_SECS: f64 = 0.28;
+
+    /// 创建默认 280ms 视图切场过渡器（初始静止）。
+    pub const fn new() -> Self {
+        Self {
+            started_at: 0.0,
+            duration: Self::DEFAULT_DURATION_SECS,
+            to_3d: false,
+            active: false,
+        }
+    }
+
+    /// 创建自定义时长的视图切场过渡器（单位：秒）。
+    pub const fn with_duration(duration_secs: f64) -> Self {
+        Self {
+            started_at: 0.0,
+            duration: duration_secs,
+            to_3d: false,
+            active: false,
+        }
+    }
+
+    /// 触发一次 3D ↔ 平面视图切场过渡。
+    pub fn trigger(&mut self, to_3d: bool, now: f64) {
+        self.to_3d = to_3d;
+        if now.is_finite() {
+            self.started_at = now;
+            self.active = true;
+        } else {
+            self.active = false;
+        }
+    }
+
+    /// 最近一次触发的目标是否为 3D 星环视图。
+    #[inline]
+    pub fn to_3d(&self) -> bool {
+        self.to_3d
+    }
+
+    /// 当前切场过渡是否仍在活跃期内。
+    pub fn is_active(&self, now: f64) -> bool {
+        if !self.active || !now.is_finite() || !self.duration.is_finite() || self.duration <= 0.0 {
+            return false;
+        }
+        let elapsed = now - self.started_at;
+        elapsed >= 0.0 && elapsed + 1e-9 < self.duration
+    }
+
+    /// 当前切场进度（应用 `ease_out_cubic`，范围 `0.0..=1.0`）。未激活或已完成时返回 `1.0`。
+    pub fn progress(&self, now: f64) -> f32 {
+        if !self.active || !now.is_finite() || !self.duration.is_finite() || self.duration <= 0.0 {
+            return 1.0;
+        }
+        let raw = ((now - self.started_at) / self.duration).clamp(0.0, 1.0) as f32;
+        ease_out_cubic(raw)
+    }
+
+    /// 新视图内容的柔和淡入透明度系数（`0.0..=1.0`，稳态返回 `1.0`）。
+    #[inline]
+    pub fn content_alpha(&self, now: f64) -> f32 {
+        self.progress(now)
+    }
+
+    /// 新视图内容的轻微垂直滑入偏移（像素）：
+    /// 切入 3D 时自下方 `+12px -> 0px` 轻盈升起，切回平面时自上方 `-10px -> 0px` 舒展落位。
+    #[inline]
+    pub fn slide_offset_y(&self, now: f64) -> f32 {
+        let rem = 1.0 - self.progress(now);
+        if self.to_3d {
+            12.0 * rem
+        } else {
+            -10.0 * rem
+        }
+    }
+
+    /// 在 `rect` 上方绘制月夜星雾幕帘与微弱中心月晕脉冲。
+    ///
+    /// 返回是否仍在动画中（调用方可在返回 `true` 时调用 `ctx.request_repaint()`）。
+    pub fn paint_curtain(&self, painter: &Painter, rect: Rect, now: f64) -> bool {
+        if !self.is_active(now) || rect.width() <= 0.5 || rect.height() <= 0.5 {
+            return false;
+        }
+        let p = self.progress(now);
+        let fade = (1.0 - p).powf(1.35);
+        if fade <= 0.002 {
+            return false;
+        }
+
+        let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+
+        // 1. 月夜星雾渐变幕帘（切入 3D 略深邃，切入平面更清透）
+        let (top_col, bot_col) = if self.to_3d {
+            (
+                Color32::from_rgba_unmultiplied(14, 15, 42, (116.0 * fade).round().clamp(0.0, 140.0) as u8),
+                Color32::from_rgba_unmultiplied(26, 22, 64, (90.0 * fade).round().clamp(0.0, 120.0) as u8),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(24, 22, 58, (102.0 * fade).round().clamp(0.0, 130.0) as u8),
+                Color32::from_rgba_unmultiplied(38, 34, 84, (78.0 * fade).round().clamp(0.0, 110.0) as u8),
+            )
+        };
+        paint_vertical_gradient(&clipped, rect, top_col, bot_col);
+
+        // 2. 微弱中心月晕脉冲（3 层同心柔和散射光晕 + 中段极细星环微光）
+        let center = rect.center();
+        let base_r = rect.width().min(rect.height()) * 0.42;
+        let pulse_r = if self.to_3d {
+            base_r * (0.55 + 0.65 * p)
+        } else {
+            base_r * (1.08 - 0.32 * p)
+        };
+        for (scale, max_a, rgb) in [
+            (1.0_f32, 16.0_f32, (156_u8, 152_u8, 246_u8)),
+            (0.66_f32, 22.0_f32, (186_u8, 174_u8, 252_u8)),
+            (0.36_f32, 26.0_f32, (226_u8, 222_u8, 255_u8)),
+        ] {
+            let a = (max_a * fade).round().clamp(0.0, 48.0) as u8;
+            if a > 0 {
+                clipped.circle_filled(
+                    center,
+                    (pulse_r * scale).max(2.0),
+                    Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, a),
+                );
+            }
+        }
+
+        let ring_a = (42.0 * (p * PI).sin().clamp(0.0, 1.0) * fade)
+            .round()
+            .clamp(0.0, 56.0) as u8;
+        if ring_a > 0 {
+            clipped.circle_stroke(
+                center,
+                pulse_r.max(4.0),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(218, 210, 255, ring_a)),
+            );
+        }
+
         true
     }
 }
@@ -596,7 +1005,7 @@ pub fn paint_gpu_transition(
                         frame_rect.center(),
                         radius,
                         Stroke::new(
-                            1.5,
+                            1.5_f32,
                             Color32::from_rgba_unmultiplied(214, 202, 255, (110.0 * rim_vis) as u8),
                         ),
                     );
@@ -659,7 +1068,7 @@ fn paint_wipe_seam(painter: &Painter, x: f32, top: f32, bottom: f32, progress: f
     painter.line_segment(
         [pos2(x, top), pos2(x, bottom)],
         Stroke::new(
-            1.6,
+            1.6_f32,
             Color32::from_rgba_unmultiplied(226, 218, 255, (118.0 * vis) as u8),
         ),
     );
@@ -713,6 +1122,45 @@ fn paint_textured_circle(
         mesh.add_triangle(0, a, a + 1);
     }
     painter.add(Shape::mesh(mesh));
+}
+
+#[inline]
+fn normalize_direction(direction: f32) -> f32 {
+    if !direction.is_finite() || direction.abs() < 1e-4 {
+        0.0
+    } else {
+        direction.clamp(-1.0, 1.0)
+    }
+}
+
+fn fit_aspect_rect(bounds: Rect, tex_size: egui::Vec2) -> Rect {
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let tw = tex_size.x.max(1.0);
+    let th = tex_size.y.max(1.0);
+    let scale = (bw / tw).min(bh / th);
+    Rect::from_center_size(bounds.center(), vec2(tw * scale, th * scale))
+}
+
+fn paint_rounded_texture(
+    painter: &Painter,
+    rect: Rect,
+    tex_id: TextureId,
+    radius: u8,
+    alpha: f32,
+) {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 0 || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let tint = Color32::from_rgba_unmultiplied(255, 255, 255, a);
+    if radius == 0 {
+        painter.image(tex_id, rect, uv, tint);
+    } else {
+        let shape = RectShape::filled(rect, CornerRadius::same(radius), tint).with_texture(tex_id, uv);
+        painter.add(Shape::Rect(shape));
+    }
 }
 
 fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
@@ -927,6 +1375,122 @@ mod tests {
             }
             PageTransition::paint_veil(&painter, frame, 0.3);
             PageTransition::paint_veil(&painter, frame, 1.0);
+        });
+    }
+
+    #[test]
+    fn crossfade_image_transition_tracks_direction_progress_and_auto_sync() {
+        let mut tr = CrossfadeImageTransition::new();
+        assert!(!tr.is_active(5.0));
+        assert_eq!(tr.progress(5.0), 1.0);
+        assert_eq!(tr.direction(), 0.0);
+
+        // 首次绑定不触发过渡，避免冷启动闪烁
+        tr.sync_or_trigger("img_a", None, 1.0, 5.0);
+        assert!(!tr.is_active(5.0));
+        assert_eq!(tr.current_key(), Some("img_a"));
+        assert_eq!(tr.prev_key(), None);
+
+        // 切换到新 key 自动启动交叉过渡并记住方向
+        tr.sync_or_trigger("img_b", None, 1.0, 6.0);
+        assert!(tr.is_active(6.0));
+        assert_eq!(tr.current_key(), Some("img_b"));
+        assert_eq!(tr.prev_key(), Some("img_a"));
+        assert_eq!(tr.direction(), 1.0);
+        assert!((tr.progress(6.0) - 0.0).abs() < 1e-6);
+
+        // 半程（110ms）：ease_out_cubic(0.5) = 0.875
+        assert!(tr.is_active(6.11));
+        assert!((tr.progress(6.11) - 0.875).abs() < 1e-4);
+
+        // 同 key 重复同步不打断进行中的过渡与方向
+        tr.sync_or_trigger("img_b", None, 0.0, 6.12);
+        assert!(tr.is_active(6.12));
+        assert_eq!(tr.direction(), 1.0);
+
+        // 220ms 后完成收敛
+        assert!(!tr.is_active(6.22));
+        assert_eq!(tr.progress(6.25), 1.0);
+        tr.sync_or_trigger("img_b", None, 0.0, 6.25);
+        assert_eq!(tr.prev_key(), None);
+
+        // 显式向左切图
+        tr.trigger(Some("img_b".to_owned()), None, "img_a".to_owned(), -1.0, 10.0);
+        assert!(tr.is_active(10.0));
+        assert_eq!(tr.direction(), -1.0);
+        assert_eq!(tr.current_key(), Some("img_a"));
+        assert_eq!(tr.prev_key(), Some("img_b"));
+        assert!(!tr.is_active(10.25));
+    }
+
+    #[test]
+    fn crossfade_image_transition_paints_rounded_and_square_textures_cleanly() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(320.0, 240.0));
+        let mut tr = CrossfadeImageTransition::new();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let tex_a = ctx.load_texture(
+                "test_a",
+                egui::ColorImage::new([32, 24], Color32::from_rgb(120, 140, 240)),
+                egui::TextureOptions::LINEAR,
+            );
+            let tex_b = ctx.load_texture(
+                "test_b",
+                egui::ColorImage::new([24, 36], Color32::from_rgb(220, 160, 250)),
+                egui::TextureOptions::LINEAR,
+            );
+            let painter = ctx.layer_painter(egui::LayerId::background());
+
+            // 首帧冷启动直接静止绘制
+            assert!(!tr.paint_image(&painter, bounds, "a", &tex_a, 1.0, 10));
+            // 自动感知换图并绘制交叉淡化
+            assert!(tr.paint_image(&painter, bounds, "b", &tex_b, 2.0, 10));
+            assert!(tr.paint_image(&painter, bounds, "b", &tex_b, 2.10, 0));
+            // 超过 220ms 后完成收敛并返回 false
+            assert!(!tr.paint_image(&painter, bounds, "b", &tex_b, 2.30, 10));
+        });
+    }
+
+    #[test]
+    fn view_mode_transition_tracks_bounds_direction_and_paints_curtain() {
+        let mut tr = ViewModeTransition::new();
+        assert!(!tr.is_active(1.0));
+        assert_eq!(tr.progress(1.0), 1.0);
+        assert_eq!(tr.content_alpha(1.0), 1.0);
+        assert_eq!(tr.slide_offset_y(1.0), 0.0);
+
+        // 切入 3D：向上柔和浮入，280ms 完整收敛
+        tr.trigger(true, 10.0);
+        assert!(tr.to_3d());
+        assert!(tr.is_active(10.0));
+        assert!((tr.progress(10.0) - 0.0).abs() < 1e-6);
+        assert!((tr.content_alpha(10.0) - 0.0).abs() < 1e-6);
+        assert!(tr.slide_offset_y(10.0) > 10.0);
+
+        let mid = tr.progress(10.14);
+        assert!(tr.is_active(10.14));
+        assert!((mid - 0.875).abs() < 1e-4);
+        assert!(tr.content_alpha(10.14) > 0.8 && tr.content_alpha(10.14) < 1.0);
+
+        assert!(!tr.is_active(10.28));
+        assert_eq!(tr.progress(10.30), 1.0);
+        assert_eq!(tr.content_alpha(10.30), 1.0);
+        assert_eq!(tr.slide_offset_y(10.30), 0.0);
+
+        // 切回平面总览：反向滑移偏移
+        tr.trigger(false, 20.0);
+        assert!(!tr.to_3d());
+        assert!(tr.slide_offset_y(20.0) < -8.0);
+
+        // GPU 幕帘绘制验证
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            assert!(tr.paint_curtain(&painter, rect, 20.05));
+            assert!(tr.paint_curtain(&painter, rect, 20.14));
+            assert!(!tr.paint_curtain(&painter, rect, 20.30));
         });
     }
 }

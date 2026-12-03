@@ -251,6 +251,14 @@ pub struct Carousel {
     hover_prev_index: Option<usize>,
     hover_prev_amount: f32,
     hover_prev_vel: f32,
+    // 聚焦退出锚点 & 聚焦态切图平滑滑轨 & 3D 展厅入场推镜
+    focus_anchor: Option<usize>,
+    focus_prev: Option<usize>,
+    focus_switch_t: f32,
+    focus_switch_vel: f32,
+    focus_switch_dir: f32,
+    enter_t: f32,
+    enter_vel: f32,
 }
 
 impl Default for Carousel {
@@ -287,6 +295,13 @@ impl Default for Carousel {
             hover_prev_index: None,
             hover_prev_amount: 0.0,
             hover_prev_vel: 0.0,
+            focus_anchor: None,
+            focus_prev: None,
+            focus_switch_t: 1.0,
+            focus_switch_vel: 0.0,
+            focus_switch_dir: 0.0,
+            enter_t: 1.0,
+            enter_vel: 0.0,
         }
     }
 }
@@ -375,8 +390,9 @@ impl Carousel {
             self.formation = next;
             self.formation_blend = 0.0;
             self.formation_vel = 0.0;
-            self.focus = None;
-            self.zoom_target = 0.0;
+            if self.focus.is_some() {
+                self.blur();
+            }
         }
     }
 
@@ -390,9 +406,17 @@ impl Carousel {
     pub fn step(&mut self, by: i32, count: usize) {
         self.auto_orbit = false;
         self.scroll_vel = 0.0;
-        self.scroll_target = (self.scroll_target.round() + by as f32).clamp(0.0, (count.saturating_sub(1)) as f32);
+        let max_idx = count.saturating_sub(1) as f32;
+        let base = if let Some(cur) = self.focus {
+            cur as f32
+        } else {
+            self.scroll_target.round()
+        };
+        let target = (base + by as f32).clamp(0.0, max_idx);
+        self.scroll_target = target;
         if self.focus.is_some() && count > 0 {
-            self.focus = Some(self.scroll_target.round() as usize);
+            let next = target.round() as usize;
+            self.focus_on(next);
         }
     }
 
@@ -421,14 +445,99 @@ impl Carousel {
     pub fn focus_on(&mut self, index: usize) {
         self.auto_orbit = false;
         self.scroll_vel = 0.0;
+        let prev = self.focus.or(self.focus_anchor);
+        if let Some(prev_idx) = prev {
+            if prev_idx != index && self.zoom > 0.05 {
+                self.focus_prev = Some(prev_idx);
+                self.focus_switch_t = 0.0;
+                self.focus_switch_vel = 0.0;
+                self.focus_switch_dir = if index > prev_idx { 1.0 } else { -1.0 };
+            } else if prev_idx == index {
+                self.focus_prev = None;
+                self.focus_switch_t = 1.0;
+                self.focus_switch_vel = 0.0;
+            }
+        } else {
+            self.focus_prev = None;
+            self.focus_switch_t = 1.0;
+            self.focus_switch_vel = 0.0;
+            self.focus_switch_dir = 0.0;
+        }
         self.focus = Some(index);
+        self.focus_anchor = Some(index);
         self.zoom_target = 1.0;
         self.scroll_target = index as f32;
     }
 
     pub fn blur(&mut self) {
+        if let Some(idx) = self.focus {
+            self.focus_anchor = Some(idx);
+        }
         self.focus = None;
         self.zoom_target = 0.0;
+        if self.zoom <= 0.002 && self.zoom_vel.abs() < 0.005 {
+            self.zoom = 0.0;
+            self.zoom_vel = 0.0;
+            self.focus_anchor = None;
+            self.focus_prev = None;
+            self.focus_switch_t = 1.0;
+            self.focus_switch_vel = 0.0;
+        }
+    }
+
+    /// 触发 3D 展厅远景推镜入场动效（从平面总览切入 3D 星环展厅时调用）。
+    pub fn trigger_enter(&mut self) {
+        self.enter_t = 0.0;
+        self.enter_vel = 0.0;
+    }
+
+    /// 视觉上正在聚焦的作品索引：聚焦态返回 `focus`，退回星环的拉出过渡期间继续锚定 `focus_anchor`。
+    #[inline]
+    pub fn visual_focus(&self) -> Option<usize> {
+        self.focus.or(self.focus_anchor)
+    }
+
+    /// 聚焦态切图时刚刚离开的上一张作品索引（切图滑轨收敛后自动清空）。
+    #[inline]
+    pub fn focus_prev(&self) -> Option<usize> {
+        self.focus_prev
+    }
+
+    /// 当前是否处于聚焦态或正在从聚焦态平滑拉出回星环总览。
+    #[inline]
+    pub fn is_focusing_or_exiting(&self) -> bool {
+        self.focus.is_some() || (self.focus_anchor.is_some() && self.zoom > 0.002)
+    }
+
+    /// 右侧琉璃详情卡片的平滑显示系数（`0.0..=1.0`）。
+    ///
+    /// 将 `zoom` 在 `[0.35, 0.92]` 区间做 smoothstep 映射：
+    /// 推镜进入时柔和渐显滑入，退回星环时随相机拉远平滑渐隐滑出，避免阈值硬闪现。
+    #[inline]
+    pub fn focus_panel_alpha(&self) -> f32 {
+        if self.visual_focus().is_none() {
+            return 0.0;
+        }
+        let norm = ((self.zoom - 0.35) / (0.92 - 0.35)).clamp(0.0, 1.0);
+        smoothstep(norm)
+    }
+
+    /// 聚焦态切换作品的平滑插值进度（`0.0..=1.0`，非切图稳态返回 `1.0`）。
+    #[inline]
+    pub fn focus_switch_progress(&self) -> f32 {
+        smoothstep(self.focus_switch_t)
+    }
+
+    /// 聚焦态切换作品的方向（`+1.0` 下一张 / `-1.0` 上一张 / `0.0` 无）。
+    #[inline]
+    pub fn focus_switch_dir(&self) -> f32 {
+        self.focus_switch_dir
+    }
+
+    /// 3D 展厅入场推镜平滑进度（`0.0..=1.0`，稳态为 `1.0`）。
+    #[inline]
+    pub fn enter_alpha(&self) -> f32 {
+        smoothstep(self.enter_t)
     }
 
     /// 帧率无关的核心动效推进（自动将 `dt` 钳位在 `[0.001, 0.05]`）。返回是否仍在运动。
@@ -520,6 +629,52 @@ impl Carousel {
             }
         }
 
+        // 7. 聚焦态切图平滑滑轨：临界阻尼二阶弹簧（omega = 12.0），收敛后释放上一聚焦索引
+        if self.focus_prev.is_some()
+            || self.focus_switch_t < 1.0
+            || self.focus_switch_vel.abs() >= 0.002
+        {
+            moving |= step_critically_damped(
+                &mut self.focus_switch_t,
+                &mut self.focus_switch_vel,
+                1.0,
+                12.0,
+                dt,
+            );
+            self.focus_switch_t = self.focus_switch_t.clamp(0.0, 1.0);
+            if self.focus_switch_t >= 0.9995 && self.focus_switch_vel.abs() < 0.002 {
+                self.focus_switch_t = 1.0;
+                self.focus_switch_vel = 0.0;
+                self.focus_prev = None;
+            }
+        }
+
+        // 8. 3D 展厅远景推镜入场：丝绒临界阻尼二阶弹簧（omega = 10.0）
+        if self.enter_t < 1.0 || self.enter_vel.abs() >= 0.002 {
+            moving |= step_critically_damped(
+                &mut self.enter_t,
+                &mut self.enter_vel,
+                1.0,
+                10.0,
+                dt,
+            );
+            self.enter_t = self.enter_t.clamp(0.0, 1.0);
+        }
+
+        // 9. 退出聚焦完全收敛后才清空聚焦锚点，确保退回星环全程一镜到底零硬切
+        if self.focus.is_none() {
+            if self.zoom <= 0.002 && self.zoom_vel.abs() < 0.005 {
+                self.zoom = 0.0;
+                self.zoom_vel = 0.0;
+                self.focus_anchor = None;
+                self.focus_prev = None;
+                self.focus_switch_t = 1.0;
+                self.focus_switch_vel = 0.0;
+            } else if self.focus_anchor.is_some() {
+                moving = true;
+            }
+        }
+
         moving
     }
 
@@ -598,7 +753,8 @@ impl Carousel {
         self.advance_interactive(dt, count, dragging)
     }
 
-    fn is_animating(&self) -> bool {
+    /// 当前轮播是否有任意物理过渡尚未收敛（用于决定是否持续 `request_repaint()`）。
+    pub fn is_animating(&self) -> bool {
         (self.scroll - self.scroll_target).abs() >= 0.0005
             || self.scroll_spring_vel.abs() >= 0.002
             || self.scroll_vel.abs() >= 0.01
@@ -609,6 +765,12 @@ impl Carousel {
             || (self.look_yaw - self.look_target_yaw).abs() >= 0.0005
             || (self.look_pitch - self.look_target_pitch).abs() >= 0.0005
             || (self.want_settle && (self.lean.abs() >= 0.0005 || self.tilt.abs() >= 0.0005))
+            || self.focus_prev.is_some()
+            || self.focus_switch_t < 0.9995
+            || self.focus_switch_vel.abs() >= 0.002
+            || self.enter_t < 0.9995
+            || self.enter_vel.abs() >= 0.002
+            || (self.focus.is_none() && self.focus_anchor.is_some())
             || self.auto_orbit
     }
 
@@ -684,6 +846,13 @@ impl Carousel {
     ) -> Vec<Tile> {
         let blend = self.formation_blend.clamp(0.0, 1.0);
         let focus_t = self.zoom.clamp(0.0, 1.0);
+        let face_t = smoothstep(focus_t);
+        let visual_focus = self.visual_focus();
+        let switch_w = if self.focus_prev.is_some() {
+            smoothstep(self.focus_switch_t)
+        } else {
+            1.0
+        };
         (0..count)
             .map(|index| {
                 let aspect = aspects.get(index).copied().unwrap_or(1.25).clamp(0.58, 1.85);
@@ -713,14 +882,16 @@ impl Carousel {
                 let float_amp = 6.5 * (1.0 - focus_t);
                 tile.center.y += ((time * 1.35 + index as f64 * 1.15).sin() as f32) * float_amp;
 
-                // 悬停跃起：已接入 `set_hover` 时走双槽平滑物理弹簧，否则兼容旧参数即时响应
-                let hover_w = if self.hover_driven {
+                // 悬停跃起：已接入 `set_hover` 时走双槽平滑物理弹簧，否则兼容旧参数即时响应；
+                // 随 `1 - focus_t` 衰减，避免退出聚焦首帧发生悬停突跳。
+                let hover_raw = if self.hover_driven {
                     self.hover_weight(index)
                 } else if hovered == Some(index) && self.focus.is_none() {
                     1.0
                 } else {
                     0.0
                 };
+                let hover_w = hover_raw * (1.0 - focus_t);
                 if hover_w > 0.001 {
                     let (sy, cy) = tile.yaw.sin_cos();
                     let pop = 42.0 * hover_w;
@@ -730,9 +901,18 @@ impl Carousel {
                     tile.half *= 1.0 + 0.045 * hover_w;
                 }
 
-                // 聚焦态时，让当前这张画逐渐回正面向镜头，读图最端正
-                if self.focus == Some(index) && focus_t > 0.001 {
-                    tile.yaw = lerp(tile.yaw, 0.0, focus_t);
+                // 聚焦态及退回过渡期：新聚焦画优雅回正面向观众，刚离开的旧聚焦画同步转回星环弧面
+                if focus_t > 0.001 {
+                    let yaw_weight = if visual_focus == Some(index) {
+                        face_t * switch_w
+                    } else if self.focus_prev == Some(index) {
+                        face_t * (1.0 - switch_w)
+                    } else {
+                        0.0
+                    };
+                    if yaw_weight > 0.0005 {
+                        tile.yaw = lerp(tile.yaw, 0.0, yaw_weight);
+                    }
                 }
 
                 tile
@@ -740,7 +920,7 @@ impl Carousel {
             .collect()
     }
 
-    /// 由动态布局算出带微视差与一镜到底推镜的透视相机。
+    /// 由动态布局算出带微视差、入场远景推镜与一镜到底推镜/切图滑轨的透视相机。
     pub fn camera_styled(
         &self,
         viewport: Rect,
@@ -750,6 +930,8 @@ impl Carousel {
         hovered: Option<usize>,
     ) -> Camera {
         let focal = viewport.width().max(600.0) * 1.05;
+        let enter_smooth = smoothstep(self.enter_t);
+        let enter_rem = 1.0 - enter_smooth;
         let tiles = self.layout_styled(count, aspects, time, hovered);
         let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
         let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -763,22 +945,32 @@ impl Carousel {
             max_z = max_z.max(tile.center.z);
         }
         if !min_x.is_finite() {
-            return Camera { yaw: self.lean + self.look_yaw, pitch: self.tilt + self.look_pitch, distance: 1800.0, target: Vec3::new(0.0, 0.0, 0.0), focal };
+            return Camera {
+                yaw: self.lean + self.look_yaw,
+                pitch: self.tilt + self.look_pitch - 0.08 * enter_rem,
+                distance: 1800.0 + 420.0 * enter_rem,
+                target: Vec3::new(0.0, 24.0 * enter_rem, 0.0),
+                focal,
+            };
         }
         let world_w = (max_x - min_x).max(TILE_SIZE.x * 1.5);
         let world_h = (max_y - min_y).max(TILE_SIZE.y * 1.5);
-        // 微微上移视线中心（-20），给底部地面星轨与镜面倒影留出呼吸空间
-        let centre = Vec3::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5 - 22.0, (min_z + max_z) * 0.5);
+        // 微微上移视线中心（-22），给底部地面星轨与镜面倒影留出呼吸空间
+        let centre = Vec3::new(
+            (min_x + max_x) * 0.5,
+            (min_y + max_y) * 0.5 - 22.0 + 24.0 * enter_rem,
+            (min_z + max_z) * 0.5,
+        );
         let want_px_w = viewport.width().max(400.0) * 0.80;
         let want_px_h = viewport.height().max(320.0) * 0.68;
         let dist_w = focal * world_w / want_px_w;
         let dist_h = focal * world_h / want_px_h;
         let depth_pad = (max_z - min_z).abs() * 0.38;
-        let distance = dist_w.max(dist_h).max(860.0) + depth_pad;
+        let distance = dist_w.max(dist_h).max(860.0) + depth_pad + 420.0 * enter_rem;
 
         let browse = Camera {
             yaw: self.lean + self.look_yaw,
-            pitch: (self.tilt + self.look_pitch - 0.055).clamp(-0.22, 0.22),
+            pitch: (self.tilt + self.look_pitch - 0.055 - 0.08 * enter_rem).clamp(-0.30, 0.22),
             distance,
             target: centre,
             focal,
@@ -786,21 +978,54 @@ impl Carousel {
         if self.zoom <= 0.001 {
             return browse;
         }
-        let Some(index) = self.focus else { return browse };
-        let Some(tile) = tiles.get(index) else { return browse };
-        // 聚焦推镜：把画略向左移一点，给右侧浮现的玻璃详情卡片让出构图平衡
-        let tile_w = tile.half.x * 2.0;
-        let tile_h = tile.half.y * 2.0;
-        let dist_focus = (focal * tile_w / (viewport.width().max(400.0) * 0.54))
-            .max(focal * tile_h / (viewport.height().max(320.0) * 0.72))
-            .max(440.0);
-        let focused = Camera {
-            yaw: 0.0,
-            pitch: 0.0,
-            distance: dist_focus,
-            target: Vec3::new(tile.center.x + tile.half.x * 0.42, tile.center.y, tile.center.z),
-            focal,
+        let Some(index) = self.visual_focus() else { return browse };
+        let Some(tile_next) = tiles.get(index) else { return browse };
+
+        let focused_for = |tile: &Tile| -> Camera {
+            // 聚焦推镜：把画略向左移一点，给右侧浮现的玻璃详情卡片让出构图平衡
+            let tile_w = tile.half.x * 2.0;
+            let tile_h = tile.half.y * 2.0;
+            let dist_focus = (focal * tile_w / (viewport.width().max(400.0) * 0.54))
+                .max(focal * tile_h / (viewport.height().max(320.0) * 0.72))
+                .max(440.0);
+            Camera {
+                yaw: 0.0,
+                pitch: 0.0,
+                distance: dist_focus,
+                target: Vec3::new(tile.center.x + tile.half.x * 0.42, tile.center.y, tile.center.z),
+                focal,
+            }
         };
+
+        let focused_next = focused_for(tile_next);
+        let focused = if let Some(prev_idx) = self.focus_prev {
+            if self.focus_switch_t < 0.999 {
+                if let Some(tile_prev) = tiles.get(prev_idx) {
+                    let focused_prev = focused_for(tile_prev);
+                    let s = smoothstep(self.focus_switch_t);
+                    // 聚焦切图中段叠加轻柔拉远呼吸，如摄影机云台优雅扫过两幅画作
+                    let arc_pullback = 90.0 * (std::f32::consts::PI * s).sin();
+                    Camera {
+                        yaw: lerp(focused_prev.yaw, focused_next.yaw, s),
+                        pitch: lerp(focused_prev.pitch, focused_next.pitch, s),
+                        distance: lerp(focused_prev.distance, focused_next.distance, s) + arc_pullback,
+                        target: Vec3::new(
+                            lerp(focused_prev.target.x, focused_next.target.x, s),
+                            lerp(focused_prev.target.y, focused_next.target.y, s),
+                            lerp(focused_prev.target.z, focused_next.target.z, s),
+                        ),
+                        focal: lerp(focused_prev.focal, focused_next.focal, s),
+                    }
+                } else {
+                    focused_next
+                }
+            } else {
+                focused_next
+            }
+        } else {
+            focused_next
+        };
+
         let t = smoothstep(self.zoom);
         Camera {
             yaw: lerp(browse.yaw, focused.yaw, t),
@@ -861,7 +1086,7 @@ impl Carousel {
         if self.zoom <= 0.001 {
             return browse;
         }
-        let Some(index) = self.focus else { return browse };
+        let Some(index) = self.visual_focus() else { return browse };
         let Some(tile) = tiles.get(index) else { return browse };
         // 聚焦：相机挪到这张图的正前方，距离缩到让图占屏宽约 70%。
         let focused = Camera {
@@ -1279,5 +1504,219 @@ mod tests {
             "巡展到达末端应柔和折返而不是硬跳回 0: target={}",
             carousel.scroll_target
         );
+    }
+
+    #[test]
+    fn blur_pulls_camera_out_smoothly_without_snapping_to_browse() {
+        let vp = viewport();
+        let aspects = [1.2, 1.0, 1.4, 0.8, 1.3, 1.1];
+        let mut carousel = Carousel::default();
+        let browse_baseline = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+
+        carousel.focus_on(2);
+        for _ in 0..180 {
+            carousel.advance(1.0 / 60.0);
+        }
+        assert!((carousel.zoom - 1.0).abs() < 0.005);
+        assert_eq!(carousel.visual_focus(), Some(2));
+        assert!(carousel.is_focusing_or_exiting());
+        let focused_cam = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+        assert!(
+            focused_cam.distance < browse_baseline.distance * 0.65,
+            "聚焦稳态应明显近于总览: focused={}, browse={}",
+            focused_cam.distance,
+            browse_baseline.distance
+        );
+
+        // 调用 blur()：视觉锚点必须保留，首帧距离绝对不能瞬间跳回 browse！
+        carousel.blur();
+        assert_eq!(carousel.focus, None);
+        assert_eq!(carousel.visual_focus(), Some(2));
+        assert!(carousel.is_focusing_or_exiting());
+        assert!(carousel.is_animating());
+
+        let mut prev_dist = focused_cam.distance;
+        let mut max_frame_jump = 0.0_f32;
+        for frame in 0..180 {
+            let moving = carousel.advance(1.0 / 60.0);
+            let cam = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+            let jump = (cam.distance - prev_dist).abs();
+            max_frame_jump = max_frame_jump.max(jump);
+            if frame == 0 {
+                assert!(
+                    jump < 60.0,
+                    "blur 后首帧相机不能瞬间跳回 browse: prev={prev_dist}, now={}, jump={jump}",
+                    cam.distance
+                );
+                assert!(
+                    cam.distance < browse_baseline.distance * 0.75,
+                    "blur 后首帧仍应靠近聚焦位置: dist={}, browse={}",
+                    cam.distance,
+                    browse_baseline.distance
+                );
+            }
+            assert!(
+                cam.distance >= prev_dist - 0.5,
+                "退出聚焦拉出期间距离应单调拉远: frame={frame}, prev={prev_dist}, now={}",
+                cam.distance
+            );
+            prev_dist = cam.distance;
+            if !moving {
+                break;
+            }
+        }
+
+        // 收敛后彻底回到 browse 并释放 focus_anchor
+        assert_eq!(carousel.zoom, 0.0);
+        assert_eq!(carousel.visual_focus(), None);
+        assert!(!carousel.is_focusing_or_exiting());
+        assert!(!carousel.is_animating());
+        assert!(
+            max_frame_jump < (browse_baseline.distance - focused_cam.distance) * 0.18,
+            "单帧距离变化应远小于总拉出行程，避免硬切感: max_jump={max_frame_jump}"
+        );
+    }
+
+    #[test]
+    fn focused_step_glides_camera_and_tile_yaws_smoothly_without_jump() {
+        let vp = viewport();
+        let aspects = [1.2, 1.3, 1.0, 1.5, 0.9, 1.2];
+        let mut carousel = Carousel::default();
+        carousel.focus_on(2);
+        for _ in 0..180 {
+            carousel.advance(1.0 / 60.0);
+        }
+        let cam_before = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+        let tiles_before = carousel.layout_styled(aspects.len(), &aspects, 0.0, None);
+        assert!(tiles_before[2].yaw.abs() < 0.005, "旧聚焦画应端正面朝镜头");
+
+        // 聚焦态切到下一张
+        carousel.step(1, aspects.len());
+        assert_eq!(carousel.focus, Some(3));
+        assert_eq!(carousel.focus_prev(), Some(2));
+        assert!((carousel.focus_switch_progress() - 0.0).abs() < 1e-5);
+        assert_eq!(carousel.focus_switch_dir(), 1.0);
+        assert!(carousel.is_animating());
+
+        // 切图触发瞬间（第 0 帧）相机必须与上一帧完全连续，零阶跃！
+        let cam_at_zero = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+        let init_target_delta = ((cam_at_zero.target.x - cam_before.target.x).powi(2)
+            + (cam_at_zero.target.y - cam_before.target.y).powi(2)
+            + (cam_at_zero.target.z - cam_before.target.z).powi(2))
+        .sqrt();
+        assert!(
+            init_target_delta < 0.01 && (cam_at_zero.distance - cam_before.distance).abs() < 0.01,
+            "聚焦切图触发瞬间相机不得阶跃: target_delta={init_target_delta}, dist_delta={}",
+            (cam_at_zero.distance - cam_before.distance).abs()
+        );
+
+        let mut prev_t = carousel.focus_switch_progress();
+        let mut prev_cam = cam_at_zero;
+        let mut peak_dist = cam_at_zero.distance;
+        for frame in 0..160 {
+            carousel.advance(1.0 / 60.0);
+            let cur_t = carousel.focus_switch_progress();
+            assert!(cur_t >= prev_t - 1e-5, "focus_switch_t 应单调推进: frame={frame}, prev={prev_t}, cur={cur_t}");
+            prev_t = cur_t;
+
+            let cam = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+            let step_target = ((cam.target.x - prev_cam.target.x).powi(2)
+                + (cam.target.y - prev_cam.target.y).powi(2)
+                + (cam.target.z - prev_cam.target.z).powi(2))
+            .sqrt();
+            assert!(
+                step_target < 45.0,
+                "切图滑轨逐帧相机目标位姿必须平滑连续: frame={frame}, step_target={step_target}"
+            );
+            peak_dist = peak_dist.max(cam.distance);
+            prev_cam = cam;
+        }
+
+        // 中段应出现轻柔拉远云台呼吸，收敛后释放 focus_prev 且新画回正、旧画转回星环
+        assert!(
+            peak_dist > cam_before.distance + 40.0,
+            "切图中段应叠加轻柔云台拉远呼吸: before={}, peak={peak_dist}",
+            cam_before.distance
+        );
+        assert_eq!(carousel.focus_prev(), None);
+        assert!((carousel.focus_switch_progress() - 1.0).abs() < 1e-4);
+        let tiles_after = carousel.layout_styled(aspects.len(), &aspects, 0.0, None);
+        assert!(tiles_after[3].yaw.abs() < 0.005, "新聚焦画收敛后应正对观众: {}", tiles_after[3].yaw);
+        assert!(tiles_after[2].yaw.abs() > 0.05, "离开的旧画应转回星环弧面: {}", tiles_after[2].yaw);
+    }
+
+    #[test]
+    fn trigger_enter_pushes_camera_in_and_panel_alpha_is_smooth() {
+        let vp = viewport();
+        let aspects = [1.2, 1.0, 1.3, 1.1];
+        let mut carousel = Carousel::default();
+        let settled_cam = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+
+        carousel.trigger_enter();
+        assert_eq!(carousel.enter_alpha(), 0.0);
+        assert!(carousel.is_animating());
+        let start_cam = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+        assert!(
+            start_cam.distance > settled_cam.distance + 380.0,
+            "入场首帧应从远景推近: start={}, settled={}",
+            start_cam.distance,
+            settled_cam.distance
+        );
+        assert!(
+            start_cam.pitch < settled_cam.pitch - 0.05,
+            "入场首帧应略高俯视切入: start={}, settled={}",
+            start_cam.pitch,
+            settled_cam.pitch
+        );
+
+        let mut prev_dist = start_cam.distance;
+        let mut prev_alpha = 0.0_f32;
+        for _ in 0..180 {
+            carousel.advance(1.0 / 60.0);
+            let cam = carousel.camera_styled(vp, aspects.len(), &aspects, 0.0, None);
+            let alpha = carousel.enter_alpha();
+            assert!(cam.distance <= prev_dist + 0.05, "入场推镜距离应单调收近");
+            assert!(alpha >= prev_alpha - 1e-5, "enter_alpha 应单调递增");
+            prev_dist = cam.distance;
+            prev_alpha = alpha;
+        }
+        assert!((carousel.enter_alpha() - 1.0).abs() < 1e-4);
+        assert!((prev_dist - settled_cam.distance).abs() < 1.0);
+
+        // 验证 focus_panel_alpha() 在推镜进入与退出期间单调平滑
+        assert_eq!(carousel.focus_panel_alpha(), 0.0);
+        carousel.focus_on(1);
+        let mut prev_panel = 0.0_f32;
+        for _ in 0..160 {
+            carousel.advance(1.0 / 60.0);
+            let a = carousel.focus_panel_alpha();
+            assert!(a >= prev_panel - 1e-5, "推镜进入时 panel alpha 应单调递增: {prev_panel} -> {a}");
+            prev_panel = a;
+        }
+        assert!((carousel.focus_panel_alpha() - 1.0).abs() < 1e-4);
+
+        carousel.blur();
+        let mut prev_panel = carousel.focus_panel_alpha();
+        assert!(prev_panel > 0.99, "blur 瞬间 panel alpha 必须平滑起步而非硬归零");
+        for _ in 0..160 {
+            carousel.advance(1.0 / 60.0);
+            let a = carousel.focus_panel_alpha();
+            assert!(a <= prev_panel + 1e-5, "退回星环时 panel alpha 应单调递减: {prev_panel} -> {a}");
+            prev_panel = a;
+        }
+        assert_eq!(carousel.focus_panel_alpha(), 0.0);
+    }
+
+    #[test]
+    fn set_formation_while_focused_preserves_smooth_pullout() {
+        let mut carousel = Carousel::default();
+        carousel.focus_on(2);
+        for _ in 0..150 {
+            carousel.advance(1.0 / 60.0);
+        }
+        carousel.set_formation(Formation::Helix);
+        assert_eq!(carousel.focus, None);
+        assert_eq!(carousel.visual_focus(), Some(2), "聚焦态切换阵型应优雅拉出而非硬清锚点");
+        assert!(carousel.is_focusing_or_exiting());
     }
 }

@@ -585,17 +585,17 @@ impl StudioCore {
     /// 就会出现「界面显示能选 2K、发出去报不支持」这种撕裂 —— 那正是我们踩过的坑。
     pub fn describe_studio(&self) -> Result<StudioConfigResponse, CoreError> {
         let profiles = self.profiles()?;
+        let pending = profiles.iter().any(|profile| profile.model_discovery_pending);
         let mut rows = Vec::with_capacity(profiles.len());
         for profile in profiles {
             let Ok(provider) = parse_provider_slug(&profile.provider) else {
                 continue;
             };
             let model = profile.model.trim();
-            let capability = profile
-                .models
-                .get(model)
-                .cloned()
-                .unwrap_or_else(|| image_adapters::builtin_capability(provider));
+            let capability = match profile.models.get(model) {
+                Some(existing) => image_adapters::merge_missing_capability(existing, provider, model),
+                None => image_adapters::recommended_capability(provider, model),
+            };
             // 直接复用 capability_tables 的选项函数 —— 它已经把标签一起给了。
             // ★ 关键是**同一份数据**：界面能选的必须就是发请求时查的那张表，
             //   否则会出现「界面显示 2K、发出去报不支持」。这正是我们踩过的坑。
@@ -640,11 +640,6 @@ impl StudioCore {
                 default_quality,
             });
         }
-        // 只要有一个渠道在等探测，整体就标 pending（前端据此显示「还在探」）。
-        let pending = self
-            .profiles()
-            .map(|list| list.iter().any(|profile| profile.model_discovery_pending))
-            .unwrap_or(false);
         Ok(StudioConfigResponse { profiles: rows, model_discovery_pending: pending })
     }
 
@@ -690,9 +685,24 @@ impl StudioCore {
         let mut profiles = Vec::new();
         for row in rows {
             // 上面解析失败的行会返回 None —— 跳过它，别让一行坏数据毁掉整个列表。
-            let Some((id, label, provider, base_url, model, text_model, models)) = row? else {
+            let Some((id, label, provider, base_url, model, text_model, mut models)) = row? else {
                 continue;
             };
+            let parsed_provider = parse_provider_slug(&provider).ok();
+            // 视图层柔和兜底：旧库中存着空壳能力或缺少默认模型条目时，补全展示能力以便前后端即开即用。
+            if let Some(parsed) = parsed_provider {
+                for (model_name, capability) in models.iter_mut() {
+                    *capability =
+                        image_adapters::merge_missing_capability(capability, parsed, model_name);
+                }
+                let trimmed_model = model.trim();
+                if !trimmed_model.is_empty() && !models.contains_key(trimmed_model) {
+                    models.insert(
+                        trimmed_model.to_owned(),
+                        image_adapters::recommended_capability(parsed, trimmed_model),
+                    );
+                }
+            }
             let credential_configured = self.provider_credential_configured(&id);
             // 选择器的候选 = 配置里的默认模型在前 + 能力表里的 + 端点发现的。
             //
@@ -700,8 +710,8 @@ impl StudioCore {
             //   而官方行只写默认模型 —— 厂商实际在服务、操作者没敲过的模型就永远不可见。
             //   这里用缓存里的发现结果加宽；缓存冷时先按配置显示，后台补齐后下次变宽。
             let configured = ordered_model_options(&model, &models);
-            let (model_options, refresh) = match parse_provider_slug(&provider) {
-                Ok(parsed) => {
+            let (model_options, refresh) = match parsed_provider {
+                Some(parsed) => {
                     let view = crate::channel_model_discovery::widen_models_for_base(
                         parsed,
                         &base_url,
@@ -711,7 +721,7 @@ impl StudioCore {
                     );
                     (view.models, view.refresh)
                 }
-                Err(_) => (configured, false),
+                None => (configured, false),
             };
             profiles.push(ProfileSummary {
                 id,
@@ -736,6 +746,8 @@ impl StudioCore {
         id: &str,
         profile: ProfileUpsertRequest,
     ) -> Result<ProfileSummary, CoreError> {
+        validate_profile_id(id)?;
+        let profile = normalize_and_complete_profile(id, profile)?;
         validate_profile(id, &profile)?;
         let models_json = serde_json::to_string(&profile.models)?;
         let db = self
@@ -2128,13 +2140,12 @@ impl StudioCore {
         //   用户看到的是「Selected model is not present in the profile capability table」，
         //   完全看不出是「你没填能力表」。
         //
-        //   现在：表里有就以表为准（用户显式配的优先），没有就用内置表兜底。
-        //   内置表也没有的模型（比如自定义中转站的私有模型），给一个「什么都不限制」的
-        //   能力 —— 让请求先出去，让上游去判。这比在本地猜死强。
-        let capability = models
-            .get(&model)
-            .cloned()
-            .unwrap_or_else(|| image_adapters::builtin_capability(provider));
+        //   现在：表里有就以表为准（用户显式配的优先），但若是全空壳则自动升级为推荐能力；
+        //   表里没有该模型时同样回退到该家的完整推荐能力，保证老库里的旧渠道立即可用。
+        let capability = match models.get(&model) {
+            Some(existing) => image_adapters::merge_missing_capability(existing, provider, &model),
+            None => image_adapters::recommended_capability(provider, &model),
+        };
         if editing && !capability.edit_support {
             return Err(ApiError {
                 code: ApiErrorCode::UnsupportedCapability,
@@ -2998,8 +3009,368 @@ fn provider_credential_configured(profile_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn canonicalize_provider_alias(raw: &str) -> Option<Provider> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if let Some(provider) = Provider::from_slug(&normalized) {
+        return Some(provider);
+    }
+    match normalized.as_str() {
+        "openai_compat" | "openai-compatible" | "openai_compatible" | "compatible" | "custom" => {
+            Some(Provider::OpenAiCompat)
+        }
+        "gemini" => Some(Provider::Google),
+        "qwen" | "wanx" | "aliyun" => Some(Provider::DashScope),
+        "ark" | "volces" | "doubao" => Some(Provider::Seedream),
+        "grok" => Some(Provider::Xai),
+        "glm" | "bigmodel" => Some(Provider::Zhipu),
+        _ => None,
+    }
+}
+
+fn default_base_url_for_provider(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::OpenAi => Some(image_gen_config::DEFAULT_OPENAI_BASE_URL),
+        Provider::Google => Some(image_gen_config::DEFAULT_GOOGLE_ENDPOINT),
+        Provider::Seedream => Some(image_gen_config::DEFAULT_SEEDREAM_BASE_URL),
+        Provider::DashScope => Some(image_gen_config::DEFAULT_DASHSCOPE_ENDPOINT),
+        Provider::Xai => Some(image_gen_config::DEFAULT_XAI_BASE_URL),
+        Provider::Zhipu => Some(image_gen_config::DEFAULT_ZHIPU_BASE_URL),
+        Provider::OpenAiCompat => None,
+    }
+}
+
+fn default_model_for_provider(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::OpenAi => Some(image_gen_config::DEFAULT_OPENAI_MODEL),
+        Provider::Google => Some(image_gen_config::DEFAULT_GOOGLE_MODEL),
+        Provider::Seedream => Some(image_gen_config::DEFAULT_SEEDREAM_MODEL),
+        Provider::DashScope => Some(image_gen_config::DEFAULT_DASHSCOPE_MODEL),
+        Provider::Xai => Some(image_gen_config::DEFAULT_XAI_MODEL),
+        Provider::Zhipu => Some(image_gen_config::DEFAULT_ZHIPU_MODEL),
+        Provider::OpenAiCompat => None,
+    }
+}
+
+fn standard_path_for_provider(provider: Provider) -> &'static str {
+    match provider {
+        Provider::OpenAi | Provider::OpenAiCompat | Provider::Xai => "/v1",
+        Provider::DashScope => "/api/v1",
+        Provider::Seedream => "/api/v3",
+        Provider::Zhipu => "/api/paas/v4",
+        Provider::Google => "/v1beta/interactions",
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host)
+}
+
+fn looks_like_loopback_authority(raw: &str) -> bool {
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or("")
+    } else {
+        host_port
+    };
+    is_loopback_host(host)
+}
+
+fn looks_like_schemeless_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains("://")
+        || raw.contains('@')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if is_loopback_host(host) {
+        return true;
+    }
+    host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn infer_provider_from_base_url(raw_base_url: &str) -> Option<Provider> {
+    let trimmed = raw_base_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else if looks_like_schemeless_url(trimmed) {
+        let scheme = if looks_like_loopback_authority(trimmed) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{trimmed}")
+    } else {
+        return None;
+    };
+    let url = reqwest::Url::parse(&candidate).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "generativelanguage.googleapis.com" || host.ends_with(".googleapis.com") {
+        Some(Provider::Google)
+    } else if host == "api.openai.com" {
+        Some(Provider::OpenAi)
+    } else if host == "dashscope.aliyuncs.com" || host.ends_with(".dashscope.aliyuncs.com") {
+        Some(Provider::DashScope)
+    } else if host == "volces.com" || host.ends_with(".volces.com") {
+        Some(Provider::Seedream)
+    } else if host == "api.x.ai" {
+        Some(Provider::Xai)
+    } else if host == "open.bigmodel.cn" {
+        Some(Provider::Zhipu)
+    } else {
+        Some(Provider::OpenAiCompat)
+    }
+}
+
+fn strip_suffix_ascii_ci<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    if value.len() < suffix.len() {
+        return None;
+    }
+    let split = value.len() - suffix.len();
+    if value.is_char_boundary(split) && value[split..].eq_ignore_ascii_case(suffix) {
+        Some(&value[..split])
+    } else {
+        None
+    }
+}
+
+fn normalize_base_url(raw: &str, provider: Option<Provider>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return provider
+            .and_then(default_base_url_for_provider)
+            .map(str::to_owned)
+            .unwrap_or_default();
+    }
+    let candidate = if !trimmed.contains("://") && looks_like_schemeless_url(trimmed) {
+        let scheme = if looks_like_loopback_authority(trimmed) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let Ok(mut url) = reqwest::Url::parse(&candidate) else {
+        return candidate;
+    };
+    // 保留全部安全边界：含凭据 / query / fragment 或非回环 http:// 原样交由 validate_profile 严格拒绝。
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !provider_url_may_receive_key(&url)
+    {
+        return candidate;
+    }
+
+    let originally_root = url.path().is_empty() || url.path() == "/";
+    let mut path = url.path().trim_end_matches('/').to_owned();
+    const MISPASTED_SUFFIXES: &[&str] = &[
+        "/images/generations",
+        "/images/edits",
+        "/chat/completions",
+        "/video/generations",
+        "/videos",
+        "/models",
+    ];
+    loop {
+        let mut stripped = false;
+        for suffix in MISPASTED_SUFFIXES {
+            if let Some(rest) = strip_suffix_ascii_ci(&path, suffix) {
+                path = rest.trim_end_matches('/').to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    // 仅在用户输入本身未带路径且为非回环域名时补标准路径，避免破坏本地 mock / 根路径代理。
+    if originally_root && path.is_empty() && !is_loopback_url(&url) {
+        if let Some(provider) = provider {
+            path = standard_path_for_provider(provider).to_owned();
+        }
+    }
+    url.set_path(&path);
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+/// 在渠道入库前做服务商归一化、URL 规范化、主模型与能力表双向自动补全。
+/// 保留所有安全校验红线（具体拦截由紧随其后的 `validate_profile` 执行）。
+fn normalize_and_complete_profile(
+    id: &str,
+    mut profile: ProfileUpsertRequest,
+) -> Result<ProfileUpsertRequest, CoreError> {
+    profile.label = profile.label.trim().to_owned();
+    profile.provider = profile.provider.trim().to_owned();
+    profile.base_url = profile.base_url.trim().to_owned();
+    profile.model = profile.model.trim().to_owned();
+    profile.text_model = profile
+        .text_model
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+
+    // 清理 models key 的首尾空白，避免空键或重复键。
+    let mut cleaned_models = BTreeMap::new();
+    for (raw_name, capability) in profile.models {
+        let name = raw_name.trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        match cleaned_models.get(&name) {
+            Some(existing) if !image_adapters::is_empty_capability(existing) => {}
+            _ => {
+                cleaned_models.insert(name, capability);
+            }
+        }
+    }
+    profile.models = cleaned_models;
+
+    // 1. Provider 别名归一化 / 按 base_url 域名推断 / 拒绝非法脏值
+    let resolved_provider = if profile.provider.is_empty() {
+        let inferred = infer_provider_from_base_url(&profile.base_url).ok_or_else(|| {
+            CoreError::InvalidProfile(
+                "provider is required when baseUrl has no valid host".into(),
+            )
+        })?;
+        profile.provider = inferred.slug().to_owned();
+        Some(inferred)
+    } else if let Some(canonical) = canonicalize_provider_alias(&profile.provider) {
+        profile.provider = canonical.slug().to_owned();
+        Some(canonical)
+    } else {
+        let lowered = profile.provider.to_ascii_lowercase();
+        if image_gen_config::DSH_PROVIDER_SLUGS.contains(&lowered.as_str()) {
+            profile.provider = lowered;
+            None
+        } else {
+            let supported = Provider::ALL
+                .iter()
+                .map(|p| p.slug())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CoreError::InvalidProfile(format!(
+                "unsupported provider '{}'; supported providers: {supported}",
+                profile.provider
+            )));
+        }
+    };
+
+    // 2. base_url 智能规范化（补默认官方端点 / 补协议 / 剥离误贴尾段 / 公网根域名补标准路径）
+    profile.base_url = normalize_base_url(&profile.base_url, resolved_provider);
+
+    // 3. model 与 models 双向自动补全
+    if profile.model.is_empty() {
+        if let Some(first_model) = profile.models.keys().next().cloned() {
+            profile.model = first_model;
+        } else if let Some(default_model) = resolved_provider.and_then(default_model_for_provider) {
+            profile.model = default_model.to_owned();
+        }
+    }
+
+    if let Some(provider) = resolved_provider {
+        if !profile.model.is_empty() && !profile.models.contains_key(&profile.model) {
+            profile.models.insert(
+                profile.model.clone(),
+                image_adapters::recommended_capability(provider, &profile.model),
+            );
+        }
+        for (model_name, capability) in profile.models.iter_mut() {
+            *capability =
+                image_adapters::merge_missing_capability(capability, provider, model_name);
+        }
+    }
+
+    // 4. label 自动补全（仅当已有明确模型时补友好默认标签）
+    if profile.label.is_empty() && !profile.model.is_empty() {
+        profile.label = match resolved_provider {
+            Some(Provider::OpenAiCompat) => reqwest::Url::parse(&profile.base_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .filter(|host| !host.is_empty())
+                .or_else(|| {
+                    let trimmed_id = id.trim();
+                    (!trimmed_id.is_empty()).then(|| trimmed_id.to_owned())
+                })
+                .unwrap_or_else(|| Provider::OpenAiCompat.display_name().to_owned()),
+            Some(provider) => provider.display_name().to_owned(),
+            None => id.trim().to_owned(),
+        };
+    }
+
+    Ok(profile)
+}
+
 fn validate_profile(id: &str, profile: &ProfileUpsertRequest) -> Result<(), CoreError> {
     validate_profile_id(id)?;
+    let trimmed_provider = profile.provider.trim();
+    if trimmed_provider.is_empty()
+        || (Provider::from_slug(trimmed_provider).is_none()
+            && !image_gen_config::DSH_PROVIDER_SLUGS
+                .contains(&trimmed_provider.to_ascii_lowercase().as_str()))
+    {
+        return Err(CoreError::InvalidProfile(format!(
+            "unsupported provider '{trimmed_provider}'"
+        )));
+    }
     if profile.label.trim().is_empty() || profile.model.trim().is_empty() {
         return Err(CoreError::InvalidProfile(
             "profile label and model are required".into(),
@@ -3033,13 +3404,7 @@ fn provider_url_may_receive_key(url: &reqwest::Url) -> bool {
     if url.scheme() != "http" {
         return false;
     }
-    url.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host.to_ascii_lowercase().ends_with(".localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
-    })
+    is_loopback_url(url)
 }
 
 fn validate_size_tables(models: &BTreeMap<String, ModelCapability>) -> Result<(), CoreError> {
@@ -4681,6 +5046,587 @@ mod tests {
             .expect("应返回保存后的路径");
         assert!(saved_export.ends_with(".mp4"), "路径扩展名不对：{saved_export}");
         assert_eq!(std::fs::read(&saved_export).unwrap(), export_bytes);
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn blank_capability() -> ModelCapability {
+        ModelCapability {
+            sizes: Vec::new(),
+            size_table: BTreeMap::new(),
+            supports_custom_size: false,
+            qualities: Vec::new(),
+            output_formats: Vec::new(),
+            gif_support: false,
+            edit_support: false,
+            edit_format: None,
+            extra_body: None,
+        }
+    }
+
+    #[test]
+    fn upsert_profile_infers_provider_from_domain_and_normalizes_aliases() {
+        let dir = std::env::temp_dir().join(format!("studio-core-infer-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        let domain_cases = [
+            ("d-google", "generativelanguage.googleapis.com", "google"),
+            ("d-openai", "api.openai.com", "openai"),
+            ("d-dash", "dashscope.aliyuncs.com", "dashscope"),
+            ("d-seedream", "ark.cn-beijing.volces.com", "seedream"),
+            ("d-xai", "api.x.ai", "xai"),
+            ("d-zhipu", "open.bigmodel.cn", "zhipu"),
+            ("d-relay", "relay.example.com", "openai-compat"),
+        ];
+        for (id, base_url, expected_provider) in domain_cases {
+            let model = if expected_provider == "openai-compat" {
+                "flux-pro".to_owned()
+            } else {
+                String::new()
+            };
+            let saved = core
+                .upsert_profile(
+                    id,
+                    ProfileUpsertRequest {
+                        label: String::new(),
+                        provider: String::new(),
+                        base_url: base_url.to_owned(),
+                        model,
+                        text_model: Some("   ".into()),
+                        models: BTreeMap::new(),
+                    },
+                )
+                .unwrap_or_else(|err| panic!("{id} 应自动推断成功：{err}"));
+            assert_eq!(saved.provider, expected_provider, "{id} 服务商推断不符");
+            assert_eq!(saved.text_model, None, "纯空白 text_model 应归一为 None");
+            assert!(!saved.label.is_empty(), "{id} 应自动补齐 label");
+            assert!(!saved.model.is_empty(), "{id} 应自动补齐默认模型");
+            assert!(
+                saved.models.contains_key(&saved.model),
+                "{id} 的默认模型应自动注册进 models 能力表"
+            );
+        }
+
+        let alias_cases = [
+            ("a-compat-1", "openai_compat", "https://relay.example.com/v1", "m1", "openai-compat"),
+            ("a-compat-2", "openai-compatible", "https://relay.example.com/v1", "m1", "openai-compat"),
+            ("a-compat-3", "compatible", "https://relay.example.com/v1", "m1", "openai-compat"),
+            ("a-compat-4", "custom", "https://relay.example.com/v1", "m1", "openai-compat"),
+            ("a-gemini", "gemini", "", "", "google"),
+            ("a-qwen", "qwen", "", "", "dashscope"),
+            ("a-wanx", "wanx", "", "", "dashscope"),
+            ("a-aliyun", "aliyun", "", "", "dashscope"),
+            ("a-ark", "ark", "", "", "seedream"),
+            ("a-volces", "volces", "", "", "seedream"),
+            ("a-doubao", "doubao", "", "", "seedream"),
+            ("a-grok", "grok", "", "", "xai"),
+            ("a-glm", "glm", "", "", "zhipu"),
+            ("a-bigmodel", "bigmodel", "", "", "zhipu"),
+        ];
+        for (id, alias, base_url, model, expected) in alias_cases {
+            let saved = core
+                .upsert_profile(
+                    id,
+                    ProfileUpsertRequest {
+                        label: format!("Alias {alias}"),
+                        provider: alias.to_owned(),
+                        base_url: base_url.to_owned(),
+                        model: model.to_owned(),
+                        text_model: None,
+                        models: BTreeMap::new(),
+                    },
+                )
+                .unwrap_or_else(|err| panic!("别名 {alias} 应保存成功：{err}"));
+            assert_eq!(saved.provider, expected, "别名 {alias} 归一化不符");
+        }
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upsert_profile_normalizes_base_url_scheme_suffixes_and_standard_paths() {
+        let dir = std::env::temp_dir().join(format!("studio-core-urlnorm-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        let cases = [
+            // 缺协议 + 根域名自动补对应官方标准路径
+            ("u1", "openai-compat", "api.relay.example", "https://api.relay.example/v1"),
+            ("u2", "openai", "https://api.openai.com/", "https://api.openai.com/v1"),
+            ("u3", "dashscope", "https://dashscope.aliyuncs.com", "https://dashscope.aliyuncs.com/api/v1"),
+            ("u4", "seedream", "https://ark.cn-beijing.volces.com", "https://ark.cn-beijing.volces.com/api/v3"),
+            ("u5", "zhipu", "https://open.bigmodel.cn", "https://open.bigmodel.cn/api/paas/v4"),
+            ("u6", "google", "https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            ("u7", "xai", "api.x.ai", "https://api.x.ai/v1"),
+            // 剥离误贴接口尾段（大小写不敏感 + 去尾斜杠）
+            ("u8", "openai-compat", "https://relay.example.com/v1/images/generations/", "https://relay.example.com/v1"),
+            ("u9", "openai-compat", "relay.example.com/v1/IMAGES/EDITS", "https://relay.example.com/v1"),
+            ("u10", "openai-compat", "https://relay.example.com/gateway/chat/completions", "https://relay.example.com/gateway"),
+            ("u11", "openai-compat", "https://relay.example.com/v1/models/", "https://relay.example.com/v1"),
+            ("u12", "openai-compat", "https://relay.example.com/v1/videos", "https://relay.example.com/v1"),
+            ("u13", "openai-compat", "https://relay.example.com/v1/video/generations", "https://relay.example.com/v1"),
+            // 回环补 http:// 且不破坏自定义或根路径
+            ("u14", "openai-compat", "localhost:8080/v1/images/generations", "http://localhost:8080/v1"),
+            ("u15", "openai-compat", "127.0.0.1:9000", "http://127.0.0.1:9000"),
+            ("u16", "openai-compat", "[::1]:9000/custom/", "http://[::1]:9000/custom"),
+            // 官方空地址补官方默认端点
+            ("u17", "openai", "", "https://api.openai.com/v1"),
+            ("u18", "google", "", "https://generativelanguage.googleapis.com/v1beta/interactions"),
+        ];
+        for (id, provider, input_url, expected_url) in cases {
+            let saved = core
+                .upsert_profile(
+                    id,
+                    ProfileUpsertRequest {
+                        label: format!("URL {id}"),
+                        provider: provider.to_owned(),
+                        base_url: input_url.to_owned(),
+                        model: "test-model".into(),
+                        text_model: None,
+                        models: BTreeMap::new(),
+                    },
+                )
+                .unwrap_or_else(|err| panic!("{id} ({input_url}) 应规范化成功：{err}"));
+            assert_eq!(
+                saved.base_url, expected_url,
+                "{id}: 输入 `{input_url}` 期望 `{expected_url}`，实际 `{}`",
+                saved.base_url
+            );
+        }
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upsert_profile_auto_completes_models_bidirectionally_and_validates_all_provider_tables() {
+        let dir = std::env::temp_dir().join(format!("studio-core-models-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        // 1. 只填 models（空壳），不填顶层 model：自动提首项为主模型并补全能力表
+        let saved = core
+            .upsert_profile(
+                "models-only",
+                ProfileUpsertRequest {
+                    label: "手动加模型行".into(),
+                    provider: "openai-compat".into(),
+                    base_url: "https://relay.example.com".into(),
+                    model: String::new(),
+                    text_model: None,
+                    models: BTreeMap::from([("  flux-dev  ".into(), blank_capability())]),
+                },
+            )
+            .unwrap();
+        assert_eq!(saved.model, "flux-dev");
+        let cap = saved.models.get("flux-dev").expect("应包含 trim 后的主模型能力");
+        assert!(cap.edit_support, "空壳模型行保存后应自动开启参考图编辑");
+        assert!(cap.gif_support);
+        assert!(cap.supports_custom_size);
+        assert!(cap.size_table.contains_key("1:1"));
+        assert!(cap.size_table.contains_key("16:9"));
+        assert!(cap.qualities.is_empty());
+
+        // 2. 全部 7 家内置推荐能力表必须 100% 通过 validate_size_tables
+        for provider in Provider::ALL {
+            let model = match provider {
+                Provider::OpenAi => "gpt-image-2",
+                Provider::OpenAiCompat => "gpt-image-2.6-sunburst",
+                Provider::Google => "gemini-3.1-flash-image",
+                Provider::Seedream => "doubao-seedream-5-0-pro-260128",
+                Provider::DashScope => "qwen-image-3.0",
+                Provider::Xai => "grok-imagine-image",
+                Provider::Zhipu => "glm-image",
+            };
+            let table = BTreeMap::from([(
+                model.to_owned(),
+                image_adapters::recommended_capability(provider, model),
+            )]);
+            validate_size_tables(&table).unwrap_or_else(|err| {
+                panic!("{provider:?}/{model} 推荐能力表未通过 validate_size_tables：{err}")
+            });
+        }
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upsert_profile_preserves_explicit_user_capability_overrides() {
+        let dir = std::env::temp_dir().join(format!("studio-core-override-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        let custom_table = BTreeMap::from([(
+            "1:1".into(),
+            BTreeMap::from([("1K".into(), "1024x1024".into())]),
+        )]);
+        let saved = core
+            .upsert_profile(
+                "explicit-profile",
+                ProfileUpsertRequest {
+                    label: "自定义能力".into(),
+                    provider: "openai-compat".into(),
+                    base_url: "https://relay.example.com/v1".into(),
+                    model: "custom-model".into(),
+                    text_model: None,
+                    models: BTreeMap::from([(
+                        "custom-model".into(),
+                        ModelCapability {
+                            sizes: vec!["1024x1024".into()],
+                            size_table: custom_table.clone(),
+                            supports_custom_size: false,
+                            qualities: vec!["standard".into()],
+                            output_formats: Vec::new(),
+                            gif_support: false,
+                            edit_support: false,
+                            edit_format: None,
+                            extra_body: None,
+                        },
+                    )]),
+                },
+            )
+            .unwrap();
+        let cap = saved.models.get("custom-model").unwrap();
+        assert!(!cap.edit_support, "不应覆盖用户显式关闭的 edit_support");
+        assert!(!cap.supports_custom_size);
+        assert_eq!(cap.size_table, custom_table);
+        assert_eq!(cap.qualities, vec!["standard"]);
+        assert_eq!(cap.output_formats, vec!["png", "jpeg", "webp"]);
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgraded_empty_shell_model_supports_live_editing_diverse_qualities_and_gif() {
+        let (base_url, server) = spawn_provider_sequence(vec![
+            (200, response_image(&png_bytes())),
+            (200, response_image(&png_bytes())),
+            (200, response_image(&gif_bytes(2))),
+        ]);
+        let dir = std::env::temp_dir().join(format!("studio-core-shell-live-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        // 模拟前端手动添加渠道且模型行为全空壳
+        core.upsert_profile(
+            "manual-relay",
+            ProfileUpsertRequest {
+                label: "手动中转站".into(),
+                provider: "openai-compat".into(),
+                base_url,
+                model: "gpt-image-2.6-sunburst".into(),
+                text_model: None,
+                models: BTreeMap::from([("gpt-image-2.6-sunburst".into(), blank_capability())]),
+            },
+        )
+        .unwrap();
+
+        // 1. 参考图编辑不再报 Selected model does not support image editing
+        let edit = ImageEditRequest {
+            metadata: studio_api::ImageEditMetadata {
+                profile_id: "manual-relay".into(),
+                model: Some("gpt-image-2.6-sunburst".into()),
+                prompt: "change sky to sunset".into(),
+                size: Some("1024x1024".into()),
+                quality: Some("2K".into()),
+                output_format: Some(OutputFormat::Png),
+                extra_body: None,
+                request_id: Some(Uuid::new_v4()),
+            },
+            images: vec![ImageInput {
+                filename: "ref.png".into(),
+                media_type: "image/png".into(),
+                bytes: png_bytes(),
+            }],
+        };
+        assert!(
+            core.edit_image_once(&edit).await.is_ok(),
+            "空壳模型行自动补全后应直接支持参考图编辑"
+        );
+
+        // 2. 文生图发中转站常见 quality（如 "standard" / "2K"）不被本地误杀
+        let mut gen_req = request(Uuid::new_v4(), Some(OutputFormat::Png), None);
+        gen_req.profile_id = "manual-relay".into();
+        gen_req.model = Some("gpt-image-2.6-sunburst".into());
+        gen_req.size = "1024x1024".into();
+        gen_req.quality = Some("standard".into());
+        gen_req.extra_body = None;
+        assert!(
+            core.generate_image_once(&gen_req).await.is_ok(),
+            "OpenAiCompat 渠道不应本地误杀 standard 清晰度"
+        );
+
+        // 3. GIF 输出同样畅通（output_formats 包含 gif 且 gif_support=true）
+        let mut gif_req = gen_req.clone();
+        gif_req.request_id = Some(Uuid::new_v4());
+        gif_req.output_format = Some(OutputFormat::Gif);
+        gif_req.frame_count = Some(2);
+        gif_req.frame_duration_ms = Some(100);
+        assert!(
+            core.generate_image_once(&gif_req).await.is_ok(),
+            "自动补全后的现代 OpenAiCompat 模型应支持 GIF 生成"
+        );
+
+        let _ = server.join().unwrap();
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_sqlite_empty_shell_profile_auto_recovers_at_runtime() {
+        let (base_url, server) = spawn_provider(200, response_image(&png_bytes()));
+        let dir = std::env::temp_dir().join(format!("studio-core-legacy-db-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        // 绕过 upsert_profile，直接模拟旧版本落盘到 SQLite 的全空壳渠道记录
+        let legacy_models_json = serde_json::to_string(&BTreeMap::from([(
+            "legacy-model".to_owned(),
+            blank_capability(),
+        )]))
+        .unwrap();
+        {
+            let db = core.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO profiles(id,label,provider,base_url,model,text_model,models_json) VALUES(?1,?2,?3,?4,?5,NULL,?6)",
+                params![
+                    "legacy-shell",
+                    "旧版空壳渠道",
+                    "openai-compat",
+                    base_url,
+                    "legacy-model",
+                    legacy_models_json
+                ],
+            )
+            .unwrap();
+        }
+
+        // 1. profiles() 视图柔和补全，不再暴露空壳
+        let list = core.profiles().unwrap();
+        let summary = list.iter().find(|p| p.id == "legacy-shell").unwrap();
+        let cap = summary.models.get("legacy-model").unwrap();
+        assert!(!image_adapters::is_empty_capability(cap));
+        assert!(cap.edit_support);
+
+        // 2. describe_studio() 正确上报支持编辑与 GIF
+        let studio = core.describe_studio().unwrap();
+        let row = studio
+            .profiles
+            .iter()
+            .find(|p| p.label == "旧版空壳渠道")
+            .unwrap();
+        assert!(row.supports_editing, "旧库空壳渠道在工作台描述中应恢复编辑能力");
+        assert!(row.supports_gif, "旧库空壳渠道在工作台描述中应恢复 GIF 能力");
+
+        // 3. image_provider_context() 与真实参考图编辑无需重新保存即可直接可用
+        let ctx = core
+            .image_provider_context("legacy-shell", Some("legacy-model"), true)
+            .expect("旧库空壳渠道应自动升级并放行编辑上下文");
+        assert!(ctx.capability.edit_support);
+        assert!(!ctx.capability.size_table.is_empty());
+
+        let edit = ImageEditRequest {
+            metadata: studio_api::ImageEditMetadata {
+                profile_id: "legacy-shell".into(),
+                model: Some("legacy-model".into()),
+                prompt: "add warm lighting".into(),
+                size: Some("1024x1024".into()),
+                quality: Some("2K".into()),
+                output_format: Some(OutputFormat::Png),
+                extra_body: None,
+                request_id: Some(Uuid::new_v4()),
+            },
+            images: vec![ImageInput {
+                filename: "ref.png".into(),
+                media_type: "image/png".into(),
+                bytes: png_bytes(),
+            }],
+        };
+        assert!(core.edit_image_once(&edit).await.is_ok());
+        let _ = server.join().unwrap();
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upsert_profile_strictly_rejects_unsafe_urls_dirty_providers_and_invalid_tables() {
+        let dir = std::env::temp_dir().join(format!("studio-core-sec-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        let unsafe_urls = [
+            "http://api.example.com/v1",
+            "https://user:pass@api.example.com/v1",
+            "user:pass@api.example.com/v1",
+            "https://api.example.com/v1?api_key=secret",
+            "https://api.example.com/v1#frag",
+            "ftp://api.example.com/v1",
+            "javascript:alert(1)",
+            "not-a-valid-host",
+            "",
+        ];
+        for bad_url in unsafe_urls {
+            let result = core.upsert_profile(
+                "sec-url",
+                ProfileUpsertRequest {
+                    label: "Bad URL".into(),
+                    provider: "openai-compat".into(),
+                    base_url: bad_url.to_owned(),
+                    model: "m1".into(),
+                    text_model: None,
+                    models: BTreeMap::new(),
+                },
+            );
+            assert!(
+                matches!(result, Err(CoreError::InvalidProfile(_))),
+                "危险或非法地址 `{bad_url}` 必须被严格拒绝，实际：{result:?}"
+            );
+        }
+
+        // 非法脏 provider 必须被拒绝入库
+        for bad_provider in ["midjourney", "unknown-vendor", "???"] {
+            let result = core.upsert_profile(
+                "sec-provider",
+                ProfileUpsertRequest {
+                    label: "Bad Provider".into(),
+                    provider: bad_provider.to_owned(),
+                    base_url: "https://api.example.com/v1".into(),
+                    model: "m1".into(),
+                    text_model: None,
+                    models: BTreeMap::new(),
+                },
+            );
+            assert!(
+                matches!(result, Err(CoreError::InvalidProfile(_))),
+                "脏 provider `{bad_provider}` 必须被拒绝"
+            );
+        }
+
+        // 空 provider 且空 base_url 拒绝
+        assert!(matches!(
+            core.upsert_profile(
+                "empty-all",
+                ProfileUpsertRequest {
+                    label: "Empty".into(),
+                    provider: String::new(),
+                    base_url: String::new(),
+                    model: "m1".into(),
+                    text_model: None,
+                    models: BTreeMap::new(),
+                }
+            ),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        // openai-compat 无 model 且无 models 拒绝
+        assert!(matches!(
+            core.upsert_profile(
+                "compat-no-model",
+                ProfileUpsertRequest {
+                    label: "No Model".into(),
+                    provider: "openai-compat".into(),
+                    base_url: "https://relay.example.com/v1".into(),
+                    model: String::new(),
+                    text_model: None,
+                    models: BTreeMap::new(),
+                }
+            ),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        // 非法 profile_id 拒绝
+        assert!(matches!(
+            core.upsert_profile(
+                "../escape",
+                ProfileUpsertRequest {
+                    label: "Escape".into(),
+                    provider: "openai".into(),
+                    base_url: "https://api.openai.com/v1".into(),
+                    model: "gpt-image-2".into(),
+                    text_model: None,
+                    models: BTreeMap::new(),
+                }
+            ),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        // 非法 size_table 拒绝
+        let mut bad_cap = blank_capability();
+        bad_cap.size_table.insert(
+            "1:1".into(),
+            BTreeMap::from([("huge".into(), "9999x9999".into())]),
+        );
+        assert!(matches!(
+            core.upsert_profile(
+                "bad-table",
+                ProfileUpsertRequest {
+                    label: "Bad Table".into(),
+                    provider: "openai-compat".into(),
+                    base_url: "https://relay.example.com/v1".into(),
+                    model: "m1".into(),
+                    text_model: None,
+                    models: BTreeMap::from([("m1".into(), bad_cap)]),
+                }
+            ),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_openai_models_and_empty_db_models_map_receive_accurate_capabilities() {
+        let dir = std::env::temp_dir().join(format!("studio-core-dalle-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+
+        // dall-e-3 自动获得三档旧尺寸表且不误开 GIF 支持
+        let dalle = core
+            .upsert_profile(
+                "dalle-channel",
+                ProfileUpsertRequest {
+                    label: "DALL-E 3".into(),
+                    provider: "openai".into(),
+                    base_url: String::new(),
+                    model: "dall-e-3".into(),
+                    text_model: None,
+                    models: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let dalle_cap = dalle.models.get("dall-e-3").unwrap();
+        assert!(!dalle_cap.gif_support);
+        assert!(!dalle_cap.supports_custom_size);
+        assert_eq!(dalle_cap.size_table.len(), 3);
+        assert_eq!(dalle_cap.size_table["1:1"]["1K"], "1024x1024");
+        assert_eq!(dalle_cap.size_table["3:2"]["1K"], "1536x1024");
+        assert_eq!(dalle_cap.size_table["2:3"]["1K"], "1024x1536");
+
+        // 老库里 models_json 完全为 "{}" 时，profiles() 与 image_provider_context() 仍能满血恢复
+        {
+            let db = core.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO profiles(id,label,provider,base_url,model,text_model,models_json) VALUES(?1,?2,?3,?4,?5,NULL,'{}')",
+                params![
+                    "legacy-empty-map",
+                    "旧版空表谷歌",
+                    "google",
+                    "https://generativelanguage.googleapis.com/v1beta/interactions",
+                    "gemini-3.1-flash-image"
+                ],
+            )
+            .unwrap();
+        }
+        let list = core.profiles().unwrap();
+        let recovered = list.iter().find(|p| p.id == "legacy-empty-map").unwrap();
+        let recovered_cap = recovered.models.get("gemini-3.1-flash-image").unwrap();
+        assert!(recovered_cap.edit_support);
+        assert_eq!(recovered_cap.qualities, vec!["1K", "2K", "4K"]);
+        assert_eq!(recovered_cap.size_table.len(), 10);
+
+        let ctx = core
+            .image_provider_context("legacy-empty-map", None, true)
+            .unwrap();
+        assert!(ctx.capability.edit_support);
 
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();

@@ -477,6 +477,10 @@ export function createStudioClient(options = {}) {
           }
           return { data: await call('POST', projectPath(args.projectId, '/edits'), { body: args.edit }) }
         }
+        case 'undo':
+          return { data: await call('POST', projectPath(args.projectId, '/undo')) }
+        case 'redo':
+          return { data: await call('POST', projectPath(args.projectId, '/redo')) }
         case 'export': {
           const format = args.format || 'mp4'
           if (!['mp4', 'webm'].includes(format)) {
@@ -486,7 +490,7 @@ export function createStudioClient(options = {}) {
           return receiptResult(await waitJob(receipt, args, 300), false)
         }
         default:
-          throw new StudioIssue('invalid_request', 'action 必须是 list | create | get | delete | attach_gallery | edit | export')
+          throw new StudioIssue('invalid_request', 'action 必须是 list | create | get | delete | attach_gallery | edit | undo | redo | export')
       }
     },
     async studio_canvas_design(args) {

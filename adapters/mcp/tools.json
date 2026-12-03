@@ -506,7 +506,7 @@
   },
   {
     "name": "studio_video_project",
-    "description": "全链路驱动多轨视频剪辑工程（列举/创建/查看/删除工程、从图库导入图片或视频片段并加 Ken Burns 运镜、应用滤镜特效/xfade 转场/变速/字幕花字/画幅规格、触发 FFmpeg 工业导出 MP4/WebM）。",
+    "description": "全链路驱动多轨视频剪辑工程（列举/创建/查看/删除工程、撤销/重做编辑历史 undo/redo、从图库导入图片或视频片段并加 Ken Burns 运镜、应用裁剪/分割/重排/复制片段 duplicate_clip/片段静音 set_clip_mute/滤镜特效/xfade 转场/变速/音量/字幕花字与移动 move_overlay/音轨增删改 update_audio/画幅规格、触发 FFmpeg 工业导出 MP4/WebM）。",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -520,14 +520,16 @@
             "delete",
             "attach_gallery",
             "edit",
+            "undo",
+            "redo",
             "export"
           ],
-          "description": "工程操作类型（必填）。"
+          "description": "工程操作类型（必填）：list / create / get / delete / attach_gallery / edit / undo / redo / export。"
         },
         "projectId": {
           "type": "string",
           "maxLength": 128,
-          "description": "目标视频工程 id（get / delete / attach_gallery / edit / export 必填）。"
+          "description": "目标视频工程 id（get / delete / attach_gallery / edit / undo / redo / export 必填）。"
         },
         "name": {
           "type": "string",
@@ -582,7 +584,7 @@
         "edit": {
           "type": "object",
           "additionalProperties": true,
-          "description": "单条 VideoEdit 对象（action=edit 时必填，含 operation 及对应参数，如 trim / split / reorder / delete / zoom / 滤镜 / 转场 / 变速 / 字幕花字 / 画幅规格）。"
+          "description": "单条 VideoEdit 对象（action=edit 时必填，tag 字段为 operation，其余字段为 camelCase）：trim(clipId,startMs,endMs) / split(clipId,atMs) / reorder(clipId,toIndex) / delete(clipId) / duplicate_clip(clipId) / set_clip_mute(clipId,muted) / zoom(scale) / set_effects(clipId,effects) / set_transition(clipId,transition) / set_speed(clipId,speed) / set_volume(clipId,volume) / set_ken_burns(clipId,motion) / set_clip_duration(clipId,durationMs) / add_overlay(overlay) / update_overlay(overlay) / move_overlay(overlayId,startMs,endMs) / remove_overlay(overlayId) / add_audio(audio) / update_audio(audio) / remove_audio(audioId) / set_canvas_spec(spec)。示例：{\"operation\":\"duplicate_clip\",\"clipId\":\"...\"}、{\"operation\":\"set_clip_mute\",\"clipId\":\"...\",\"muted\":true}、{\"operation\":\"move_overlay\",\"overlayId\":\"...\",\"startMs\":0,\"endMs\":2000}、{\"operation\":\"update_audio\",\"audio\":{...}}。"
         },
         "format": {
           "type": "string",

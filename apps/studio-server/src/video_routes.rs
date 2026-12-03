@@ -361,6 +361,8 @@ pub fn router_with_state(state: VideoRouteState) -> Router {
             get(get_project).patch(batch_patch).delete(delete_project),
         )
         .route("/api/v1/video/projects/{id}/edits", post(typed_edit))
+        .route("/api/v1/video/projects/{id}/undo", post(undo_project))
+        .route("/api/v1/video/projects/{id}/redo", post(redo_project))
         .route("/api/v1/video/projects/{id}/clips", post(add_clip))
         .route(
             "/api/v1/video/projects/{id}/clips/from-gallery",
@@ -408,6 +410,8 @@ pub fn agent_router_with_state(state: VideoRouteState) -> Router {
             get(get_project).patch(batch_patch).delete(delete_project),
         )
         .route("/api/v1/agent/video/projects/{id}/edits", post(typed_edit))
+        .route("/api/v1/agent/video/projects/{id}/undo", post(undo_project))
+        .route("/api/v1/agent/video/projects/{id}/redo", post(redo_project))
         .route("/api/v1/agent/video/projects/{id}/clips", post(add_clip))
         .route(
             "/api/v1/agent/video/projects/{id}/clips/from-gallery",
@@ -1148,6 +1152,50 @@ async fn typed_edit(
     Ok(success(id, project))
 }
 
+async fn undo_project(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
+    let id = request_id(&headers);
+    let video = state.video.clone();
+    let project = tokio::task::spawn_blocking(move || video.undo_project(&project_id))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video undo worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, project))
+}
+
+async fn redo_project(
+    State(state): State<VideoRouteState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<SuccessEnvelope<VideoProject>>, HttpApiError> {
+    let id = request_id(&headers);
+    let video = state.video.clone();
+    let project = tokio::task::spawn_blocking(move || video.redo_project(&project_id))
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "Video redo worker failed",
+                false,
+            )
+        })?
+        .map_err(|error| map_video_error(error, id))?;
+    Ok(success(id, project))
+}
+
 async fn add_clip(
     State(state): State<VideoRouteState>,
     headers: HeaderMap,
@@ -1654,5 +1702,228 @@ impl Read for MultipartReader {
                 None => return Ok(0),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn send_json_request(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let auth = token
+            .map(|value| format!("Authorization: Bearer {value}\r\n"))
+            .unwrap_or_default();
+        let content_type = if body.is_empty() {
+            ""
+        } else {
+            "Content-Type: application/json\r\n"
+        };
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8(response).unwrap();
+        let status = text
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, text)
+    }
+
+    fn parse_json_body(response: &str) -> serde_json::Value {
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let start = body.find(['{', '[']).unwrap_or(0);
+        let end = body.rfind(['}', ']']).map(|i| i + 1).unwrap_or(body.len());
+        serde_json::from_str(&body[start..end]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn video_undo_and_redo_routes_work_on_bearer_and_agent_channels() {
+        let dir = std::env::temp_dir().join(format!("studio-video-routes-undo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "test-api-token", "test-admin-token")
+                .unwrap(),
+        );
+        let state = state_from_core(core.clone()).unwrap();
+        let app = router_with_state(state.clone()).merge(agent_router_with_state(state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. 常规路由必须鉴权
+        let (status, _) =
+            send_json_request(address, "POST", "/api/v1/video/projects/missing/undo", None, "")
+                .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+        let (status, _) =
+            send_json_request(address, "POST", "/api/v1/video/projects/missing/redo", None, "")
+                .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        // 2. 不存在的工程在双通道均映射为 404 + job_not_found
+        let (status, body) = send_json_request(
+            address,
+            "POST",
+            "/api/v1/video/projects/missing-project/undo",
+            Some("test-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND.as_u16());
+        assert_eq!(parse_json_body(&body)["error"]["code"], "job_not_found");
+
+        let (status, body) = send_json_request(
+            address,
+            "POST",
+            "/api/v1/agent/video/projects/missing-project/redo",
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND.as_u16());
+        assert_eq!(parse_json_body(&body)["error"]["code"], "job_not_found");
+
+        // 3. 创建工程并执行一次编辑（修改画幅规格）
+        let (status, created_resp) = send_json_request(
+            address,
+            "POST",
+            "/api/v1/video/projects",
+            Some("test-api-token"),
+            r#"{"name":"undo-redo-demo"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16());
+        let created_json = parse_json_body(&created_resp);
+        assert_eq!(created_json["status"], "succeeded");
+        let pid = created_json["data"]["id"].as_str().unwrap().to_owned();
+        let initial_width = created_json["data"]["canvas"]["width"].as_u64().unwrap();
+        let initial_height = created_json["data"]["canvas"]["height"].as_u64().unwrap();
+        let initial_fps = created_json["data"]["canvas"]["fps"].as_u64().unwrap();
+        assert_eq!(created_json["data"]["canUndo"], false);
+        assert_eq!(created_json["data"]["canRedo"], false);
+        assert_eq!(created_json["data"]["undoCount"], 0);
+        assert_eq!(created_json["data"]["redoCount"], 0);
+
+        let edit_body = serde_json::json!({
+            "operation": "set_canvas_spec",
+            "spec": { "width": 1080, "height": 1920, "fps": 60 }
+        })
+        .to_string();
+        let (status, edited_resp) = send_json_request(
+            address,
+            "POST",
+            &format!("/api/v1/video/projects/{pid}/edits"),
+            Some("test-api-token"),
+            &edit_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let edited_json = parse_json_body(&edited_resp);
+        assert_eq!(edited_json["data"]["canvas"]["width"], 1080);
+        assert_eq!(edited_json["data"]["canvas"]["height"], 1920);
+        assert_eq!(edited_json["data"]["canvas"]["fps"], 60);
+        assert_eq!(edited_json["data"]["canUndo"], true);
+        assert_eq!(edited_json["data"]["canRedo"], false);
+        assert_eq!(edited_json["data"]["undoCount"], 1);
+        assert_eq!(edited_json["data"]["redoCount"], 0);
+
+        // 4. 常规 Bearer 通道调用 undo -> 恢复初始画幅，redo 栈为 1
+        let (status, undo_resp) = send_json_request(
+            address,
+            "POST",
+            &format!("/api/v1/video/projects/{pid}/undo"),
+            Some("test-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let undo_json = parse_json_body(&undo_resp);
+        assert_eq!(undo_json["status"], "succeeded");
+        assert_eq!(undo_json["data"]["canvas"]["width"], initial_width);
+        assert_eq!(undo_json["data"]["canvas"]["height"], initial_height);
+        assert_eq!(undo_json["data"]["canvas"]["fps"], initial_fps);
+        assert_eq!(undo_json["data"]["canUndo"], false);
+        assert_eq!(undo_json["data"]["canRedo"], true);
+        assert_eq!(undo_json["data"]["undoCount"], 0);
+        assert_eq!(undo_json["data"]["redoCount"], 1);
+
+        // 5. Agent 通道调用 redo -> 恢复 1080x1920@60，undo 栈回 1
+        let (status, redo_resp) = send_json_request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/video/projects/{pid}/redo"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let redo_json = parse_json_body(&redo_resp);
+        assert_eq!(redo_json["status"], "succeeded");
+        assert_eq!(redo_json["data"]["canvas"]["width"], 1080);
+        assert_eq!(redo_json["data"]["canvas"]["height"], 1920);
+        assert_eq!(redo_json["data"]["canvas"]["fps"], 60);
+        assert_eq!(redo_json["data"]["canUndo"], true);
+        assert_eq!(redo_json["data"]["canRedo"], false);
+        assert_eq!(redo_json["data"]["undoCount"], 1);
+        assert_eq!(redo_json["data"]["redoCount"], 0);
+
+        // 6. 空栈 redo 返回 422 invalid_request
+        let (empty_redo_status, empty_redo_body) = send_json_request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/video/projects/{pid}/redo"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(empty_redo_status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+        assert_eq!(parse_json_body(&empty_redo_body)["error"]["code"], "invalid_request");
+
+        // 7. Agent 通道再 undo 一次，随后空栈再次 undo -> 返回 422 invalid_request
+        let (status, _) = send_json_request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/video/projects/{pid}/undo"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+
+        let (empty_undo_status, empty_undo_body) = send_json_request(
+            address,
+            "POST",
+            &format!("/api/v1/video/projects/{pid}/undo"),
+            Some("test-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(empty_undo_status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+        assert_eq!(parse_json_body(&empty_undo_body)["error"]["code"], "invalid_request");
+
+        server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

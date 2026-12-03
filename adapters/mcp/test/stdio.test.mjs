@@ -80,7 +80,13 @@ function fakeCore({ profiles = [] } = {}) {
     }
     if (url.pathname === '/api/v1/agent/video/projects/proj-1/edits' && req.method === 'POST') {
       const input = JSON.parse(body.toString())
-      return json(200, { data: { id: 'proj-1', applied: input.operation } })
+      return json(200, { data: { id: 'proj-1', applied: input.operation, input } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/undo' && req.method === 'POST') {
+      return json(200, { data: { id: 'proj-1', name: '样片工程', clips: [], canUndo: false, canRedo: true, undoCount: 0, redoCount: 1 } })
+    }
+    if (url.pathname === '/api/v1/agent/video/projects/proj-1/redo' && req.method === 'POST') {
+      return json(200, { data: { id: 'proj-1', name: '样片工程', clips: [], canUndo: true, canRedo: false, undoCount: 1, redoCount: 0 } })
     }
     if (url.pathname === '/api/v1/agent/video/projects/proj-1/export' && req.method === 'POST') {
       return json(202, { status: 'accepted', data: { jobId: EXPORT_JOB, state: 'queued', artifacts: [] } })
@@ -537,7 +543,7 @@ test('studio_prompt_compile compiles natural text with defaults and structured d
   } finally { core.server.close() }
 })
 
-test('tools.json schema aligns fps, name maxLength, wait default, and 10 templates', () => {
+test('tools.json schema aligns fps, name maxLength, wait default, 10 templates, and NLE undo/redo + edits', () => {
   const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
   assert.equal(byName.studio_video_project.inputSchema.properties.fps.minimum, 10)
   assert.equal(byName.studio_video_project.inputSchema.properties.fps.maximum, 60)
@@ -545,6 +551,77 @@ test('tools.json schema aligns fps, name maxLength, wait default, and 10 templat
   assert.match(byName.studio_job_status.inputSchema.properties.wait.description, /默认 false/)
   assert.match(byName.studio_render_html_animation.description, /10 套模板/)
   assert.match(byName.studio_render_html_animation.inputSchema.properties.action.description, /10 套/)
+
+  const videoActions = byName.studio_video_project.inputSchema.properties.action.enum
+  assert.ok(videoActions.includes('undo'), 'studio_video_project action enum must include undo')
+  assert.ok(videoActions.includes('redo'), 'studio_video_project action enum must include redo')
+  assert.match(byName.studio_video_project.inputSchema.properties.projectId.description, /undo/)
+  assert.match(byName.studio_video_project.inputSchema.properties.projectId.description, /redo/)
+  const videoDesc = byName.studio_video_project.description
+  const editDesc = byName.studio_video_project.inputSchema.properties.edit.description
+  assert.match(editDesc, /operation/)
+  for (const op of ['duplicate_clip', 'set_clip_mute', 'move_overlay', 'update_audio']) {
+    assert.ok(videoDesc.includes(op), `studio_video_project.description missing ${op}`)
+    assert.ok(editDesc.includes(op), `studio_video_project edit.description missing ${op}`)
+  }
+})
+
+test('studio_video_project supports undo/redo routes, new NLE edits, and blocks path traversal', async () => {
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+
+    const undoRes = await client.invoke('studio_video_project', { action: 'undo', projectId: 'proj-1' })
+    assert.equal(undoRes.isError, false, undoRes.content[0].text)
+    const undoData = JSON.parse(undoRes.content[0].text).data
+    assert.equal(undoData.id, 'proj-1')
+    assert.equal(undoData.canUndo, false)
+    assert.equal(undoData.canRedo, true)
+    assert.equal(undoData.undoCount, 0)
+    assert.equal(undoData.redoCount, 1)
+    assert.ok(
+      core.seen.some((r) => r.method === 'POST' && r.url === '/api/v1/agent/video/projects/proj-1/undo'),
+      'expected POST /api/v1/agent/video/projects/proj-1/undo',
+    )
+
+    const redoRes = await client.invoke('studio_video_project', { action: 'redo', projectId: 'proj-1' })
+    assert.equal(redoRes.isError, false, redoRes.content[0].text)
+    const redoData = JSON.parse(redoRes.content[0].text).data
+    assert.equal(redoData.id, 'proj-1')
+    assert.equal(redoData.canUndo, true)
+    assert.equal(redoData.canRedo, false)
+    assert.equal(redoData.undoCount, 1)
+    assert.equal(redoData.redoCount, 0)
+    assert.ok(
+      core.seen.some((r) => r.method === 'POST' && r.url === '/api/v1/agent/video/projects/proj-1/redo'),
+      'expected POST /api/v1/agent/video/projects/proj-1/redo',
+    )
+
+    for (const edit of [
+      { operation: 'duplicate_clip', clipId: 'clip-1' },
+      { operation: 'set_clip_mute', clipId: 'clip-1', muted: true },
+      { operation: 'move_overlay', overlayId: 'ov-1', startMs: 0, endMs: 2000 },
+      { operation: 'update_audio', audio: { id: 'aud-1', mediaId: 'm-1', name: 'bgm', startMs: 0, durationMs: 3000, volume: 0.8 } },
+    ]) {
+      const res = await client.invoke('studio_video_project', { action: 'edit', projectId: 'proj-1', edit })
+      assert.equal(res.isError, false, res.content[0].text)
+      const parsed = JSON.parse(res.content[0].text).data
+      assert.equal(parsed.applied, edit.operation)
+      assert.deepEqual(parsed.input, edit)
+    }
+
+    assert.ok(core.seen.every((r) => !r.headers.origin))
+
+    const seenBeforeInvalid = core.seen.length
+    for (const action of ['undo', 'redo']) {
+      for (const badProjectId of [undefined, '', '   ', '.', '..', '../secret', 'a/b', 'a\\b', 'proj..1', 'a?x=1', 'a#frag', 'p'.repeat(129)]) {
+        const res = await client.invoke('studio_video_project', { action, projectId: badProjectId })
+        assert.equal(res.isError, true, `expected ${action} to reject projectId=${JSON.stringify(badProjectId)}`)
+        assert.equal(JSON.parse(res.content[0].text).error.code, 'invalid_request')
+      }
+    }
+    assert.equal(core.seen.length, seenBeforeInvalid, 'invalid projectId must be rejected before issuing HTTP requests')
+  } finally { core.server.close() }
 })
 
 test('serializeToolPayload guarantees valid JSON under 60k chars for oversized templates, arrays, and flat objects', () => {

@@ -9,7 +9,7 @@ use image::GenericImageView;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
@@ -29,6 +29,7 @@ use uuid::Uuid;
 const MAX_CLIPS: usize = 256;
 const MAX_OVERLAYS: usize = 128;
 const MAX_AUDIO_CLIPS: usize = 32;
+const MAX_UNDO_STEPS: usize = 40;
 const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_DIMENSION: u32 = 3840;
 const OUTPUT_CAPTURE_LIMIT: usize = 1024 * 1024;
@@ -126,6 +127,14 @@ pub struct VideoProject {
     #[serde(default)]
     pub canvas: VideoCanvasSpec,
     pub updated_at: String,
+    #[serde(default, rename = "canUndo")]
+    pub can_undo: bool,
+    #[serde(default, rename = "canRedo")]
+    pub can_redo: bool,
+    #[serde(default, rename = "undoCount")]
+    pub undo_count: usize,
+    #[serde(default, rename = "redoCount")]
+    pub redo_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -143,6 +152,8 @@ pub struct VideoClip {
     pub speed: f32,
     #[serde(default = "default_one_f32")]
     pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
     #[serde(default)]
     pub effects: VideoEffect,
     #[serde(default)]
@@ -292,6 +303,26 @@ pub enum VideoEdit {
     SetCanvasSpec {
         spec: VideoCanvasSpec,
     },
+    DuplicateClip {
+        #[serde(alias = "clip_id")]
+        clip_id: String,
+    },
+    SetClipMute {
+        #[serde(alias = "clip_id")]
+        clip_id: String,
+        muted: bool,
+    },
+    MoveOverlay {
+        #[serde(alias = "overlay_id")]
+        overlay_id: String,
+        #[serde(alias = "start_ms")]
+        start_ms: u64,
+        #[serde(alias = "end_ms")]
+        end_ms: u64,
+    },
+    UpdateAudio {
+        audio: VideoAudioClip,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -429,6 +460,94 @@ impl PreviewStripCache {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ProjectSnapshot {
+    name: String,
+    zoom: f32,
+    clips: Vec<VideoClip>,
+    overlays: Vec<VideoTextOverlay>,
+    audio_clips: Vec<VideoAudioClip>,
+    canvas: VideoCanvasSpec,
+    updated_at: String,
+}
+
+impl ProjectSnapshot {
+    fn from_project(project: &VideoProject) -> Self {
+        Self {
+            name: project.name.clone(),
+            zoom: project.zoom,
+            clips: project.clips.clone(),
+            overlays: project.overlays.clone(),
+            audio_clips: project.audio_clips.clone(),
+            canvas: project.canvas.clone(),
+            updated_at: project.updated_at.clone(),
+        }
+    }
+
+    fn apply_to(&self, project: &mut VideoProject) {
+        project.name = self.name.clone();
+        project.zoom = self.zoom;
+        project.clips = self.clips.clone();
+        project.overlays = self.overlays.clone();
+        project.audio_clips = self.audio_clips.clone();
+        project.canvas = self.canvas.clone();
+        project.updated_at = self.updated_at.clone();
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProjectHistory {
+    undo_stack: VecDeque<ProjectSnapshot>,
+    redo_stack: VecDeque<ProjectSnapshot>,
+}
+
+impl ProjectHistory {
+    fn push_undo(&mut self, snapshot: ProjectSnapshot) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snapshot);
+        self.redo_stack.clear();
+    }
+
+    fn peek_undo(&self) -> Option<&ProjectSnapshot> {
+        self.undo_stack.back()
+    }
+
+    fn commit_undo(&mut self, current: ProjectSnapshot) {
+        if self.undo_stack.pop_back().is_some() {
+            if self.redo_stack.len() >= MAX_UNDO_STEPS {
+                self.redo_stack.pop_front();
+            }
+            self.redo_stack.push_back(current);
+        }
+    }
+
+    fn peek_redo(&self) -> Option<&ProjectSnapshot> {
+        self.redo_stack.back()
+    }
+
+    fn commit_redo(&mut self, current: ProjectSnapshot) {
+        if self.redo_stack.pop_back().is_some() {
+            if self.undo_stack.len() >= MAX_UNDO_STEPS {
+                self.undo_stack.pop_front();
+            }
+            self.undo_stack.push_back(current);
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.undo_stack.len(), self.redo_stack.len())
+    }
+}
+
+fn apply_history_counts(project: &mut VideoProject, undo_count: usize, redo_count: usize) {
+    project.can_undo = undo_count > 0;
+    project.can_redo = redo_count > 0;
+    project.undo_count = undo_count;
+    project.redo_count = redo_count;
+}
+
 pub struct VideoService {
     data_dir: PathBuf,
     media_dir: PathBuf,
@@ -438,6 +557,7 @@ pub struct VideoService {
     config: VideoConfig,
     hw_info: OnceLock<VideoHardwareInfo>,
     preview_strip_cache: Mutex<PreviewStripCache>,
+    history: Mutex<HashMap<String, ProjectHistory>>,
 }
 
 impl VideoService {
@@ -508,6 +628,7 @@ impl VideoService {
             config,
             hw_info: OnceLock::new(),
             preview_strip_cache: Mutex::new(PreviewStripCache::default()),
+            history: Mutex::new(HashMap::new()),
         })
     }
 
@@ -574,14 +695,26 @@ impl VideoService {
             ))
         })?;
         let raw = rows.collect::<Result<Vec<_>, _>>()?;
-        raw.into_iter()
+        let mut projects = raw
+            .into_iter()
             .map(|(id, name, json, updated)| decode_project(&id, &name, &json, &updated))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let history = self.history()?;
+        for project in &mut projects {
+            let (undo_count, redo_count) = history
+                .get(&project.id)
+                .map(ProjectHistory::counts)
+                .unwrap_or((0, 0));
+            apply_history_counts(project, undo_count, redo_count);
+        }
+        Ok(projects)
     }
 
     pub fn get_project(&self, project_id: &str) -> Result<VideoProject, VideoServiceError> {
         let db = self.db()?;
-        load_project(&db, project_id)
+        let mut project = load_project(&db, project_id)?;
+        self.attach_history_meta(&mut project)?;
+        Ok(project)
     }
 
     pub fn create_project(&self, name: &str) -> Result<VideoProject, VideoServiceError> {
@@ -603,7 +736,7 @@ impl VideoService {
             "INSERT INTO projects(id,title,project_json,updated_at) VALUES(?1,?2,?3,?4)",
             params![id, name, encoded, updated_at],
         )?;
-        Ok(VideoProject {
+        let mut project = VideoProject {
             id,
             name: name.to_owned(),
             zoom: 60.0,
@@ -612,7 +745,13 @@ impl VideoService {
             audio_clips: Vec::new(),
             canvas,
             updated_at,
-        })
+            can_undo: false,
+            can_redo: false,
+            undo_count: 0,
+            redo_count: 0,
+        };
+        self.attach_history_meta(&mut project)?;
+        Ok(project)
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<bool, VideoError> {
@@ -622,9 +761,10 @@ impl VideoService {
         let db = self.db()?;
         let changed = db.execute("DELETE FROM projects WHERE id=?1", [project_id])?;
         if changed > 0 {
-            if let Ok(mut cache) = self.preview_strip_cache.lock() {
-                cache.invalidate_project(project_id);
+            if let Ok(mut history) = self.history.lock() {
+                history.remove(project_id);
             }
+            self.invalidate_preview_cache(project_id);
         }
         Ok(changed > 0)
     }
@@ -732,12 +872,14 @@ impl VideoService {
         }
         let path = self.asset_path(&media)?;
         let _ = read_image_dimensions(&path)?;
-        let mut project = self.get_project(project_id)?;
+        let db = self.db()?;
+        let mut project = load_project(&db, project_id)?;
         if project.clips.len() >= MAX_CLIPS {
             return Err(VideoServiceError::InvalidRequest(
                 "project clip limit reached".into(),
             ));
         }
+        let before = ProjectSnapshot::from_project(&project);
         project.clips.push(VideoClip {
             id: Uuid::new_v4().to_string(),
             media_id: media.id,
@@ -748,11 +890,14 @@ impl VideoService {
             kind: "image".to_owned(),
             speed: 1.0,
             volume: 1.0,
+            muted: false,
             effects: VideoEffect::default(),
             transition_in: None,
             ken_burns,
         });
-        self.save_project(&mut project)?;
+        save_project(&db, &mut project)?;
+        self.record_undo_snapshot(&mut project, before)?;
+        self.invalidate_preview_cache(project_id);
         Ok(project)
     }
 
@@ -851,19 +996,18 @@ impl VideoService {
         }
         let path = self.asset_path(&media)?;
         let probe = self.probe_media(&path)?;
-        {
-            let db = self.db()?;
-            db.execute(
-                "UPDATE video_assets SET duration_ms=?2 WHERE id=?1",
-                params![media.id, probe.duration_ms as i64],
-            )?;
-        }
-        let mut project = self.get_project(project_id)?;
+        let db = self.db()?;
+        db.execute(
+            "UPDATE video_assets SET duration_ms=?2 WHERE id=?1",
+            params![media.id, probe.duration_ms as i64],
+        )?;
+        let mut project = load_project(&db, project_id)?;
         if project.clips.len() >= MAX_CLIPS {
             return Err(VideoServiceError::InvalidRequest(
                 "project clip limit reached".into(),
             ));
         }
+        let before = ProjectSnapshot::from_project(&project);
         project.clips.push(VideoClip {
             id: Uuid::new_v4().to_string(),
             media_id: media.id,
@@ -874,11 +1018,14 @@ impl VideoService {
             kind: "video".to_owned(),
             speed: 1.0,
             volume: 1.0,
+            muted: false,
             effects: VideoEffect::default(),
             transition_in: None,
             ken_burns: KenBurnsMotion::None,
         });
-        self.save_project(&mut project)?;
+        save_project(&db, &mut project)?;
+        self.record_undo_snapshot(&mut project, before)?;
+        self.invalidate_preview_cache(project_id);
         Ok(project)
     }
 
@@ -887,9 +1034,67 @@ impl VideoService {
         project_id: &str,
         edit: VideoEdit,
     ) -> Result<VideoProject, VideoServiceError> {
-        let mut project = self.get_project(project_id)?;
+        let db = self.db()?;
+        let mut project = load_project(&db, project_id)?;
+        let before = ProjectSnapshot::from_project(&project);
         apply_edit_to_project(&mut project, edit)?;
-        self.save_project(&mut project)?;
+        save_project(&db, &mut project)?;
+        self.record_undo_snapshot(&mut project, before)?;
+        self.invalidate_preview_cache(project_id);
+        Ok(project)
+    }
+
+    pub fn undo_project(&self, project_id: &str) -> Result<VideoProject, VideoServiceError> {
+        let db = self.db()?;
+        let mut project = load_project(&db, project_id)?;
+        let current = ProjectSnapshot::from_project(&project);
+        let target = {
+            let history = self.history()?;
+            history
+                .get(&project.id)
+                .and_then(ProjectHistory::peek_undo)
+                .cloned()
+        }
+        .ok_or_else(|| {
+            VideoServiceError::InvalidRequest("当前没有可撤回的编辑记录".into())
+        })?;
+        target.apply_to(&mut project);
+        save_project(&db, &mut project)?;
+        let (undo_count, redo_count) = {
+            let mut history = self.history()?;
+            let entry = history.entry(project.id.clone()).or_default();
+            entry.commit_undo(current);
+            entry.counts()
+        };
+        apply_history_counts(&mut project, undo_count, redo_count);
+        self.invalidate_preview_cache(project_id);
+        Ok(project)
+    }
+
+    pub fn redo_project(&self, project_id: &str) -> Result<VideoProject, VideoServiceError> {
+        let db = self.db()?;
+        let mut project = load_project(&db, project_id)?;
+        let current = ProjectSnapshot::from_project(&project);
+        let target = {
+            let history = self.history()?;
+            history
+                .get(&project.id)
+                .and_then(ProjectHistory::peek_redo)
+                .cloned()
+        }
+        .ok_or_else(|| {
+            VideoServiceError::InvalidRequest("当前没有可恢复的编辑记录".into())
+        })?;
+        target.apply_to(&mut project);
+        save_project(&db, &mut project)?;
+        let (undo_count, redo_count) = {
+            let mut history = self.history()?;
+            let entry = history.entry(project.id.clone()).or_default();
+            entry.commit_redo(current);
+            entry.counts()
+        };
+        apply_history_counts(&mut project, undo_count, redo_count);
+        self.invalidate_preview_cache(project_id);
         Ok(project)
     }
 
@@ -1630,6 +1835,39 @@ impl VideoService {
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>, VideoServiceError> {
         self.db.lock().map_err(|_| VideoServiceError::Lock)
+    }
+
+    fn history(&self) -> Result<MutexGuard<'_, HashMap<String, ProjectHistory>>, VideoServiceError> {
+        self.history.lock().map_err(|_| VideoServiceError::Lock)
+    }
+
+    fn attach_history_meta(&self, project: &mut VideoProject) -> Result<(), VideoServiceError> {
+        let history = self.history()?;
+        let (undo_count, redo_count) = history
+            .get(&project.id)
+            .map(ProjectHistory::counts)
+            .unwrap_or((0, 0));
+        apply_history_counts(project, undo_count, redo_count);
+        Ok(())
+    }
+
+    fn record_undo_snapshot(
+        &self,
+        project: &mut VideoProject,
+        before: ProjectSnapshot,
+    ) -> Result<(), VideoServiceError> {
+        let mut history = self.history()?;
+        let entry = history.entry(project.id.clone()).or_default();
+        entry.push_undo(before);
+        let (undo_count, redo_count) = entry.counts();
+        apply_history_counts(project, undo_count, redo_count);
+        Ok(())
+    }
+
+    fn invalidate_preview_cache(&self, project_id: &str) {
+        if let Ok(mut cache) = self.preview_strip_cache.lock() {
+            cache.invalidate_project(project_id);
+        }
     }
 
     fn save_project(&self, project: &mut VideoProject) -> Result<(), VideoServiceError> {
@@ -2403,6 +2641,10 @@ fn decode_project(
         audio_clips: document.audio_clips,
         canvas: document.canvas,
         updated_at: updated_at.to_owned(),
+        can_undo: false,
+        can_redo: false,
+        undo_count: 0,
+        redo_count: 0,
     };
     validate_project_state(&project)?;
     Ok(project)
@@ -2916,6 +3158,65 @@ fn apply_edit_to_project(
         VideoEdit::SetCanvasSpec { spec } => {
             validate_canvas_spec(&spec)?;
             project.canvas = spec;
+        }
+        VideoEdit::DuplicateClip { clip_id } => {
+            if project.clips.len() >= MAX_CLIPS {
+                return Err(VideoServiceError::InvalidRequest(
+                    "project clip limit reached".into(),
+                ));
+            }
+            let index = project
+                .clips
+                .iter()
+                .position(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            let mut cloned = project.clips[index].clone();
+            cloned.id = Uuid::new_v4().to_string();
+            project.clips.insert(index + 1, cloned);
+        }
+        VideoEdit::SetClipMute { clip_id, muted } => {
+            let clip = project
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            clip.muted = muted;
+        }
+        VideoEdit::MoveOverlay {
+            overlay_id,
+            start_ms,
+            end_ms,
+        } => {
+            if start_ms >= end_ms || end_ms > MAX_DURATION_MS {
+                return Err(VideoServiceError::InvalidRequest(
+                    "overlay start_ms must be less than end_ms".into(),
+                ));
+            }
+            let overlay = project
+                .overlays
+                .iter_mut()
+                .find(|item| item.id == overlay_id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            overlay.start_ms = start_ms;
+            overlay.end_ms = end_ms;
+        }
+        VideoEdit::UpdateAudio { mut audio } => {
+            let slot = project
+                .audio_clips
+                .iter_mut()
+                .find(|item| item.id == audio.id)
+                .ok_or(VideoServiceError::ProjectNotFound)?;
+            if audio.media_id.trim().is_empty() {
+                audio.media_id = slot.media_id.clone();
+                audio.source_duration_ms = slot.source_duration_ms;
+            } else if audio.source_duration_ms == 0 && audio.media_id == slot.media_id {
+                audio.source_duration_ms = slot.source_duration_ms;
+            }
+            if audio.name.trim().is_empty() {
+                audio.name = slot.name.clone();
+            }
+            validate_audio_clip(&audio)?;
+            *slot = audio;
         }
     }
     Ok(())
@@ -3437,7 +3738,7 @@ fn build_multitrack_filter_graph(
         v_chain.push(format!("format=yuv420p,settb=1/{fps}"));
         filters.push(format!("[{index}:v:0]{}[v{index}]", v_chain.join(",")));
 
-        if !clip.is_image() && probe.has_audio {
+        if !clip.is_image() && probe.has_audio && !clip.muted {
             let mut a_chain = vec![format!(
                 "atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS"
             )];
@@ -4007,6 +4308,7 @@ mod tests {
             kind: "video".into(),
             speed: 1.0,
             volume: 1.0,
+            muted: false,
             effects: VideoEffect::default(),
             transition_in: None,
             ken_burns: KenBurnsMotion::None,
@@ -4023,6 +4325,10 @@ mod tests {
             audio_clips: Vec::new(),
             canvas: VideoCanvasSpec::default(),
             updated_at: Utc::now().to_rfc3339(),
+            can_undo: false,
+            can_redo: false,
+            undo_count: 0,
+            redo_count: 0,
         }
     }
 
@@ -4922,6 +5228,693 @@ mod tests {
             ),
             "静音片段必须统一 fltp/stereo 且最短 0.040s：{graph}"
         );
+    }
+
+    #[test]
+    fn undo_and_redo_basic_round_trip_persists_and_updates_counts() {
+        let (service, dir) = test_service();
+        let src_png = dir.join("scene.png");
+        RgbaImage::from_pixel(160, 90, Rgba([40, 120, 220, 255]))
+            .save(&src_png)
+            .unwrap();
+        let asset = service.register_image_asset(&src_png, "scene").unwrap();
+
+        let created = service.create_project("Undo Demo").unwrap();
+        assert!(!created.can_undo);
+        assert!(!created.can_redo);
+        assert_eq!(created.undo_count, 0);
+        assert_eq!(created.redo_count, 0);
+
+        // Step 1: attach_image_clip
+        let p1 = service
+            .attach_image_clip(&created.id, &asset.media_id, 3000, KenBurnsMotion::ZoomIn)
+            .unwrap();
+        assert_eq!(p1.clips.len(), 1);
+        assert!(p1.can_undo);
+        assert!(!p1.can_redo);
+        assert_eq!(p1.undo_count, 1);
+        assert_eq!(p1.redo_count, 0);
+
+        // Step 2: zoom edit
+        let p2 = service
+            .edit_project(&created.id, VideoEdit::Zoom { scale: 120.0 })
+            .unwrap();
+        assert_eq!(p2.zoom, 120.0);
+        assert_eq!(p2.undo_count, 2);
+        assert_eq!(p2.redo_count, 0);
+
+        // Step 3: add overlay
+        let ov_id = Uuid::new_v4().to_string();
+        let p3 = service
+            .edit_project(
+                &created.id,
+                VideoEdit::AddOverlay {
+                    overlay: VideoTextOverlay {
+                        id: ov_id.clone(),
+                        text: "第一幕".into(),
+                        start_ms: 0,
+                        end_ms: 1500,
+                        x_ratio: 0.5,
+                        y_ratio: 0.84,
+                        font_size: 44,
+                        color: "#FFFFFF".into(),
+                        bg_color: None,
+                        style: "subtitle".into(),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(p3.overlays.len(), 1);
+        assert_eq!(p3.undo_count, 3);
+        assert_eq!(p3.redo_count, 0);
+
+        // get_project and list_projects reflect live history counts
+        let fetched = service.get_project(&created.id).unwrap();
+        assert!(fetched.can_undo);
+        assert!(!fetched.can_redo);
+        assert_eq!(fetched.undo_count, 3);
+        assert_eq!(fetched.redo_count, 0);
+        let listed = service.list_projects().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].undo_count, 3);
+        assert_eq!(listed[0].redo_count, 0);
+
+        // Undo 3 -> 2 (removes overlay)
+        let u1 = service.undo_project(&created.id).unwrap();
+        assert!(u1.overlays.is_empty());
+        assert_eq!(u1.zoom, 120.0);
+        assert_eq!(u1.clips.len(), 1);
+        assert!(u1.can_undo);
+        assert!(u1.can_redo);
+        assert_eq!(u1.undo_count, 2);
+        assert_eq!(u1.redo_count, 1);
+
+        // Undo 2 -> 1 (restores zoom 60.0)
+        let u2 = service.undo_project(&created.id).unwrap();
+        assert_eq!(u2.zoom, 60.0);
+        assert_eq!(u2.clips.len(), 1);
+        assert_eq!(u2.undo_count, 1);
+        assert_eq!(u2.redo_count, 2);
+
+        // Undo 1 -> 0 (removes attached clip)
+        let u3 = service.undo_project(&created.id).unwrap();
+        assert!(u3.clips.is_empty());
+        assert!(!u3.can_undo);
+        assert!(u3.can_redo);
+        assert_eq!(u3.undo_count, 0);
+        assert_eq!(u3.redo_count, 3);
+
+        // Persisted state matches undone state in DB
+        let persisted = service.get_project(&created.id).unwrap();
+        assert!(persisted.clips.is_empty());
+        assert_eq!(persisted.zoom, 60.0);
+
+        // Redo back to step 3
+        let r1 = service.redo_project(&created.id).unwrap();
+        assert_eq!(r1.clips.len(), 1);
+        assert_eq!(r1.undo_count, 1);
+        assert_eq!(r1.redo_count, 2);
+
+        let r2 = service.redo_project(&created.id).unwrap();
+        assert_eq!(r2.zoom, 120.0);
+        assert_eq!(r2.undo_count, 2);
+        assert_eq!(r2.redo_count, 1);
+
+        let r3 = service.redo_project(&created.id).unwrap();
+        assert_eq!(r3.overlays.len(), 1);
+        assert_eq!(r3.overlays[0].id, ov_id);
+        assert!(r3.can_undo);
+        assert!(!r3.can_redo);
+        assert_eq!(r3.undo_count, 3);
+        assert_eq!(r3.redo_count, 0);
+
+        // Deleting project clears its history bucket cleanly
+        assert!(service.delete_project(&created.id).unwrap());
+        assert!(!service.history().unwrap().contains_key(&created.id));
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undo_history_caps_at_40_steps_and_evicts_oldest() {
+        let (service, dir) = test_service();
+        let created = service.create_project("Cap 40").unwrap();
+
+        let mut latest = created.clone();
+        for step in 1..=45_u32 {
+            latest = service
+                .edit_project(
+                    &created.id,
+                    VideoEdit::Zoom {
+                        scale: 100.0 + step as f32,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(latest.zoom, 145.0);
+        assert!(latest.can_undo);
+        assert!(!latest.can_redo);
+        assert_eq!(latest.undo_count, MAX_UNDO_STEPS);
+        assert_eq!(latest.redo_count, 0);
+
+        let mut current = latest;
+        for idx in 1..=MAX_UNDO_STEPS {
+            current = service.undo_project(&created.id).unwrap();
+            assert_eq!(current.undo_count, MAX_UNDO_STEPS - idx);
+            assert_eq!(current.redo_count, idx);
+        }
+        // After 40 undos from step 45, state stops at step 5 (zoom=105.0); oldest 5 snapshots were evicted
+        assert_eq!(current.zoom, 105.0);
+        assert!(!current.can_undo);
+        assert!(current.can_redo);
+        assert_eq!(current.undo_count, 0);
+        assert_eq!(current.redo_count, MAX_UNDO_STEPS);
+
+        let err = service.undo_project(&created.id).unwrap_err();
+        assert!(
+            matches!(err, VideoServiceError::InvalidRequest(ref msg) if msg == "当前没有可撤回的编辑记录"),
+            "unexpected error: {err:?}"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_edit_after_undo_clears_redo_and_failed_edit_preserves_history() {
+        let (service, dir) = test_service();
+        let created = service.create_project("Branch Edit").unwrap();
+
+        for scale in [80.0, 100.0, 140.0] {
+            service
+                .edit_project(&created.id, VideoEdit::Zoom { scale })
+                .unwrap();
+        }
+        let u1 = service.undo_project(&created.id).unwrap();
+        assert_eq!(u1.zoom, 100.0);
+        let u2 = service.undo_project(&created.id).unwrap();
+        assert_eq!(u2.zoom, 80.0);
+        assert_eq!(u2.undo_count, 1);
+        assert_eq!(u2.redo_count, 2);
+
+        // Invalid edit must fail without mutating undo/redo stacks
+        assert!(
+            service
+                .edit_project(&created.id, VideoEdit::Zoom { scale: 999.0 })
+                .is_err()
+        );
+        let after_fail = service.get_project(&created.id).unwrap();
+        assert_eq!(after_fail.zoom, 80.0);
+        assert_eq!(after_fail.undo_count, 1);
+        assert_eq!(after_fail.redo_count, 2);
+
+        // Valid new edit pushes current state to undo and clears redo stack
+        let branched = service
+            .edit_project(&created.id, VideoEdit::Zoom { scale: 180.0 })
+            .unwrap();
+        assert_eq!(branched.zoom, 180.0);
+        assert!(branched.can_undo);
+        assert!(!branched.can_redo);
+        assert_eq!(branched.undo_count, 2);
+        assert_eq!(branched.redo_count, 0);
+
+        let redo_err = service.redo_project(&created.id).unwrap_err();
+        assert!(
+            matches!(redo_err, VideoServiceError::InvalidRequest(ref msg) if msg == "当前没有可恢复的编辑记录"),
+            "unexpected error: {redo_err:?}"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undo_and_redo_without_history_return_clear_errors_and_reset_after_reopen() {
+        let (service, dir) = test_service();
+        let created = service.create_project("Empty History").unwrap();
+
+        let undo_err = service.undo_project(&created.id).unwrap_err();
+        assert!(
+            matches!(undo_err, VideoServiceError::InvalidRequest(ref msg) if msg == "当前没有可撤回的编辑记录"),
+            "unexpected error: {undo_err:?}"
+        );
+        let redo_err = service.redo_project(&created.id).unwrap_err();
+        assert!(
+            matches!(redo_err, VideoServiceError::InvalidRequest(ref msg) if msg == "当前没有可恢复的编辑记录"),
+            "unexpected error: {redo_err:?}"
+        );
+        assert!(matches!(
+            service.undo_project(&Uuid::new_v4().to_string()),
+            Err(VideoServiceError::ProjectNotFound)
+        ));
+        assert!(matches!(
+            service.redo_project(&Uuid::new_v4().to_string()),
+            Err(VideoServiceError::ProjectNotFound)
+        ));
+
+        // Perform an edit, then reopen service to simulate restart: edits persist, history resets cleanly
+        let edited = service
+            .edit_project(&created.id, VideoEdit::Zoom { scale: 95.0 })
+            .unwrap();
+        assert_eq!(edited.undo_count, 1);
+        drop(service);
+
+        let reopened = VideoService::open_at(&dir, VideoConfig::default()).unwrap();
+        let loaded = reopened.get_project(&created.id).unwrap();
+        assert_eq!(loaded.zoom, 95.0);
+        assert!(!loaded.can_undo);
+        assert!(!loaded.can_redo);
+        assert_eq!(loaded.undo_count, 0);
+        assert_eq!(loaded.redo_count, 0);
+        assert!(reopened.undo_project(&created.id).is_err());
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_clip_inserts_clone_right_after_original_with_new_id() {
+        let mut project = synthetic_project();
+        project.clips[0].in_ms = 1000;
+        project.clips[0].out_ms = 5000;
+        project.clips[0].speed = 2.0;
+        project.clips[0].volume = 0.7;
+        project.clips[0].muted = true;
+        project.clips[0].effects.preset = VideoFilterPreset::Cinematic;
+        let tail = make_clip("tail.mp4", 3000);
+        let tail_id = tail.id.clone();
+        project.clips.push(tail);
+
+        let orig_id = project.clips[0].id.clone();
+        let before_total = compute_timeline_layout(&project.clips, project.canvas.fps).total_ms;
+        assert_eq!(before_total, 5000); // 4000/2 + 3000
+
+        // Verify both camelCase and snake_case JSON deserialization
+        let edit_camel: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "duplicate_clip",
+            "clipId": orig_id
+        }))
+        .unwrap();
+        let _edit_snake: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "duplicate_clip",
+            "clip_id": orig_id
+        }))
+        .unwrap();
+
+        apply_edit_to_project(&mut project, edit_camel).unwrap();
+        assert_eq!(project.clips.len(), 3);
+        assert_eq!(project.clips[0].id, orig_id);
+        assert_ne!(project.clips[1].id, orig_id);
+        assert!(Uuid::parse_str(&project.clips[1].id).is_ok());
+        assert_eq!(project.clips[2].id, tail_id);
+
+        // Clone preserves clip media and editing attributes
+        assert_eq!(project.clips[1].media_id, project.clips[0].media_id);
+        assert_eq!(project.clips[1].in_ms, 1000);
+        assert_eq!(project.clips[1].out_ms, 5000);
+        assert_eq!(project.clips[1].speed, 2.0);
+        assert!((project.clips[1].volume - 0.7).abs() < 1e-6);
+        assert!(project.clips[1].muted);
+        assert_eq!(project.clips[1].effects, project.clips[0].effects);
+
+        // Timeline duration reflects the duplicated clip
+        let after_total = compute_timeline_layout(&project.clips, project.canvas.fps).total_ms;
+        assert_eq!(after_total, 7000); // 2000 + 2000 + 3000
+
+        // Missing clip id returns ProjectNotFound
+        assert!(matches!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::DuplicateClip {
+                    clip_id: Uuid::new_v4().to_string(),
+                }
+            ),
+            Err(VideoServiceError::ProjectNotFound)
+        ));
+    }
+
+    #[test]
+    fn set_clip_mute_updates_clip_and_skips_source_audio_in_filter_graph() {
+        let mut project = synthetic_project();
+        let clip_id = project.clips[0].id.clone();
+        project.clips[0].volume = 0.65;
+        assert!(!project.clips[0].muted);
+
+        // Both camelCase and snake_case aliases deserialize cleanly
+        let mute_camel: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "set_clip_mute",
+            "clipId": clip_id,
+            "muted": true
+        }))
+        .unwrap();
+        apply_edit_to_project(&mut project, mute_camel).unwrap();
+        assert!(project.clips[0].muted);
+        assert!((project.clips[0].volume - 0.65).abs() < 1e-6);
+
+        let unmute_snake: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "set_clip_mute",
+            "clip_id": clip_id,
+            "muted": false
+        }))
+        .unwrap();
+        apply_edit_to_project(&mut project, unmute_snake).unwrap();
+        assert!(!project.clips[0].muted);
+
+        // Build multitrack filter graph mixing muted voiced clip + active voiced clip (with transition) + muted silent clip + BGM
+        let mut c1 = make_clip("muted_voiced.mp4", 4000);
+        c1.speed = 2.0; // eff_dur = 2.0s
+        c1.muted = true;
+
+        let mut c2 = make_clip("active_voiced.mp4", 3000);
+        c2.volume = 0.9;
+        c2.muted = false;
+        c2.transition_in = Some(VideoTransition {
+            kind: VideoTransitionKind::Dissolve,
+            duration_ms: 500,
+        });
+
+        let mut c3 = make_clip("muted_silent.mp4", 2000);
+        c3.muted = true;
+
+        let sources = vec![
+            (
+                c1,
+                PathBuf::from("c1.mp4"),
+                MediaProbe {
+                    duration_ms: 4000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: true,
+                },
+            ),
+            (
+                c2,
+                PathBuf::from("c2.mp4"),
+                MediaProbe {
+                    duration_ms: 3000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: true,
+                },
+            ),
+            (
+                c3,
+                PathBuf::from("c3.mp4"),
+                MediaProbe {
+                    duration_ms: 2000,
+                    width: 1280,
+                    height: 720,
+                    has_audio: false,
+                },
+            ),
+        ];
+        let audio_sources = vec![(
+            VideoAudioClip {
+                id: "bgm-1".into(),
+                media_id: Uuid::new_v4().to_string(),
+                name: "bgm.mp3".into(),
+                source_duration_ms: 15_000,
+                start_ms: 0,
+                in_ms: 0,
+                out_ms: 6000,
+                volume: 0.5,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+            },
+            PathBuf::from("bgm.mp3"),
+        )];
+
+        let graph =
+            build_multitrack_filter_graph(&sources, &[], &audio_sources, 1280, 720, 30, None);
+
+        // Clip 0 is muted: source audio [0:a:0] is skipped and replaced by duration-aligned anullsrc
+        assert!(
+            !graph.contains("[0:a:0]"),
+            "静音片段不应引用原始音轨 [0:a:0]：{graph}"
+        );
+        assert!(
+            graph.contains(
+                "anullsrc=channel_layout=stereo:sample_rate=48000:d=2.000,aformat=sample_fmts=fltp:channel_layouts=stereo[a0]"
+            ),
+            "静音片段应输出对齐有效时长的静音流 [a0]：{graph}"
+        );
+        // Clip 1 is unmuted: keeps source audio [1:a:0] and aligns acrossfade with [a0]
+        assert!(graph.contains("[1:a:0]atrim=start=0.000:end=3.000"));
+        assert!(graph.contains("[a0][a1]acrossfade=d=0.500:c1=tri:c2=tri[ax1]"));
+        // Clip 2 has no audio + muted: produces clean silent stream [a2] and concats with [ax1]
+        assert!(!graph.contains("[2:a:0]"));
+        assert!(graph.contains("d=2.000,aformat=sample_fmts=fltp:channel_layouts=stereo[a2]"));
+        assert!(graph.contains("[ax1][a2]concat=n=2:v=0:a=1[abase]"));
+        // BGM still mixes with [abase]
+        assert!(graph.contains("[abase][bgm0]amix=inputs=2:duration=first"));
+    }
+
+    #[test]
+    fn move_overlay_validates_timing_and_updates_range() {
+        let mut project = synthetic_project();
+        let ov_id = Uuid::new_v4().to_string();
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::AddOverlay {
+                overlay: VideoTextOverlay {
+                    id: ov_id.clone(),
+                    text: "字幕位置测试".into(),
+                    start_ms: 500,
+                    end_ms: 2500,
+                    x_ratio: 0.5,
+                    y_ratio: 0.84,
+                    font_size: 48,
+                    color: "#F4F2FF".into(),
+                    bg_color: None,
+                    style: "title".into(),
+                },
+            },
+        )
+        .unwrap();
+
+        let move_camel: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "move_overlay",
+            "overlayId": ov_id,
+            "startMs": 1200,
+            "endMs": 4200
+        }))
+        .unwrap();
+        apply_edit_to_project(&mut project, move_camel).unwrap();
+        assert_eq!(project.overlays[0].start_ms, 1200);
+        assert_eq!(project.overlays[0].end_ms, 4200);
+        assert_eq!(project.overlays[0].text, "字幕位置测试");
+        assert_eq!(project.overlays[0].style, "title");
+
+        let move_snake: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "move_overlay",
+            "overlay_id": ov_id,
+            "start_ms": 2000,
+            "end_ms": 5500
+        }))
+        .unwrap();
+        apply_edit_to_project(&mut project, move_snake).unwrap();
+        assert_eq!(project.overlays[0].start_ms, 2000);
+        assert_eq!(project.overlays[0].end_ms, 5500);
+
+        // Reject invalid ranges and missing overlay ids
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::MoveOverlay {
+                    overlay_id: ov_id.clone(),
+                    start_ms: 3000,
+                    end_ms: 3000,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::MoveOverlay {
+                    overlay_id: ov_id.clone(),
+                    start_ms: 4000,
+                    end_ms: 2000,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::MoveOverlay {
+                    overlay_id: ov_id,
+                    start_ms: 0,
+                    end_ms: MAX_DURATION_MS + 1,
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::MoveOverlay {
+                    overlay_id: "missing-overlay".into(),
+                    start_ms: 0,
+                    end_ms: 1000,
+                }
+            ),
+            Err(VideoServiceError::ProjectNotFound)
+        ));
+    }
+
+    #[test]
+    fn update_audio_updates_fields_inherits_empty_media_and_validates_bounds() {
+        let mut project = synthetic_project();
+        let audio_id = Uuid::new_v4().to_string();
+        let media_id = Uuid::new_v4().to_string();
+        apply_edit_to_project(
+            &mut project,
+            VideoEdit::AddAudio {
+                audio: VideoAudioClip {
+                    id: audio_id.clone(),
+                    media_id: media_id.clone(),
+                    name: "theme.mp3".into(),
+                    source_duration_ms: 30_000,
+                    start_ms: 0,
+                    in_ms: 0,
+                    out_ms: 12_000,
+                    volume: 0.8,
+                    fade_in_ms: 200,
+                    fade_out_ms: 300,
+                },
+            },
+        )
+        .unwrap();
+
+        // Update with empty mediaId/name and sourceDurationMs=0: inherits original immutable source metadata
+        let edit: VideoEdit = serde_json::from_value(serde_json::json!({
+            "operation": "update_audio",
+            "audio": {
+                "id": audio_id,
+                "mediaId": "",
+                "name": "",
+                "sourceDurationMs": 0,
+                "startMs": 1500,
+                "inMs": 1000,
+                "outMs": 9000,
+                "volume": 0.45,
+                "fadeInMs": 600,
+                "fadeOutMs": 900
+            }
+        }))
+        .unwrap();
+        apply_edit_to_project(&mut project, edit).unwrap();
+
+        let updated = &project.audio_clips[0];
+        assert_eq!(updated.id, audio_id);
+        assert_eq!(updated.media_id, media_id);
+        assert_eq!(updated.name, "theme.mp3");
+        assert_eq!(updated.source_duration_ms, 30_000);
+        assert_eq!(updated.start_ms, 1500);
+        assert_eq!(updated.in_ms, 1000);
+        assert_eq!(updated.out_ms, 9000);
+        assert!((updated.volume - 0.45).abs() < 1e-6);
+        assert_eq!(updated.fade_in_ms, 600);
+        assert_eq!(updated.fade_out_ms, 900);
+
+        // Reject out-of-range volume / timing / missing id without mutating existing clip
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::UpdateAudio {
+                    audio: VideoAudioClip {
+                        id: audio_id.clone(),
+                        media_id: String::new(),
+                        name: "theme.mp3".into(),
+                        source_duration_ms: 0,
+                        start_ms: 1500,
+                        in_ms: 1000,
+                        out_ms: 9000,
+                        volume: 3.5,
+                        fade_in_ms: 200,
+                        fade_out_ms: 200,
+                    },
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::UpdateAudio {
+                    audio: VideoAudioClip {
+                        id: audio_id.clone(),
+                        media_id: String::new(),
+                        name: "theme.mp3".into(),
+                        source_duration_ms: 0,
+                        start_ms: 1500,
+                        in_ms: 9000,
+                        out_ms: 5000,
+                        volume: 0.5,
+                        fade_in_ms: 0,
+                        fade_out_ms: 0,
+                    },
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            apply_edit_to_project(
+                &mut project,
+                VideoEdit::UpdateAudio {
+                    audio: VideoAudioClip {
+                        id: "missing-audio".into(),
+                        media_id: media_id.clone(),
+                        name: "missing.mp3".into(),
+                        source_duration_ms: 10_000,
+                        start_ms: 0,
+                        in_ms: 0,
+                        out_ms: 5000,
+                        volume: 1.0,
+                        fade_in_ms: 0,
+                        fade_out_ms: 0,
+                    },
+                }
+            ),
+            Err(VideoServiceError::ProjectNotFound)
+        ));
+        assert!((project.audio_clips[0].volume - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn video_project_and_clip_legacy_json_default_history_and_mute_flags() {
+        let project_id = Uuid::new_v4().to_string();
+        let clip_id = Uuid::new_v4().to_string();
+        let media_id = Uuid::new_v4().to_string();
+        let legacy_project: VideoProject = serde_json::from_value(serde_json::json!({
+            "id": project_id,
+            "name": "Legacy",
+            "zoom": 60.0,
+            "clips": [{
+                "id": clip_id,
+                "mediaId": media_id,
+                "name": "legacy.mp4",
+                "sourceDurationMs": 5000,
+                "inMs": 0,
+                "outMs": 5000
+            }],
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(!legacy_project.can_undo);
+        assert!(!legacy_project.can_redo);
+        assert_eq!(legacy_project.undo_count, 0);
+        assert_eq!(legacy_project.redo_count, 0);
+        assert!(!legacy_project.clips[0].muted);
+
+        let serialized = serde_json::to_value(&legacy_project).unwrap();
+        assert_eq!(serialized["canUndo"], false);
+        assert_eq!(serialized["canRedo"], false);
+        assert_eq!(serialized["undoCount"], 0);
+        assert_eq!(serialized["redoCount"], 0);
+        assert_eq!(serialized["clips"][0]["muted"], false);
     }
 
     #[test]

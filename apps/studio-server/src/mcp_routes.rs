@@ -114,6 +114,22 @@ fn parse_canvas_session(args: &Value) -> Result<String, ToolError> {
     Ok(session.to_owned())
 }
 
+fn parse_video_project_id(args: &Value) -> Result<String, ToolError> {
+    let raw = required(args, "projectId")?;
+    let invalid = raw.len() > 128
+        || raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || raw.bytes().any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#'));
+    if invalid {
+        return Err(ToolError::new(
+            "invalid_request",
+            "projectId 不合法：必须为 1-128 字符的标识符，且不能包含路径分隔符",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
 fn optional_u32_arg(args: &Value, key: &str) -> Result<Option<u32>, ToolError> {
     let Some(value) = args.get(key) else {
         return Ok(None);
@@ -627,6 +643,24 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<ToolOut
                         .map_err(map_video_service_tool_error)?;
                     Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
                 }
+                "undo" => {
+                    let pid = parse_video_project_id(args)?;
+                    let svc = video.video.clone();
+                    let project = tokio::task::spawn_blocking(move || svc.undo_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "撤销视频工程编辑任务异常结束"))?
+                        .map_err(map_video_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
+                "redo" => {
+                    let pid = parse_video_project_id(args)?;
+                    let svc = video.video.clone();
+                    let project = tokio::task::spawn_blocking(move || svc.redo_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "重做视频工程编辑任务异常结束"))?
+                        .map_err(map_video_service_tool_error)?;
+                    Ok(ToolOutput::data(serde_json::to_value(project).unwrap_or(Value::Null)))
+                }
                 "export" => {
                     let pid = required(args, "projectId")?;
                     let format = str_arg(args, "format").unwrap_or("mp4");
@@ -1080,5 +1114,43 @@ mod tests {
         assert!(parse_canvas_session(&json!({"session": "a/b"})).is_err());
         assert!(parse_canvas_session(&json!({"session": "has space"})).is_err());
         assert!(parse_canvas_session(&json!({"session": "a".repeat(129)})).is_err());
+    }
+
+    #[test]
+    fn video_project_tool_schema_and_project_id_guard_support_undo_redo_and_nle_ops() {
+        let tools = tool_definitions();
+        let video_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "studio_video_project")
+            .expect("studio_video_project must exist in shared tools.json");
+        let actions: Vec<&str> = video_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(actions.contains(&"undo"));
+        assert!(actions.contains(&"redo"));
+
+        let description = video_tool["description"].as_str().unwrap();
+        let edit_desc = video_tool["inputSchema"]["properties"]["edit"]["description"]
+            .as_str()
+            .unwrap();
+        for op in ["duplicate_clip", "set_clip_mute", "move_overlay", "update_audio"] {
+            assert!(description.contains(op), "tool description missing {op}");
+            assert!(edit_desc.contains(op), "edit description missing {op}");
+        }
+        assert!(edit_desc.contains("operation"));
+
+        assert_eq!(parse_video_project_id(&json!({"projectId": "proj-1"})).unwrap(), "proj-1");
+        for bad in ["", "   ", ".", "..", "../secret", "a/b", "a\\b", "a?b", "a#b", "a..b"] {
+            assert!(
+                parse_video_project_id(&json!({"projectId": bad})).is_err(),
+                "expected invalid projectId for {bad:?}"
+            );
+        }
+        assert!(parse_video_project_id(&json!({"projectId": "p".repeat(129)})).is_err());
     }
 }

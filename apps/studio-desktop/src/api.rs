@@ -414,6 +414,12 @@ pub enum ApiCall {
         project_id: String,
         edit: Value,
     },
+    VideoUndo {
+        project_id: String,
+    },
+    VideoRedo {
+        project_id: String,
+    },
     VideoFrame {
         project_id: String,
         at_ms: u64,
@@ -761,6 +767,18 @@ impl ApiClient {
                 Method::POST,
                 &format!("/api/v1/video/projects/{}/edits", path_segment(&project_id)),
                 Some(edit),
+                true,
+            ),
+            ApiCall::VideoUndo { project_id } => self.json(
+                Method::POST,
+                &format!("/api/v1/video/projects/{}/undo", path_segment(&project_id)),
+                Some(json!({})),
+                true,
+            ),
+            ApiCall::VideoRedo { project_id } => self.json(
+                Method::POST,
+                &format!("/api/v1/video/projects/{}/redo", path_segment(&project_id)),
+                Some(json!({})),
                 true,
             ),
             ApiCall::VideoFrame { project_id, at_ms } => self.fetch_video_frame(&project_id, at_ms),

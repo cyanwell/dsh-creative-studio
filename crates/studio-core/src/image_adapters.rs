@@ -145,6 +145,240 @@ pub fn builtin_capability(provider: Provider) -> ModelCapability {
     }
 }
 
+/// 判定模型能力是否为「未配置任何字段的空壳」。
+pub fn is_empty_capability(cap: &ModelCapability) -> bool {
+    cap.sizes.is_empty()
+        && cap.size_table.is_empty()
+        && cap.qualities.is_empty()
+        && cap.output_formats.is_empty()
+        && !cap.supports_custom_size
+        && !cap.gif_support
+        && !cap.edit_support
+        && cap.edit_format.is_none()
+        && cap.extra_body.is_none()
+}
+
+fn default_output_formats(gif_support: bool) -> Vec<String> {
+    if gif_support {
+        vec!["png".into(), "jpeg".into(), "webp".into(), "gif".into()]
+    } else {
+        vec!["png".into(), "jpeg".into(), "webp".into()]
+    }
+}
+
+fn rows_to_size_table(
+    rows: &crate::capability_tables::Rows,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    rows.iter()
+        .map(|(ratio, tiers)| {
+            (
+                (*ratio).to_owned(),
+                tiers
+                    .iter()
+                    .map(|(tier, size)| ((*tier).to_owned(), (*size).to_owned()))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn is_legacy_openai_image_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower == "dall-e-2"
+        || lower == "dall-e-3"
+        || lower.starts_with("dall-e-2-")
+        || lower.starts_with("dall-e-3-")
+}
+
+fn collect_sizes_with_pixels(
+    rows: &crate::capability_tables::Rows,
+    include_auto: bool,
+) -> Vec<String> {
+    let mut sizes = Vec::new();
+    if include_auto {
+        sizes.push("auto".to_owned());
+    }
+    for (ratio, _) in rows.iter() {
+        let ratio = (*ratio).to_owned();
+        if !sizes.contains(&ratio) {
+            sizes.push(ratio);
+        }
+    }
+    for (_, tiers) in rows.iter() {
+        for (_, pixels) in tiers.iter() {
+            let pixels = (*pixels).to_owned();
+            if !sizes.contains(&pixels) {
+                sizes.push(pixels);
+            }
+        }
+    }
+    sizes
+}
+
+fn recommended_google_size_table() -> BTreeMap<String, BTreeMap<String, String>> {
+    [
+        row("1:1", &[("1K", "1024x1024"), ("2K", "2048x2048"), ("4K", "4096x4096")]),
+        row("3:2", &[("1K", "1536x1024"), ("2K", "2304x1536"), ("4K", "4608x3072")]),
+        row("2:3", &[("1K", "1024x1536"), ("2K", "1536x2304"), ("4K", "3072x4608")]),
+        row("4:3", &[("1K", "1280x960"), ("2K", "2048x1536"), ("4K", "4096x3072")]),
+        row("3:4", &[("1K", "960x1280"), ("2K", "1536x2048"), ("4K", "3072x4096")]),
+        row("4:5", &[("1K", "1024x1280"), ("2K", "2048x2560"), ("4K", "3200x4000")]),
+        row("5:4", &[("1K", "1280x1024"), ("2K", "2560x2048"), ("4K", "4000x3200")]),
+        row("16:9", &[("1K", "1536x864"), ("2K", "2048x1152"), ("4K", "3840x2160")]),
+        row("9:16", &[("1K", "864x1536"), ("2K", "1152x2048"), ("4K", "2160x3840")]),
+        row("21:9", &[("1K", "1680x720"), ("2K", "2688x1152"), ("4K", "5376x2304")]),
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn recommended_xai_size_table() -> BTreeMap<String, BTreeMap<String, String>> {
+    [
+        row("1:1", &[("1k", "1024x1024"), ("2k", "2048x2048")]),
+        row("3:2", &[("1k", "1536x1024"), ("2k", "2304x1536")]),
+        row("2:3", &[("1k", "1024x1536"), ("2k", "1536x2304")]),
+        row("4:3", &[("1k", "1280x960"), ("2k", "2048x1536")]),
+        row("3:4", &[("1k", "960x1280"), ("2k", "1536x2048")]),
+        row("16:9", &[("1k", "1536x864"), ("2k", "2048x1152")]),
+        row("9:16", &[("1k", "864x1536"), ("2k", "1152x2048")]),
+        row("21:9", &[("1k", "1680x720"), ("2k", "2688x1152")]),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// 按 `(Provider, model)` 返回开箱即用且完全通过 `validate_size_tables` 校验的完整推荐能力表。
+pub fn recommended_capability(provider: Provider, model: &str) -> ModelCapability {
+    match provider {
+        Provider::OpenAi | Provider::OpenAiCompat => {
+            let legacy = is_legacy_openai_image_model(model);
+            let rows = if legacy {
+                crate::capability_tables::LEGACY_OPENAI_ROWS
+            } else {
+                crate::capability_tables::OPENAI_OFFICIAL_ROWS
+            };
+            let gif_support = !legacy;
+            // OpenAiCompat 面向各类第三方中转站，qualities 留空避免本地拦截上游支持的任意清晰度/质量档位。
+            let qualities = if provider == Provider::OpenAiCompat {
+                Vec::new()
+            } else if legacy {
+                vec!["standard".into(), "hd".into(), "auto".into()]
+            } else {
+                crate::capability_tables::official_quality_values(model)
+            };
+            ModelCapability {
+                sizes: collect_sizes_with_pixels(rows, true),
+                size_table: rows_to_size_table(rows),
+                supports_custom_size: !legacy,
+                qualities,
+                output_formats: default_output_formats(gif_support),
+                gif_support,
+                edit_support: true,
+                edit_format: None,
+                extra_body: None,
+            }
+        }
+        Provider::Google => {
+            let size_table = recommended_google_size_table();
+            let sizes = GOOGLE_RATIOS.iter().map(|ratio| (*ratio).to_owned()).collect();
+            ModelCapability {
+                sizes,
+                size_table,
+                supports_custom_size: false,
+                qualities: vec!["1K".into(), "2K".into(), "4K".into()],
+                output_formats: default_output_formats(false),
+                gif_support: false,
+                edit_support: true,
+                edit_format: None,
+                extra_body: None,
+            }
+        }
+        Provider::Seedream => {
+            let rows = crate::capability_tables::seedream_rows(model);
+            let size_table = rows_to_size_table(rows);
+            let mut sizes = vec!["auto".to_owned()];
+            for (ratio, _) in rows.iter() {
+                sizes.push((*ratio).to_owned());
+            }
+            ModelCapability {
+                sizes,
+                size_table,
+                supports_custom_size: false,
+                qualities: crate::capability_tables::quality_values(Provider::Seedream, model),
+                output_formats: default_output_formats(false),
+                gif_support: false,
+                edit_support: true,
+                edit_format: None,
+                extra_body: None,
+            }
+        }
+        Provider::DashScope => {
+            let size_table = builtin_size_table(Provider::DashScope);
+            let sizes: Vec<String> = size_table.keys().cloned().collect();
+            ModelCapability {
+                sizes,
+                size_table,
+                supports_custom_size: false,
+                qualities: vec!["512".into(), "1K".into(), "standard".into(), "2K".into()],
+                output_formats: default_output_formats(false),
+                gif_support: false,
+                edit_support: true,
+                edit_format: None,
+                extra_body: None,
+            }
+        }
+        Provider::Xai => {
+            let size_table = recommended_xai_size_table();
+            let sizes = crate::capability_tables::XAI_PICKER_RATIOS
+                .iter()
+                .map(|ratio| (*ratio).to_owned())
+                .collect();
+            ModelCapability {
+                sizes,
+                size_table,
+                supports_custom_size: false,
+                qualities: vec!["1k".into(), "2k".into()],
+                output_formats: default_output_formats(false),
+                gif_support: false,
+                edit_support: true,
+                edit_format: None,
+                extra_body: None,
+            }
+        }
+        Provider::Zhipu => {
+            let size_table = builtin_size_table(Provider::Zhipu);
+            let sizes = collect_sizes_with_pixels(crate::capability_tables::ZHIPU_ROWS, false);
+            ModelCapability {
+                sizes,
+                size_table,
+                supports_custom_size: false,
+                qualities: vec!["hd".into()],
+                output_formats: default_output_formats(false),
+                gif_support: false,
+                edit_support: false,
+                edit_format: None,
+                extra_body: None,
+            }
+        }
+    }
+}
+
+/// 将空壳能力升级为推荐能力；若已有用户显式配置，仅在缺失 `output_formats` 时补齐默认输出格式。
+pub fn merge_missing_capability(
+    existing: &ModelCapability,
+    provider: Provider,
+    model: &str,
+) -> ModelCapability {
+    if is_empty_capability(existing) {
+        return recommended_capability(provider, model);
+    }
+    let mut merged = existing.clone();
+    if merged.output_formats.is_empty() {
+        merged.output_formats = default_output_formats(merged.gif_support);
+    }
+    merged
+}
+
 /// 上游官方尺寸表（照 lib/index.js:9500-9561）。
 ///
 /// 内置一份的意义：profile 没配 sizeTable 时请求也能出去 ——
@@ -2218,5 +2452,110 @@ mod tests {
                 tiers.keys().collect::<Vec<_>>()
             );
         }
+    }
+
+    fn empty_shell_capability() -> ModelCapability {
+        ModelCapability {
+            sizes: Vec::new(),
+            size_table: BTreeMap::new(),
+            supports_custom_size: false,
+            qualities: Vec::new(),
+            output_formats: Vec::new(),
+            gif_support: false,
+            edit_support: false,
+            edit_format: None,
+            extra_body: None,
+        }
+    }
+
+    #[test]
+    fn is_empty_capability_distinguishes_blank_shells_from_configured_entries() {
+        let blank = empty_shell_capability();
+        assert!(is_empty_capability(&blank));
+
+        let mut with_edit = blank.clone();
+        with_edit.edit_support = true;
+        assert!(!is_empty_capability(&with_edit));
+
+        let mut with_size = blank.clone();
+        with_size.sizes.push("1024x1024".into());
+        assert!(!is_empty_capability(&with_size));
+
+        let mut with_extra = blank;
+        with_extra.extra_body = Some(json!({"watermark": false}));
+        assert!(!is_empty_capability(&with_extra));
+    }
+
+    #[test]
+    fn recommended_and_merged_capabilities_cover_all_seven_providers() {
+        let cases = [
+            (Provider::OpenAi, "gpt-image-2", true, true, true),
+            (Provider::OpenAi, "gpt-image-2.5-sunburst", true, true, true),
+            (Provider::OpenAi, "dall-e-3", true, false, false),
+            (Provider::OpenAiCompat, "gpt-image-2.6-sunburst", true, true, true),
+            (Provider::OpenAiCompat, "dall-e-2", true, false, false),
+            (Provider::Google, "gemini-3.1-flash-image", true, false, false),
+            (Provider::Seedream, "doubao-seedream-5-0-260128", true, false, false),
+            (Provider::Seedream, "doubao-seedream-5-0-pro-260128", true, false, false),
+            (Provider::DashScope, "qwen-image-3.0", true, false, false),
+            (Provider::Xai, "grok-imagine-image", true, false, false),
+            (Provider::Zhipu, "glm-image", false, false, false),
+        ];
+        for (provider, model, expect_edit, expect_gif, expect_custom) in cases {
+            let cap = recommended_capability(provider, model);
+            assert!(!is_empty_capability(&cap), "{provider:?}/{model} 不应为空壳");
+            assert_eq!(cap.edit_support, expect_edit, "{provider:?}/{model} edit_support 不符");
+            assert_eq!(cap.gif_support, expect_gif, "{provider:?}/{model} gif_support 不符");
+            assert_eq!(
+                cap.supports_custom_size, expect_custom,
+                "{provider:?}/{model} supports_custom_size 不符"
+            );
+            assert!(!cap.size_table.is_empty(), "{provider:?}/{model} 缺少 size_table");
+            assert!(
+                cap.output_formats.iter().any(|f| f == "png")
+                    && cap.output_formats.iter().any(|f| f == "jpeg")
+                    && cap.output_formats.iter().any(|f| f == "webp"),
+                "{provider:?}/{model} 缺少基础输出格式：{:?}",
+                cap.output_formats
+            );
+            if expect_gif {
+                assert!(
+                    cap.output_formats.iter().any(|f| f == "gif"),
+                    "{provider:?}/{model} 开启 GIF 时应包含 gif 输出格式"
+                );
+            }
+            if provider == Provider::OpenAiCompat {
+                assert!(
+                    cap.qualities.is_empty(),
+                    "OpenAiCompat 应留空 qualities 避免误杀中转站档位"
+                );
+            }
+            // 空壳合并应完整升级为推荐能力
+            assert_eq!(
+                merge_missing_capability(&empty_shell_capability(), provider, model),
+                cap
+            );
+        }
+
+        // 显式非空配置必须保留用户开关与自定义尺寸表，仅补齐空 output_formats
+        let explicit = ModelCapability {
+            sizes: vec!["1024x1024".into()],
+            size_table: BTreeMap::from([(
+                "1:1".into(),
+                BTreeMap::from([("1K".into(), "1024x1024".into())]),
+            )]),
+            supports_custom_size: false,
+            qualities: vec!["1K".into()],
+            output_formats: Vec::new(),
+            gif_support: false,
+            edit_support: false,
+            edit_format: None,
+            extra_body: None,
+        };
+        let merged = merge_missing_capability(&explicit, Provider::OpenAiCompat, "custom-model");
+        assert!(!merged.edit_support, "显式关闭的 edit_support 不应被改写");
+        assert_eq!(merged.size_table, explicit.size_table);
+        assert_eq!(merged.qualities, vec!["1K"]);
+        assert_eq!(merged.output_formats, vec!["png", "jpeg", "webp"]);
     }
 }
