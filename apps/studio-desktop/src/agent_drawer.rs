@@ -81,6 +81,8 @@ pub const DRAWER_FILTER_CATEGORIES: [(&str, &str); 6] = [
 pub struct AgentDrawerState {
     pub open: bool,
     pub paused: bool,
+    /// 宿主是否存在正在推进中的后台任务（由 StudioApp 每帧同步，用于按需启用呼吸脉动）。
+    pub has_active_tasks: bool,
     pub latest_seq: u64,
     pub unread_count: usize,
     pub entries: Vec<AgentActivityEntry>,
@@ -346,9 +348,10 @@ pub fn draw_agent_drawer_toggle_pill(ui: &mut egui::Ui, state: &mut AgentDrawerS
     }
     painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
 
-    // 实时脉冲指示点（监听中为碧月绿呼吸光晕，暂停时为琥珀静态点）
+    // 实时脉冲指示点（仅抽屉展开+有活跃任务+窗口聚焦时呼吸重绘；其余状态静息不强制每帧刷新）
     let dot_center = pos2(rect.left() + 16.0, rect.center().y);
-    paint_live_pulse_dot(ui, dot_center, !state.paused);
+    let pulsing = state.open && state.has_active_tasks && !state.paused;
+    paint_live_pulse_dot(ui, dot_center, !state.paused, pulsing);
 
     // 胶囊标题
     let text_x = dot_center.x + 11.0;
@@ -463,7 +466,8 @@ fn draw_drawer_header(
 ) {
     ui.horizontal(|ui| {
         let (dot_rect, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
-        paint_live_pulse_dot(ui, dot_rect.center(), !state.paused);
+        let pulsing = state.open && state.has_active_tasks && !state.paused;
+        paint_live_pulse_dot(ui, dot_rect.center(), !state.paused, pulsing);
 
         ui.label(
             RichText::new("Agent 共创实况舱")
@@ -793,26 +797,42 @@ fn draw_undo_guard_footer(ui: &mut egui::Ui) {
 
 // ─────────────────────────────── 精致视觉小原语 ───────────────────────────────
 
-/// 实时脉冲绿点（监听中缓慢柔和呼吸，暂停时显示静态琥珀点）。
-fn paint_live_pulse_dot(ui: &egui::Ui, center: egui::Pos2, active: bool) {
+/// 实时脉冲绿点（仅抽屉展开 + 有活跃后台任务 + 窗口聚焦时 80ms 脉动重绘；其余状态静息不强制每帧刷新）。
+fn paint_live_pulse_dot(ui: &egui::Ui, center: egui::Pos2, listening: bool, pulsing: bool) {
     let painter = ui.painter();
-    if active {
-        let t = ui.ctx().input(|i| i.time);
-        let wave = ((t * 2.4).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
-        let halo_r = 4.2 + wave * 3.4;
-        let halo_alpha = ((1.0 - wave * 0.65) * 95.0) as u8;
-        painter.circle_filled(
-            center,
-            halo_r,
-            Color32::from_rgba_unmultiplied(theme::OK.r(), theme::OK.g(), theme::OK.b(), halo_alpha),
-        );
-        painter.circle_filled(center, 3.6, theme::OK);
-        painter.circle_filled(
-            center + vec2(-0.8, -0.8),
-            1.2,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-        );
-        ui.ctx().request_repaint_after(Duration::from_millis(80));
+    if listening {
+        let focused = ui.ctx().input(|i| i.focused);
+        if pulsing && focused {
+            let t = ui.ctx().input(|i| i.time);
+            let wave = ((t * 2.4).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+            let halo_r = 4.2 + wave * 3.4;
+            let halo_alpha = ((1.0 - wave * 0.65) * 95.0) as u8;
+            painter.circle_filled(
+                center,
+                halo_r,
+                Color32::from_rgba_unmultiplied(theme::OK.r(), theme::OK.g(), theme::OK.b(), halo_alpha),
+            );
+            painter.circle_filled(center, 3.6, theme::OK);
+            painter.circle_filled(
+                center + vec2(-0.8, -0.8),
+                1.2,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+        } else {
+            // 静息监听态：静态柔和绿点，不触发后台 GPU/CPU 空转重绘
+            painter.circle_filled(
+                center,
+                5.2,
+                Color32::from_rgba_unmultiplied(theme::OK.r(), theme::OK.g(), theme::OK.b(), 44),
+            );
+            painter.circle_filled(center, 3.5, theme::OK);
+            painter.circle_filled(
+                center + vec2(-0.8, -0.8),
+                1.1,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+            );
+        }
     } else {
         painter.circle_filled(
             center,

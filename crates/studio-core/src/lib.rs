@@ -598,11 +598,18 @@ impl StudioCore {
                 Some(existing) => image_adapters::merge_missing_capability(existing, provider, model),
                 None => image_adapters::recommended_capability(provider, model),
             };
-            // 直接复用 capability_tables 的选项函数 —— 它已经把标签一起给了。
-            // ★ 关键是**同一份数据**：界面能选的必须就是发请求时查的那张表，
-            //   否则会出现「界面显示 2K、发出去报不支持」。这正是我们踩过的坑。
-            let ratio_options = crate::capability_tables::ratio_options(provider, model);
-            let quality_options = crate::capability_tables::quality_options(provider, model);
+            // 优先读取模型实际 capability.size_table / capability.qualities，
+            // 避免 OpenAiCompat 等渠道被 LEGACY_COMPAT_ROWS 硬编码截断为仅 3 档比例。
+            let ratio_options = crate::capability_tables::ratio_options_for_capability(
+                provider,
+                model,
+                &capability,
+            );
+            let quality_options = crate::capability_tables::quality_options_for_capability(
+                provider,
+                model,
+                &capability,
+            );
             // 默认值必须从各自的可选集合里取：
             // 默认比例不在选项里 → 前端会显示一个选不中的值；
             // 默认清晰度不在**该比例**的档位里 → 一发就报错（这条踩过）。
@@ -721,7 +728,13 @@ impl StudioCore {
                         credential_configured,
                         std::time::Instant::now(),
                     );
-                    (view.models, view.refresh)
+                    // OpenAiCompat 渠道只要已手动配置了模型，不再因内存发现缓存为空而永久停在 pending。
+                    let pending = if parsed == Provider::OpenAiCompat && !configured.is_empty() {
+                        false
+                    } else {
+                        view.refresh
+                    };
+                    (view.models, pending)
                 }
                 None => (configured, false),
             };
@@ -774,7 +787,12 @@ impl StudioCore {
                     credential_configured,
                     std::time::Instant::now(),
                 );
-                (view.models, view.refresh)
+                let pending = if parsed == Provider::OpenAiCompat && !configured.is_empty() {
+                    false
+                } else {
+                    view.refresh
+                };
+                (view.models, pending)
             }
             Err(_) => (configured, false),
         };
@@ -1802,28 +1820,18 @@ impl StudioCore {
         request: &ImageGenerateRequest,
         context: &ImageProviderContext,
     ) -> Result<GeneratedImage, ApiError> {
-        validate_model_size(&context.capability, &context.model, &request.size)?;
+        let is_gif = request.output_format == Some(OutputFormat::Gif);
+        validate_model_size_for_output(&context.capability, &context.model, &request.size, is_gif)?;
         if let Some(format) = request.output_format {
             validate_output_format(&context.capability, format)?;
         }
-        if let Some(quality) = request
+        let requested_quality = request
             .quality
             .as_deref()
-            .filter(|quality| !quality.trim().is_empty() && *quality != "__default__")
-        {
-            if !context.capability.qualities.is_empty()
-                && !context
-                    .capability
-                    .qualities
-                    .iter()
-                    .any(|value| value == quality)
-            {
-                return Err(ApiError {
-                    code: ApiErrorCode::UnsupportedCapability,
-                    message: "Selected quality is not allowed for this model".into(),
-                    retryable: false,
-                });
-            }
+            .map(str::trim)
+            .filter(|quality| !quality.is_empty() && *quality != "__default__");
+        if let Some(quality) = requested_quality {
+            validate_openai_quality(context.provider, &context.capability, quality)?;
         }
         let gif = studio_api::validate_gif_options(request, false)?;
         if gif.is_some() && !context.capability.gif_support {
@@ -1833,14 +1841,17 @@ impl StudioCore {
                 retryable: false,
             });
         }
+        let (wire_size, quality_consumed_as_tier) =
+            resolve_openai_wire_size(&context.capability, &request.size, requested_quality);
+        if is_gif {
+            crate::capability_tables::validate_gif_frame_size(&wire_size)?;
+        }
         let mut body =
-            json!({"model": context.model, "prompt": request.prompt, "size": request.size});
-        if let Some(quality) = request
-            .quality
-            .as_deref()
-            .filter(|quality| !quality.trim().is_empty() && *quality != "__default__")
-        {
-            body["quality"] = json!(quality);
+            json!({"model": context.model, "prompt": request.prompt, "size": wire_size});
+        if let Some(quality) = requested_quality {
+            if !quality_consumed_as_tier {
+                body["quality"] = json!(quality);
+            }
         }
         if let Some(gif) = gif {
             body["output_format"] = json!("gif");
@@ -1871,6 +1882,15 @@ impl StudioCore {
             gif.map(|options| options.frame_count),
         )
         .await
+    }
+
+    /// 供内部流水线（如 SoulRig 单图拆层云端盲区补全）执行的临时参考图编辑：
+    /// 完整复用渠道安全凭据与上游校验链路，直接返回内存图像字节，不写入 SQLite 图库、不污染用户工作区、不产生僵尸任务。
+    pub async fn run_ephemeral_image_edit(
+        &self,
+        request: &ImageEditRequest,
+    ) -> Result<(Vec<u8>, String, u32, u32), ApiError> {
+        self.edit_image_once(request).await
     }
 
     /// 编辑请求的分派入口，与 generate_image_once 对称。
@@ -1963,25 +1983,22 @@ impl StudioCore {
         if let Some(format) = metadata.output_format {
             validate_output_format(&context.capability, format)?;
         }
-        if let Some(quality) = metadata
+        let requested_quality = metadata
             .quality
             .as_deref()
-            .filter(|quality| !quality.trim().is_empty() && *quality != "__default__")
-        {
-            if !context.capability.qualities.is_empty()
-                && !context
-                    .capability
-                    .qualities
-                    .iter()
-                    .any(|value| value == quality)
-            {
-                return Err(ApiError {
-                    code: ApiErrorCode::UnsupportedCapability,
-                    message: "Selected quality is not allowed for this model".into(),
-                    retryable: false,
-                });
-            }
+            .map(str::trim)
+            .filter(|quality| !quality.is_empty() && *quality != "__default__");
+        if let Some(quality) = requested_quality {
+            validate_openai_quality(context.provider, &context.capability, quality)?;
         }
+        let resolved_size = metadata.size.as_deref().map(|size| {
+            resolve_openai_wire_size(&context.capability, size, requested_quality)
+        });
+        let wire_size = resolved_size.as_ref().map(|(size, _)| size.as_str());
+        let quality_consumed_as_tier = resolved_size
+            .as_ref()
+            .is_some_and(|(_, consumed)| *consumed);
+        let wire_quality = requested_quality.filter(|_| !quality_consumed_as_tier);
         let mut extras = json!({});
         merge_extra_body(
             &mut extras,
@@ -2013,7 +2030,7 @@ impl StudioCore {
                     "size": "auto",
                     "response_format": "url"
                 });
-                if let Some(quality) = metadata.quality.as_deref().filter(|quality| !quality.trim().is_empty() && *quality != "__default__") {
+                if let Some(quality) = wire_quality {
                     body["quality"] = json!(quality);
                 }
                 merge_extra_body(&mut body, Some(&extras), None)?;
@@ -2023,10 +2040,10 @@ impl StudioCore {
                 let mut form = reqwest::multipart::Form::new()
                     .text("model", context.model.clone())
                     .text("prompt", metadata.prompt.clone());
-                if let Some(size) = metadata.size.as_deref().filter(|size| !size.is_empty()) {
+                if let Some(size) = wire_size.filter(|size| !size.is_empty()) {
                     form = form.text("size", size.to_owned());
                 }
-                if let Some(quality) = metadata.quality.as_deref().filter(|quality| !quality.trim().is_empty() && *quality != "__default__") {
+                if let Some(quality) = wire_quality {
                     form = form.text("quality", quality.to_owned());
                 }
                 if let Some(extra) = extras.as_object() {
@@ -2054,10 +2071,10 @@ impl StudioCore {
                 let mut form = reqwest::multipart::Form::new()
                     .text("model", context.model.clone())
                     .text("prompt", metadata.prompt.clone());
-                if let Some(size) = &metadata.size {
-                    form = form.text("size", size.clone());
+                if let Some(size) = wire_size {
+                    form = form.text("size", size.to_owned());
                 }
-                if let Some(quality) = metadata.quality.as_deref().filter(|quality| !quality.trim().is_empty() && *quality != "__default__") {
+                if let Some(quality) = wire_quality {
                     form = form.text("quality", quality.to_owned());
                 }
                 if let Some(format) = metadata.output_format {
@@ -2430,16 +2447,157 @@ fn validate_model_size(
     model: &str,
     size: &str,
 ) -> Result<(), ApiError> {
-    validate_size(capability, size)?;
-    if model.to_ascii_lowercase().starts_with("gpt-image-2") {
-        if studio_api::parse_dimensions(size).is_err()
-            && capability.sizes.iter().any(|choice| choice == size)
+    validate_model_size_for_output(capability, model, size, false)
+}
+
+fn validate_model_size_for_output(
+    capability: &ModelCapability,
+    model: &str,
+    size: &str,
+    is_gif: bool,
+) -> Result<(), ApiError> {
+    let trimmed = size.trim();
+    if is_gif {
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(ApiError::invalid(
+                "size must be a non-empty provider size value of at most 64 characters",
+            ));
+        }
+        // GIF 请求允许传比例串（由 resolve_openai_wire_size 解析后再用 validate_gif_frame_size 校验）
+        // 以及任意合法 16 倍数单帧尺寸（如 512x512），不再走静态图 655_360 像素下限校验。
+        if looks_like_ratio(trimmed)
+            || capability
+                .size_table
+                .keys()
+                .any(|key| key.trim().eq_ignore_ascii_case(trimmed))
         {
             return Ok(());
         }
-        studio_api::validate_gpt_image_2_size(size)?;
+        return crate::capability_tables::validate_gif_frame_size(trimmed);
+    }
+
+    validate_size(capability, size)?;
+    if model.to_ascii_lowercase().starts_with("gpt-image-2") {
+        if studio_api::parse_dimensions(trimmed).is_err()
+            && (capability.sizes.iter().any(|choice| choice == trimmed)
+                || capability
+                    .size_table
+                    .keys()
+                    .any(|key| key.trim().eq_ignore_ascii_case(trimmed))
+                || looks_like_ratio(trimmed)
+                || looks_like_tier(trimmed))
+        {
+            return Ok(());
+        }
+        studio_api::validate_gpt_image_2_size(trimmed)?;
     }
     Ok(())
+}
+
+fn validate_openai_quality(
+    provider: Provider,
+    capability: &ModelCapability,
+    quality: &str,
+) -> Result<(), ApiError> {
+    if capability.qualities.is_empty() {
+        return Ok(());
+    }
+    if capability
+        .qualities
+        .iter()
+        .any(|value| value.eq_ignore_ascii_case(quality))
+    {
+        return Ok(());
+    }
+    // 清晰度档位（如 1K / 2K / 4K 或 size_table 中的键）用于解析比例像素，放行。
+    let is_table_tier = looks_like_tier(quality)
+        || capability.size_table.values().any(|tiers| {
+            tiers
+                .keys()
+                .any(|tier| tier.trim().eq_ignore_ascii_case(quality))
+        });
+    if is_table_tier {
+        return Ok(());
+    }
+    // OpenAiCompat 兼容中转站常传 standard / hd / ultra 等常见质量词，避免本地误杀。
+    if provider == Provider::OpenAiCompat
+        && matches!(
+            quality.to_ascii_lowercase().as_str(),
+            "auto" | "low" | "medium" | "high" | "ultra" | "xhigh" | "max" | "standard" | "hd"
+        )
+    {
+        return Ok(());
+    }
+    Err(ApiError {
+        code: ApiErrorCode::UnsupportedCapability,
+        message: "Selected quality is not allowed for this model".into(),
+        retryable: false,
+    })
+}
+
+/// 若 `requested_size` 是存在于 `capability.size_table` 中的比例串（如 `"16:9"` / `"1:1"` / `"3:4"`），
+/// 按请求指定档位或默认清晰度档位（优先 `2K`，其次 `1K`，其次表内最高档，平表取首项）
+/// 解析为精确像素 `"WIDTHxHEIGHT"` 再发给上游；同时返回 `requested_quality` 是否作为清晰度档位被消费。
+fn resolve_openai_wire_size(
+    capability: &ModelCapability,
+    requested_size: &str,
+    requested_quality: Option<&str>,
+) -> (String, bool) {
+    let trimmed = requested_size.trim();
+    if !looks_like_ratio(trimmed) && !trimmed.contains(':') {
+        return (trimmed.to_owned(), false);
+    }
+    let Some((ratio_key, tiers)) = capability
+        .size_table
+        .iter()
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case(trimmed))
+    else {
+        return (trimmed.to_owned(), false);
+    };
+
+    if let Some(quality) = requested_quality {
+        let is_pure_tier = studio_api::tier_rank(quality).is_some()
+            && !capability
+                .qualities
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(quality));
+        if let Some((_, size)) = tiers.iter().find(|(tier, size)| {
+            tier.trim().eq_ignore_ascii_case(quality) && !size.trim().is_empty()
+        }) {
+            let consumed = is_pure_tier
+                || (!capability.qualities.is_empty()
+                    && !capability
+                        .qualities
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(quality)));
+            return (size.trim().to_owned(), consumed);
+        }
+        if studio_api::tier_rank(quality).is_some() {
+            if let Some(size) = studio_api::size_for_in(&capability.size_table, ratio_key, quality) {
+                return (size, is_pure_tier);
+            }
+        }
+    }
+
+    for preferred in ["2K", "1K"] {
+        if let Some((_, size)) = tiers.iter().find(|(tier, size)| {
+            tier.trim().eq_ignore_ascii_case(preferred) && !size.trim().is_empty()
+        }) {
+            return (size.trim().to_owned(), false);
+        }
+    }
+    if let Some((_, size)) = tiers
+        .iter()
+        .filter(|(_, size)| !size.trim().is_empty())
+        .filter_map(|(tier, size)| studio_api::tier_rank(tier).map(|rank| (rank, size.trim())))
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+    {
+        return (size.to_owned(), false);
+    }
+    if let Some(size) = tiers.values().map(|s| s.trim()).find(|s| !s.is_empty()) {
+        return (size.to_owned(), false);
+    }
+    (trimmed.to_owned(), false)
 }
 
 /// 形如 "1:1" / "16:9" 的比例串。
@@ -2949,13 +3107,13 @@ fn validate_provider_image(
         retryable: false,
     })?;
     if mime == "image/gif" {
+        const MAX_GIF_FRAMES: usize = 256;
         let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes.as_slice()))
             .map_err(|_| ApiError {
             code: ApiErrorCode::UpstreamError,
             message: "Provider GIF could not be decoded".into(),
             retryable: false,
         })?;
-        let limit = expected_gif_frames.map(usize::from).unwrap_or(256);
         let mut actual = 0usize;
         for frame in decoder.into_frames() {
             frame.map_err(|_| ApiError {
@@ -2964,20 +3122,20 @@ fn validate_provider_image(
                 retryable: false,
             })?;
             actual += 1;
-            if actual > limit {
+            if actual > MAX_GIF_FRAMES {
                 return Err(ApiError {
                     code: ApiErrorCode::UpstreamError,
-                    message: "Provider GIF frame count exceeded the requested limit".into(),
+                    message: "Provider GIF frame count exceeded the maximum safe limit".into(),
                     retryable: false,
                 });
             }
         }
-        if actual < 2 || expected_gif_frames.is_some_and(|expected| actual != usize::from(expected))
-        {
+        // 只要上游确实产出了合法动态多帧 GIF（actual >= 2）即接受落盘，避免差 1 帧整张作废；
+        // 单帧伪静态 GIF（actual < 2）仍严格拒绝。
+        if actual < 2 {
             return Err(ApiError {
                 code: ApiErrorCode::UpstreamError,
-                message: "Provider GIF frame count did not match the requested multi-frame output"
-                    .into(),
+                message: "Provider GIF must contain at least 2 animation frames".into(),
                 retryable: false,
             });
         }
@@ -4232,7 +4390,8 @@ mod tests {
         assert!(header.contains("post /v1/images/generations http/1.1"));
         assert!(header.contains("authorization: bearer local-test-provider-key"));
         let body: Value = serde_json::from_slice(body_of(&raw_request)).unwrap();
-        assert_eq!(body["size"], "3:2");
+        // 比例串 "3:2" 命中 capability.size_table，在发给上游前自动解析为精确像素 "1536x1024"。
+        assert_eq!(body["size"], "1536x1024");
         assert_eq!(body["quality"], "high");
         assert_eq!(body["background"], "transparent");
         assert_eq!(body["seed"], 17);
@@ -5677,6 +5836,279 @@ mod tests {
             .unwrap();
         assert!(ctx.capability.edit_support);
 
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sunburst_p0_capabilities_describe_studio_and_discovery_pending_are_fixed() {
+        let dir = std::env::temp_dir().join(format!("studio-core-p0-1-3-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        crate::channel_model_discovery::forget_discovered_models();
+
+        // 模拟线上常见的半空壳：仅开启 editSupport/gifSupport，但 sizes/sizeTable/qualities/outputFormats 均空
+        let partial_shell = ModelCapability {
+            sizes: Vec::new(),
+            size_table: BTreeMap::new(),
+            supports_custom_size: false,
+            qualities: Vec::new(),
+            output_formats: Vec::new(),
+            gif_support: true,
+            edit_support: true,
+            edit_format: None,
+            extra_body: None,
+        };
+        let saved = core
+            .upsert_profile(
+                "sunburst-relay",
+                ProfileUpsertRequest {
+                    label: "Sunburst Relay".into(),
+                    provider: "openai-compat".into(),
+                    base_url: "https://relay.example.com/v1".into(),
+                    model: "gpt-image-2.6-sunburst".into(),
+                    text_model: None,
+                    models: BTreeMap::from([("gpt-image-2.6-sunburst".into(), partial_shell)]),
+                },
+            )
+            .unwrap();
+
+        // P0-3：已手动配置模型的 OpenAiCompat 渠道即使发现缓存为空也不应永久 pending
+        assert!(
+            !saved.model_discovery_pending,
+            "已配置模型的 OpenAiCompat 在 upsert_profile 不应返回 model_discovery_pending=true"
+        );
+        let cap = saved.models.get("gpt-image-2.6-sunburst").unwrap();
+        assert_eq!(cap.sizes.len(), 24);
+        assert_eq!(cap.size_table.len(), 7);
+        assert_eq!(cap.size_table["16:9"]["4K"], "3840x2160");
+        assert_eq!(cap.size_table["9:16"]["4K"], "2160x3840");
+        assert!(cap.supports_custom_size);
+        assert_eq!(cap.qualities, vec!["auto", "low", "medium", "high", "ultra"]);
+        assert_eq!(cap.output_formats, vec!["png", "jpeg", "webp", "gif"]);
+
+        // 写入凭据后再查 profiles() 与 describe_studio()，仍不永久 pending 且暴露完整 7 档比例与 ultra 质量
+        core.store_provider_credential("sunburst-relay", "synthetic-relay-key-123456")
+            .unwrap();
+        let listed = core.profiles().unwrap();
+        let summary = listed.iter().find(|p| p.id == "sunburst-relay").unwrap();
+        assert!(
+            !summary.model_discovery_pending,
+            "有凭据且已配置模型的 OpenAiCompat 在 profiles() 不应永久 pending"
+        );
+
+        let described = core.describe_studio().unwrap();
+        assert!(
+            !described.model_discovery_pending,
+            "describe_studio 不应因已手动配置的 OpenAiCompat 渠道卡死在 model_discovery_pending=true"
+        );
+        let row = described
+            .profiles
+            .iter()
+            .find(|p| p.model == "gpt-image-2.6-sunburst")
+            .unwrap();
+        let ratios: Vec<&str> = row.ratio_options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(
+            ratios.len(),
+            7,
+            "describe_studio 应暴露 capability.size_table 全部 7 档比例而非被截断为 3 档：{ratios:?}"
+        );
+        assert!(ratios.contains(&"16:9") && ratios.contains(&"9:16") && ratios.contains(&"3:4"));
+        let qualities: Vec<&str> = row.quality_options.iter().map(|o| o.value.as_str()).collect();
+        assert!(
+            qualities.contains(&"ultra"),
+            "describe_studio 应放行并展示 ultra 质量档位：{qualities:?}"
+        );
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gif_generation_accepts_512x512_resolves_ratio_pixels_and_allows_flexible_frame_count() {
+        // 3 个请求：
+        // 1) GIF 512x512，请求 8 帧但上游返回 7 帧（actual >= 2 放行）；
+        // 2) GIF 16:9 + 未指定档位（默认解析为 2K: 2048x1152），请求 4 帧但上游返回 5 帧（actual >= 2 放行）；
+        // 3) 静态图 16:9 + 4K 档位，解析为 3840x2160（且不误将 4K 发进 quality），以及 ultra 质量放行。
+        let (base_url, server) = spawn_provider_sequence(vec![
+            (200, response_image(&gif_bytes(7))),
+            (200, response_image(&gif_bytes(5))),
+            (200, response_image(&png_bytes())),
+            (200, response_image(&png_bytes())),
+        ]);
+        let dir = std::env::temp_dir().join(format!("studio-core-p0-2-gif-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        core.upsert_profile(
+            "sunburst-gif",
+            ProfileUpsertRequest {
+                label: "Sunburst GIF".into(),
+                provider: "openai-compat".into(),
+                base_url,
+                model: "gpt-image-2.6-sunburst".into(),
+                text_model: None,
+                models: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        // 1. GIF 512x512 不被静态图 655_360 像素下限错杀，且 7 帧 != 8 帧仍放行
+        let gif_512 = ImageGenerateRequest {
+            profile_id: "sunburst-gif".into(),
+            model: Some("gpt-image-2.6-sunburst".into()),
+            prompt: "bouncing pixel cat".into(),
+            size: "512x512".into(),
+            quality: Some("ultra".into()),
+            output_format: Some(OutputFormat::Gif),
+            frame_count: Some(8),
+            frame_duration_ms: Some(120),
+            extra_body: None,
+            request_id: Some(Uuid::new_v4()),
+            count: None,
+        };
+        let res1 = core
+            .generate_image_once(&gif_512)
+            .await
+            .expect("GIF 512x512 且实际 7 帧应成功");
+        assert_eq!(res1.1, "image/gif");
+
+        // 2. GIF 比例串 16:9 解析为 2048x1152，请求 4 帧返回 5 帧同样放行
+        let gif_ratio = ImageGenerateRequest {
+            size: "16:9".into(),
+            quality: None,
+            frame_count: Some(4),
+            request_id: Some(Uuid::new_v4()),
+            ..gif_512.clone()
+        };
+        let res2 = core
+            .generate_image_once(&gif_ratio)
+            .await
+            .expect("GIF 16:9 比例串且实际 5 帧应成功");
+        assert_eq!(res2.1, "image/gif");
+
+        // 3. 静态图 16:9 + 4K 解析为 3840x2160
+        let static_4k = ImageGenerateRequest {
+            profile_id: "sunburst-gif".into(),
+            model: Some("gpt-image-2.6-sunburst".into()),
+            prompt: "cinema landscape".into(),
+            size: "16:9".into(),
+            quality: Some("4K".into()),
+            output_format: Some(OutputFormat::Png),
+            frame_count: None,
+            frame_duration_ms: None,
+            extra_body: None,
+            request_id: Some(Uuid::new_v4()),
+            count: None,
+        };
+        core.generate_image_once(&static_4k)
+            .await
+            .expect("16:9 + 4K 应解析为 3840x2160 成功");
+
+        // 4. 静态图 3:4 + ultra 解析为 1536x2048 并透传 quality=ultra
+        let static_ultra = ImageGenerateRequest {
+            size: "3:4".into(),
+            quality: Some("ultra".into()),
+            request_id: Some(Uuid::new_v4()),
+            ..static_4k.clone()
+        };
+        core.generate_image_once(&static_ultra)
+            .await
+            .expect("3:4 + ultra 应解析为 1536x2048 并放行 ultra");
+
+        // 5. GIF 非 16 倍数单帧尺寸 513x512 仍被严格拒绝
+        let bad_gif_size = ImageGenerateRequest {
+            size: "513x512".into(),
+            request_id: Some(Uuid::new_v4()),
+            ..gif_512
+        };
+        assert!(
+            core.generate_image_once(&bad_gif_size).await.is_err(),
+            "非 16 倍数的 GIF 单帧尺寸必须被 validate_gif_frame_size 拒绝"
+        );
+
+        let raw_all = String::from_utf8_lossy(&server.join().unwrap()).into_owned();
+        assert!(raw_all.contains("\"size\":\"512x512\""), "请求 1 应发送 512x512：{raw_all}");
+        assert!(raw_all.contains("\"size\":\"2048x1152\""), "请求 2 应把 16:9 解析为 2048x1152：{raw_all}");
+        assert!(raw_all.contains("\"size\":\"3840x2160\""), "请求 3 应把 16:9+4K 解析为 3840x2160：{raw_all}");
+        assert!(raw_all.contains("\"size\":\"1536x2048\""), "请求 4 应把 3:4 解析为 1536x2048：{raw_all}");
+        assert!(raw_all.contains("\"quality\":\"ultra\""), "请求应放行并发送 ultra 质量：{raw_all}");
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_image_edit_returns_image_without_writing_jobs_or_gallery() {
+        let (base_url, server) = spawn_provider_sequence(vec![(200, response_image(&png_bytes()))]);
+        let dir = std::env::temp_dir().join(format!("studio-core-ephemeral-edit-{}", Uuid::new_v4()));
+        let workspace_dir = dir.join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let mut cfg = core.image_gen_config();
+        cfg.save_to_workspace = true;
+        cfg.workspace_root = Some(workspace_dir.to_string_lossy().into_owned());
+        core.save_image_gen_config(&cfg).unwrap();
+
+        core.upsert_profile(
+            "ephemeral-edit-profile",
+            ProfileUpsertRequest {
+                label: "Ephemeral Edit".into(),
+                provider: "openai-compat".into(),
+                base_url,
+                model: "gpt-image-2.6-sunburst".into(),
+                text_model: None,
+                models: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let edit_req = ImageEditRequest {
+            metadata: studio_api::ImageEditMetadata {
+                profile_id: "ephemeral-edit-profile".into(),
+                model: Some("gpt-image-2.6-sunburst".into()),
+                prompt: "clean forehead texture".into(),
+                size: None,
+                quality: None,
+                output_format: Some(OutputFormat::Png),
+                extra_body: None,
+                request_id: Some(Uuid::new_v4()),
+            },
+            images: vec![ImageInput {
+                filename: "source.png".into(),
+                media_type: "image/png".into(),
+                bytes: png_bytes(),
+            }],
+        };
+
+        let (bytes, media_type, width, height) = core
+            .run_ephemeral_image_edit(&edit_req)
+            .await
+            .expect("ephemeral image edit must succeed");
+        assert_eq!(media_type, "image/png");
+        assert!(width > 0 && height > 0);
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 零落库：SQLite jobs 表应无记录，图库为空，assets 与工作区无任何中间产物
+        let job_count: i64 = core
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(job_count, 0, "临时编辑严禁向 SQLite jobs 表写记录");
+        assert!(
+            core.gallery_recent(32, None).unwrap().items.is_empty(),
+            "临时编辑严禁污染作品图库"
+        );
+        assert!(
+            !dir.join("assets").exists(),
+            "临时编辑严禁在 assets 目录写入中间文件"
+        );
+        assert!(
+            std::fs::read_dir(&workspace_dir).unwrap().next().is_none(),
+            "临时编辑严禁污染用户工作区目录"
+        );
+
+        let _ = server.join().unwrap();
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

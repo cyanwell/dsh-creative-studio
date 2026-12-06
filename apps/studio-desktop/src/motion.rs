@@ -271,19 +271,19 @@ impl NavRailSpring {
             Color32::from_rgba_unmultiplied(168, 160, 250, halo_alpha),
         );
 
-        // 3. 主月光磨砂玻璃胶囊填充 + 贴合圆角的上亮下淡玻璃曲率光泽（0px 越出圆角）
+        // 3. 深邃月光琉璃选中胶囊填充 + 克制的上亮下淡曲率光泽（确保纯白/珍珠白文字对比度 ≥ 4.5:1）
         painter.rect_filled(
             capsule,
             radius,
-            Color32::from_rgba_unmultiplied(238, 234, 255, 52),
+            Color32::from_rgba_unmultiplied(64, 60, 138, 178),
         );
-        crate::theme::paint_top_light(painter, capsule, 12, 1.0);
+        crate::theme::paint_top_light(painter, capsule, 12, 0.30);
 
         // 4. 珠光细边 + 顶部 1px 玻璃厚度高光线
         painter.rect_stroke(
             capsule,
             radius,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 240, 255, 126)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(204, 196, 255, 134)),
             StrokeKind::Inside,
         );
         if capsule.width() > 26.0 {
@@ -292,7 +292,7 @@ impl NavRailSpring {
                     pos2(capsule.left() + 12.0, capsule.top() + 1.0),
                     pos2(capsule.right() - 12.0, capsule.top() + 1.0),
                 ],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 98)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 56)),
             );
         }
 

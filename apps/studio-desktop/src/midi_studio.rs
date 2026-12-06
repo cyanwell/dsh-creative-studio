@@ -2623,6 +2623,7 @@ fn draw_tracks_sidebar(
             return;
         };
 
+        let panel_top = ui.cursor().top();
         // 顶部栏：轨道计数 + 「+ 新增轨道」
         ui.horizontal(|ui| {
             ui.label(
@@ -2659,7 +2660,10 @@ fn draw_tracks_sidebar(
 
         ui.add_space(6.0);
 
-        let list_h = (panel_h - 86.0).max(160.0);
+        let header_used = (ui.cursor().top() - panel_top).max(32.0);
+        // 底部为两行「幽灵音符」说明文字预留充足高度，避免被面板底边腰斩
+        let footer_reserve = 46.0;
+        let list_h = (panel_h - 24.0 - header_used - footer_reserve).max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("midi_tracks_scroll")
             .max_height(list_h)
@@ -2816,29 +2820,41 @@ fn draw_tracks_sidebar(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
-                                    RichText::new("量")
+                                    RichText::new("音量")
                                         .size(10.0)
                                         .color(theme::FAINT),
-                                );
-                                ui.spacing_mut().slider_width = 66.0;
-                                let vol_resp = ui.add(
-                                    egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                                        .show_value(false),
-                                );
+                                )
+                                .on_hover_text("轨道输出音量（0% ~ 150%）");
+                                ui.spacing_mut().slider_width = 52.0;
+                                let vol_resp = ui
+                                    .add(
+                                        egui::Slider::new(&mut track.volume, 0.0..=1.5)
+                                            .show_value(false),
+                                    )
+                                    .on_hover_text(format!(
+                                        "轨道音量：{:.0}%",
+                                        track.volume * 100.0
+                                    ));
                                 if vol_resp.drag_stopped() {
                                     save_requested = true;
                                 }
 
                                 ui.label(
-                                    RichText::new("像")
+                                    RichText::new("声像")
                                         .size(10.0)
                                         .color(theme::FAINT),
-                                );
-                                ui.spacing_mut().slider_width = 56.0;
-                                let pan_resp = ui.add(
-                                    egui::Slider::new(&mut track.pan, -1.0..=1.0)
-                                        .show_value(false),
-                                );
+                                )
+                                .on_hover_text("左右声道声像平衡 Pan（双击滑块居中）");
+                                ui.spacing_mut().slider_width = 46.0;
+                                let pan_resp = ui
+                                    .add(
+                                        egui::Slider::new(&mut track.pan, -1.0..=1.0)
+                                            .show_value(false),
+                                    )
+                                    .on_hover_text(format!(
+                                        "声像平衡：{:+.2}（双击归中）",
+                                        track.pan
+                                    ));
                                 if pan_resp.drag_stopped() {
                                     save_requested = true;
                                 }
@@ -2891,10 +2907,13 @@ fn draw_tracks_sidebar(
         }
 
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("提示：其余轨道以半透明幽灵音符显示，便于配和声对位")
-                .size(10.5)
-                .color(theme::FAINT),
+        ui.add(
+            egui::Label::new(
+                RichText::new("提示：其余轨道以半透明幽灵音符显示，便于配和声对位")
+                    .size(10.5)
+                    .color(theme::FAINT),
+            )
+            .wrap(),
         );
     });
 

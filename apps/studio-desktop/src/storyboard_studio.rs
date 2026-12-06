@@ -808,47 +808,52 @@ fn draw_project_list_card(
                     .inner_margin(Margin::symmetric(10, 9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let title_resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&proj.title)
-                                            .size(theme::text::BODY)
-                                            .color(if is_selected {
-                                                theme::INK
-                                            } else {
-                                                theme::DIM
-                                            }),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                );
-                            if title_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if title_resp.clicked() {
-                                select_target = Some(proj.id.clone());
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let del_label = if is_confirming { "确认删除" } else { "删除" };
-                                    let del_color = if is_confirming {
-                                        theme::ERR
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let del_label = if is_confirming { "确认删除" } else { "删除" };
+                                let del_color = if is_confirming {
+                                    theme::ERR
+                                } else {
+                                    theme::FAINT
+                                };
+                                if subtle_text_button(ui, del_label, del_color).clicked() {
+                                    if is_confirming {
+                                        delete_target = Some(proj.id.clone());
                                     } else {
-                                        theme::FAINT
-                                    };
-                                    if subtle_text_button(ui, del_label, del_color).clicked() {
-                                        if is_confirming {
-                                            delete_target = Some(proj.id.clone());
-                                        } else {
-                                            arm_delete = Some(proj.id.clone());
-                                        }
+                                        arm_delete = Some(proj.id.clone());
                                     }
-                                },
-                            );
-                        });
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(ui.available_width().max(1.0));
+                                        let title_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(&proj.title)
+                                                        .size(theme::text::BODY)
+                                                        .color(if is_selected {
+                                                            theme::INK
+                                                        } else {
+                                                            theme::DIM
+                                                        }),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text(&proj.title);
+                                        if title_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if title_resp.clicked() {
+                                            select_target = Some(proj.id.clone());
+                                        }
+                                    },
+                                );
+                            },
+                        );
 
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {

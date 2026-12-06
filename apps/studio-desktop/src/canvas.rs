@@ -4017,13 +4017,22 @@ fn paint_node(
                 CornerRadius::same(2),
                 Color32::from_rgba_unmultiplied(166, 186, 255, (180.0 * opacity) as u8),
             );
-            let clipped = painter.with_clip_rect(screen_rect.intersect(painter.clip_rect()));
-            clipped.text(
-                screen_rect.min + vec2(10.0 * zoom, 12.0 * zoom),
-                egui::Align2::LEFT_TOP,
-                body,
+            let pad_x = 10.0 * zoom;
+            let pad_top = 12.0 * zoom;
+            let wrap_width = (screen_rect.width() - pad_x * 2.0).max(16.0);
+            let mut job = egui::text::LayoutJob::simple(
+                body.to_owned(),
                 FontId::proportional((13.0 * zoom).clamp(8.0, 28.0)),
                 Color32::from_rgba_unmultiplied(238, 240, 255, (238.0 * opacity) as u8),
+                wrap_width,
+            );
+            job.wrap.break_anywhere = true;
+            let galley = painter.layout_job(job);
+            let clipped = painter.with_clip_rect(screen_rect.intersect(painter.clip_rect()));
+            clipped.galley(
+                screen_rect.min + vec2(pad_x, pad_top),
+                galley,
+                Color32::WHITE,
             );
         }
     }

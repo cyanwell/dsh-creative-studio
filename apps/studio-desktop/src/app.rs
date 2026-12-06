@@ -49,13 +49,14 @@ enum Section {
     Storyboard,
     Video,
     Midi,
+    RigStudio,
     PromptWorkbench,
     ComfyUi,
     Profiles,
 }
 
 impl Section {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Home,
         Self::Gallery,
         Self::CloudImage,
@@ -63,6 +64,7 @@ impl Section {
         Self::Storyboard,
         Self::Video,
         Self::Midi,
+        Self::RigStudio,
         Self::PromptWorkbench,
         Self::ComfyUi,
         Self::Profiles,
@@ -78,6 +80,7 @@ impl Section {
             "storyboard" | "director" | "分镜" | "导演分镜" => Some(Self::Storyboard),
             "video" | "视频剪辑" | "视频工坊" => Some(Self::Video),
             "midi" | "music" | "audio" | "编曲" | "编曲工坊" => Some(Self::Midi),
+            "rig" | "rig-studio" | "live2d" | "soulrig" | "灵动工坊" => Some(Self::RigStudio),
             "prompt" | "prompt-workbench" | "提示词工坊" => Some(Self::PromptWorkbench),
             "comfyui" | "comfy" | "本地丹房" => Some(Self::ComfyUi),
             "profiles" | "channels" | "渠道设置" => Some(Self::Profiles),
@@ -94,6 +97,7 @@ impl Section {
             Self::Storyboard => "导演分镜",
             Self::Video => "视频工坊",
             Self::Midi => "编曲工坊",
+            Self::RigStudio => "灵动工坊",
             Self::PromptWorkbench => "提示词工坊",
             Self::ComfyUi => "本地丹房",
             Self::Profiles => "渠道设置",
@@ -109,9 +113,28 @@ impl Section {
             Self::Storyboard => "剧本智能拆镜、素材绑定与一键装配成片",
             Self::Video => "多轨剪辑、画中画、配音字幕、AI 视频与 HTML 动画",
             Self::Midi => "多轨 MIDI 钢琴卷帘、内置合成器与原创配乐直通视频",
+            Self::RigStudio => "纯 Rust Live2D 自动绑定、60fps OpenGL 舞台与热加载插件",
             Self::PromptWorkbench => "整理、解析并编译提示词",
             Self::ComfyUi => "检查本地引擎与模型状态",
             Self::Profiles => "渠道地址、模型能力与凭据",
+        }
+    }
+
+    /// 与 `theme::glyph` 及 `theme::ENTRY_TINTS`（0..=10）严格一一对应的图标索引，
+    /// 供左侧导航栏与首页 Quick Links 共用，彻底避免图标张冠李戴。
+    const fn icon_index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Gallery => 1,
+            Self::CloudImage => 2,
+            Self::Canvas => 3,
+            Self::Storyboard => 4,
+            Self::Video => 5,
+            Self::Midi => 6,
+            Self::PromptWorkbench => 7,
+            Self::ComfyUi => 8,
+            Self::Profiles => 9,
+            Self::RigStudio => 10,
         }
     }
 }
@@ -416,6 +439,8 @@ pub struct StudioApp {
     image_count: u8,
     /// 图库页：搜索词
     gallery_query: String,
+    /// 图库页：搜索防抖到期时刻（~220ms 静默后再发请求，避免逐字卡顿重读）
+    gallery_search_due: Option<Instant>,
     /// 图库页：媒体类型筛选（空=全部）
     gallery_media: String,
     /// 图库页：只看收藏
@@ -433,6 +458,8 @@ pub struct StudioApp {
     inspiration_cases: Vec<InspirationCase>,
     inspiration_categories: Vec<String>,
     inspiration_query: String,
+    /// 灵感库：搜索防抖到期时刻（~220ms 静默后再发请求，避免逐字重读 1.2MB JSON）
+    inspiration_search_due: Option<Instant>,
     inspiration_category: Option<String>,
     inspiration_loaded: bool,
     /// 预览图的缩放与平移。
@@ -584,6 +611,8 @@ pub struct StudioApp {
     /// Wave 4：可折叠右侧「Agent 共创实况舱」抽屉状态与轮询节拍
     agent_drawer: crate::agent_drawer::AgentDrawerState,
     agent_activity_last_poll: Instant,
+    /// 第 11 工作台：灵动工坊（SoulRig Studio）实时 OpenGL 舞台与热加载插件状态
+    rig_studio: crate::rig_studio::RigStudioState,
 }
 
 impl StudioApp {
@@ -632,6 +661,8 @@ impl StudioApp {
             .and_then(|slug| Section::from_slug(&slug))
             .unwrap_or(Section::Home);
         let preview_credentials: Arc<dyn CredentialProvider> = credentials.clone();
+        let rig_credentials: Arc<dyn CredentialProvider> = credentials.clone();
+        let has_gl = cc.gl.is_some();
         let mut app = Self {
             // 允许从环境变量指定打开的页：`CREATIVE_STUDIO_SECTION=profiles`。
             // 写错了就当没写，回首页 —— 一个错的环境变量不该让程序起不来。
@@ -734,6 +765,7 @@ impl StudioApp {
             gallery_preview_requested: HashSet::new(),
             gallery_retry: Vec::new(),
             gallery_query: String::new(),
+            gallery_search_due: None,
             gallery_media: String::new(),
             gallery_favorite_only: false,
         gallery_model_filter: None,
@@ -741,6 +773,7 @@ impl StudioApp {
         inspiration_cases: Vec::new(),
         inspiration_categories: Vec::new(),
         inspiration_query: String::new(),
+        inspiration_search_due: None,
         inspiration_category: None,
         inspiration_loaded: false,
         preview_zoom: 1.0,
@@ -869,6 +902,7 @@ impl StudioApp {
                 d
             },
             agent_activity_last_poll: Instant::now() - std::time::Duration::from_secs(10),
+            rig_studio: crate::rig_studio::RigStudioState::new(has_gl, rig_credentials),
         };
         if let Ok(tpl) = std::env::var("CREATIVE_STUDIO_CANVAS_TEMPLATE") {
             let template = match tpl.trim().to_ascii_lowercase().as_str() {
@@ -888,6 +922,9 @@ impl StudioApp {
         app.queue(Section::Video, "video_presets", ApiCall::VideoPresets);
         app.queue(Section::Midi, "midi_templates", ApiCall::MidiTemplates);
         app.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
+        if app.selected == Section::RigStudio {
+            app.rig_studio.on_enter(&app.api_origin);
+        }
         app
     }
 
@@ -973,6 +1010,7 @@ impl StudioApp {
         let entering_storyboard = section == Section::Storyboard && self.selected != Section::Storyboard;
         let entering_video = section == Section::Video && self.selected != Section::Video;
         let entering_midi = section == Section::Midi && self.selected != Section::Midi;
+        let entering_rig = section == Section::RigStudio && self.selected != Section::RigStudio;
         let entering_canvas = section == Section::Canvas && self.selected != Section::Canvas;
         self.selected = section;
         if entering_gallery && !self.gallery_loading {
@@ -995,6 +1033,9 @@ impl StudioApp {
             self.queue(Section::Midi, "midi_templates", ApiCall::MidiTemplates);
             self.queue(Section::Midi, "midi_projects", ApiCall::MidiProjects);
             self.queue(Section::Video, "video_projects", ApiCall::VideoProjects);
+        }
+        if entering_rig {
+            self.rig_studio.on_enter(&self.api_origin);
         }
         if entering_canvas {
             self.canvas_force_pull = false;
@@ -2860,8 +2901,9 @@ impl StudioApp {
                             Color32::from_rgba_unmultiplied(238, 234, 255, alpha),
                         );
                     }
+                    let icon_idx = section.icon_index();
                     let tint = if selected {
-                        theme::ENTRY_TINTS[index.min(5)]
+                        theme::ENTRY_TINTS[icon_idx.min(theme::ENTRY_TINTS.len() - 1)]
                     } else if hov > 0.05 {
                         Color32::from_rgba_unmultiplied(216, 212, 246, (170.0 + 70.0 * hov) as u8)
                     } else {
@@ -2870,7 +2912,7 @@ impl StudioApp {
                     theme::glyph(
                         painter,
                         egui::pos2(rect.left() + 18.0, rect.center().y),
-                        index as u8,
+                        icon_idx as u8,
                         tint,
                     );
                     painter.text(
@@ -2962,36 +3004,53 @@ impl StudioApp {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
             .show(ctx, |ui| {
                 let content_rect = ui.max_rect();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.selected != Section::Home {
+                if self.selected == Section::RigStudio {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(self.selected.title()).size(theme::text::DISPLAY).color(TEXT));
-                                        let (star, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
-                                        theme::sparkle(ui.painter(), star.center() + Vec2::new(0.0, 2.0), 7.0, theme::LAVENDER);
-                                    });
-                                    ui.add_space(2.0);
-                                    ui.label(RichText::new(self.selected.subtitle()).size(theme::text::CAPTION).color(FAINT));
-                                });
+                                ui.label(RichText::new(self.selected.title()).size(theme::text::DISPLAY).color(TEXT));
+                                let (star, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
+                                theme::sparkle(ui.painter(), star.center() + Vec2::new(0.0, 2.0), 7.0, theme::LAVENDER);
                             });
-                            ui.add_space(theme::space::M);
-                        }
-                        match self.selected {
-                            Section::Home => self.draw_home(ui),
-                            Section::Gallery => self.draw_gallery(ui),
-                            Section::CloudImage => self.draw_cloud_image(ui),
-                            Section::Canvas => self.draw_design_board_page(ui),
-                            Section::Storyboard => self.draw_storyboard(ui),
-                            Section::Video => self.draw_video(ui),
-                            Section::Midi => self.draw_midi(ui),
-                            Section::PromptWorkbench => self.draw_prompt_workbench(ui),
-                            Section::ComfyUi => self.draw_comfy(ui),
-                            Section::Profiles => self.draw_profiles(ui),
-                        }
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(self.selected.subtitle()).size(theme::text::CAPTION).color(FAINT));
+                        });
                     });
+                    ui.add_space(theme::space::M);
+                    self.draw_rig_studio(ui);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.selected != Section::Home {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(self.selected.title()).size(theme::text::DISPLAY).color(TEXT));
+                                            let (star, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
+                                            theme::sparkle(ui.painter(), star.center() + Vec2::new(0.0, 2.0), 7.0, theme::LAVENDER);
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.label(RichText::new(self.selected.subtitle()).size(theme::text::CAPTION).color(FAINT));
+                                    });
+                                });
+                                ui.add_space(theme::space::M);
+                            }
+                            match self.selected {
+                                Section::Home => self.draw_home(ui),
+                                Section::Gallery => self.draw_gallery(ui),
+                                Section::CloudImage => self.draw_cloud_image(ui),
+                                Section::Canvas => self.draw_design_board_page(ui),
+                                Section::Storyboard => self.draw_storyboard(ui),
+                                Section::Video => self.draw_video(ui),
+                                Section::Midi => self.draw_midi(ui),
+                                Section::RigStudio => {}
+                                Section::PromptWorkbench => self.draw_prompt_workbench(ui),
+                                Section::ComfyUi => self.draw_comfy(ui),
+                                Section::Profiles => self.draw_profiles(ui),
+                            }
+                        });
+                }
                 // 若内容区内部交互当帧触发了切页，立刻起幕避免下一帧硬闪
                 if self.last_rendered_section != self.selected {
                     self.page_transition.trigger(now);
@@ -3302,15 +3361,21 @@ impl StudioApp {
                                     ui.label(RichText::new(format!("{} · {model_name}", active.provider)).size(theme::text::MICRO).color(theme::DIM));
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                         let cred_ok = active.credential_configured == Some(true);
-                                        let cred_label = if cred_ok { "密钥已就绪" } else { "缺密钥" };
-                                        let _ = theme::pill_button(ui, cred_label, cred_ok, Vec2::new(80.0, 26.0));
+                                        let cred_label = if cred_ok { "密钥已就绪" } else { "缺密钥 · 去配置" };
+                                        let cred_tone = if cred_ok { theme::OK } else { theme::WARN };
+                                        let cred_resp = draw_home_status_badge(ui, cred_label, cred_tone, true)
+                                            .on_hover_text("点击前往「渠道设置」管理凭据与模型能力");
+                                        if cred_resp.clicked() {
+                                            nav_target = Some(Section::Profiles);
+                                        }
                                         let caps = active.models.get(model_name);
                                         if caps.is_some_and(|c| c.edit_support) {
-                                            let _ = theme::pill_button(ui, "支持编辑", false, Vec2::new(72.0, 26.0));
+                                            let _ = draw_home_status_badge(ui, "支持编辑", theme::ACCENT, false);
                                         }
                                         if caps.is_some_and(|c| c.gif_support) {
-                                            let _ = theme::pill_button(ui, "支持 GIF", false, Vec2::new(68.0, 26.0));
+                                            let _ = draw_home_status_badge(ui, "支持 GIF", theme::LAVENDER, false);
                                         }
                                     });
                                 } else {
@@ -3374,24 +3439,47 @@ impl StudioApp {
                     theme::sparkle(ui.painter(), sr.center(), 4.5, Color32::WHITE);
                 });
                 ui.add_space(theme::space::S);
-                const ENTRIES: [(Section, &str, &str); 6] = [
+                const ENTRIES: [(Section, &str, &str); 8] = [
                     (Section::CloudImage, "云端生图", "生图与对比"),
                     (Section::Gallery, "作品图库", "3D星环展厅"),
                     (Section::Canvas, "设计画板", "可画与分镜"),
                     (Section::Video, "视频工坊", "剪辑与动画"),
+                    (Section::Midi, "编曲工坊", "钢琴卷帘合成"),
+                    (Section::RigStudio, "灵动工坊", "Live2D与物理"),
                     (Section::PromptWorkbench, "提示词工坊", "灵感与编译"),
                     (Section::Profiles, "渠道设置", "渠道与凭据"),
                 ];
-                let gap = 8.0;
-                let item_w = ((right_w - gap * 5.0) / 6.0).floor().max(98.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (index, (section, title, subtitle)) in ENTRIES.iter().enumerate() {
-                        if theme::entry_card_sized(ui, index, Vec2::new(item_w, 94.0), title, subtitle).clicked() {
-                            nav_target = Some(*section);
-                        }
+                let gap = 8.0_f32;
+                let cols: usize = if right_w >= 540.0 {
+                    4
+                } else {
+                    2
+                };
+                let item_w = ((right_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                    .floor()
+                    .max(96.0);
+                let card_h = if cols == 4 { 74.0 } else { 82.0 };
+                for (row_idx, row) in ENTRIES.chunks(cols).enumerate() {
+                    if row_idx > 0 {
+                        ui.add_space(gap);
                     }
-                });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (section, title, subtitle) in row {
+                            if theme::entry_card_sized(
+                                ui,
+                                section.icon_index(),
+                                Vec2::new(item_w, card_h),
+                                title,
+                                subtitle,
+                            )
+                            .clicked()
+                            {
+                                nav_target = Some(*section);
+                            }
+                        }
+                    });
+                }
                 if !self.save_status.is_empty() {
                     ui.add_space(8.0);
                     ui.label(RichText::new(&self.save_status).size(theme::text::MICRO).color(OK));
@@ -3476,11 +3564,15 @@ impl StudioApp {
                     })
                     .inner;
                 if response.changed() {
+                    self.gallery_search_due = Some(Instant::now() + Duration::from_millis(220));
+                } else if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.gallery_search_due = None;
                     self.gallery_page_cursor = None;
                     self.queue_gallery_page();
                 }
                 let mut favorite = self.gallery_favorite_only;
                 if ui.checkbox(&mut favorite, "只看收藏").changed() {
+                    self.gallery_search_due = None;
                     self.gallery_favorite_only = favorite;
                     self.gallery_page_cursor = None;
                     self.queue_gallery_page();
@@ -3493,6 +3585,7 @@ impl StudioApp {
                 for (value, label) in [("", "全部"), ("image", "图片"), ("video", "视频"), ("image/gif", "GIF")] {
                     let active = self.gallery_media.as_str() == value;
                     if theme::pill_button(ui, label, active, Vec2::new(62.0, 28.0)).clicked() && !active {
+                        self.gallery_search_due = None;
                         self.gallery_media = value.to_owned();
                         self.gallery_page_cursor = None;
                         self.queue_gallery_page();
@@ -5225,7 +5318,7 @@ impl StudioApp {
         let width = ui.available_width();
         if width < 900.0 {
             ui.vertical(|ui| {
-                self.draw_cloud_image_controls(ui);
+                self.draw_cloud_image_controls(ui, true);
                 ui.add_space(8.0);
                 self.draw_generated_assets(ui);
             });
@@ -5504,7 +5597,7 @@ impl StudioApp {
             if side_width > 40.0 {
                 ui.add_space(side_gap);
                 ui.allocate_ui_with_layout(Vec2::new(side_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    self.draw_cloud_image_controls(ui);
+                    self.draw_cloud_image_controls(ui, false);
                 });
             }
         });
@@ -5730,7 +5823,7 @@ impl StudioApp {
                             }
                             if ui.small_button("+ 参考图").clicked() {
                                 if let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("图片", &["png", "jpg", "jpeg", "webp", "gif"])
+                                    .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
                                     .pick_files()
                                 {
                                     for path in paths {
@@ -5770,7 +5863,12 @@ impl StudioApp {
                         trigger_submit = true;
                     }
                     ui.add_space(5.0);
-                    let brief = format!("{} · {}", truncate_chars(&model, 10), self.image_ratio);
+                    let spec = if self.use_custom_size {
+                        format!("{}x{}", self.custom_width, self.custom_height)
+                    } else {
+                        self.image_ratio.clone()
+                    };
+                    let brief = format!("{} · {}", truncate_chars(&model, 10), spec);
                     ui.label(RichText::new(brief).size(10.0).color(FAINT));
                 });
             });
@@ -5860,7 +5958,7 @@ impl StudioApp {
         }
     }
 
-    fn draw_cloud_image_controls(&mut self, ui: &mut egui::Ui) {
+    fn draw_cloud_image_controls(&mut self, ui: &mut egui::Ui, narrow: bool) {
         theme::glass_card().show(ui, |ui| {
         // 右栏栏头：与左栏同高（28px 内容 + 分隔线），字 13/650
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -5973,8 +6071,7 @@ impl StudioApp {
         }
         ui.add_space(8.0);
         // 宽屏下提示词与主按钮已常驻在中央画布底部的「悬浮提示词浮岛」，右栏专注参数与参考图；
-        // 窄屏下（<900px）自动就地提供快捷提示词输入与提交按钮。
-        let narrow = ui.ctx().screen_rect().width() < 1100.0;
+        // 窄屏下（与 draw_cloud_image 统一以可用宽 < 900.0 判定）就地提供快捷提示词输入与提交按钮，消除双框。
         if narrow {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("提示词").strong().color(TEXT));
@@ -6066,6 +6163,15 @@ impl StudioApp {
             }
             ui.label(RichText::new("参考图会以多部分表单上传；请求结果不会显示本地路径。").small().color(MUTED));
             self.draw_result(ui, "image_edit");
+        }
+        if !self.save_status.is_empty() {
+            ui.add_space(6.0);
+            let tone = if self.save_status.contains("失败") || self.save_status.contains("无法") {
+                ERR
+            } else {
+                OK
+            };
+            ui.label(RichText::new(&self.save_status).size(11.0).color(tone));
         }
         });
     }
@@ -6269,23 +6375,41 @@ impl StudioApp {
                     .on_hover_text("在第一张参考图上用画笔涂抹需要 AI 修改的局部区域")
                     .clicked()
                 {
-                    if let Ok(bytes) = std::fs::read(&first_path) {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
-                            let rgba = img.to_rgba8();
-                            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                            let color = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
-                            let tex = ui.ctx().load_texture(
-                                format!("inpaint_src_{}", first_path.display()),
-                                color,
-                                egui::TextureOptions::LINEAR,
+                    match std::fs::read(&first_path) {
+                        Ok(bytes) => match image::load_from_memory(&bytes) {
+                            Ok(img) => {
+                                let rgba = img.to_rgba8();
+                                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                                let color = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                                let tex = ui.ctx().load_texture(
+                                    format!("inpaint_src_{}", first_path.display()),
+                                    color,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                let title = first_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("参考图局部重绘")
+                                    .to_owned();
+                                self.inpaint_source_tex = Some(tex);
+                                self.inpaint_mask.open_for_image(title, Some(first_path), w, h);
+                            }
+                            Err(err) => {
+                                let msg = format!("局部涂抹底图解码失败：{err}");
+                                self.save_status = msg.clone();
+                                self.results.insert(
+                                    "image_edit".to_owned(),
+                                    ResultView { tone: ERR, status: msg, body: None },
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            let msg = format!("局部涂抹底图读取失败：{err}");
+                            self.save_status = msg.clone();
+                            self.results.insert(
+                                "image_edit".to_owned(),
+                                ResultView { tone: ERR, status: msg, body: None },
                             );
-                            let title = first_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("参考图局部重绘")
-                                .to_owned();
-                            self.inpaint_source_tex = Some(tex);
-                            self.inpaint_mask.open_for_image(title, Some(first_path), w, h);
                         }
                     }
                 }
@@ -6332,7 +6456,7 @@ impl StudioApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                 for ratio in &ratios {
-                    let active = self.image_ratio == *ratio;
+                    let active = !self.use_custom_size && self.image_ratio == *ratio;
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 40.0), egui::Sense::click());
                     let hov = resp.hovered();
                     let fill = if active {
@@ -6383,6 +6507,7 @@ impl StudioApp {
                 }
             });
             if let Some(ratio) = chosen_ratio {
+                self.use_custom_size = false;
                 self.image_ratio = ratio;
                 self.image_tier.clear();
             }
@@ -6402,7 +6527,9 @@ impl StudioApp {
                 let mut chosen_tier = None;
                 egui::ComboBox::from_id_salt("image_tier")
                     .width((ui.available_width() - 8.0).max(120.0))
-                    .selected_text(if self.image_tier.is_empty() {
+                    .selected_text(if self.use_custom_size {
+                        "已启用自定义尺寸".to_owned()
+                    } else if self.image_tier.is_empty() {
                         "无规格".to_owned()
                     } else {
                         tier_label(&self.image_tier, &tiers)
@@ -6410,19 +6537,22 @@ impl StudioApp {
                     .show_ui(ui, |ui| {
                         for (tier, pixels) in tiers.iter() {
                             let label = format!("{tier} · {pixels}");
-                            if ui.selectable_label(self.image_tier == *tier, label).clicked() {
+                            if ui.selectable_label(!self.use_custom_size && self.image_tier == *tier, label).clicked() {
                                 chosen_tier = Some(tier.clone());
                             }
                         }
                     });
                 if let Some(tier) = chosen_tier {
+                    self.use_custom_size = false;
                     self.image_tier = tier;
                 }
             });
-            if let Some(size) = table.get(&self.image_ratio).and_then(|tiers| tiers.get(&self.image_tier)) {
-                self.image_size = size.clone();
+            if !self.use_custom_size {
+                if let Some(size) = table.get(&self.image_ratio).and_then(|tiers| tiers.get(&self.image_tier)) {
+                    self.image_size = size.clone();
+                }
+                ui.label(RichText::new(format!("请求尺寸 {}（上游可能微调）", self.image_size)).size(10.5).monospace().color(ACCENT));
             }
-            ui.label(RichText::new(format!("请求尺寸 {}（上游可能微调）", self.image_size)).size(10.5).monospace().color(ACCENT));
         } else if !caps.sizes.is_empty() {
             ui.label(RichText::new("尺寸").size(11.0).color(FAINT));
             egui::ComboBox::from_id_salt("image_size")
@@ -6435,13 +6565,36 @@ impl StudioApp {
                         }
                     }
                 });
-            if caps.supports_custom_size {
-                ui.checkbox(&mut self.use_custom_size, "自定义");
-            }
+        }
+        // 自定义尺寸独立于 size_table / sizes 分支，保证 size_table 非空且支持自定义尺寸（含 GIF 512x512）时始终可用
+        if caps.supports_custom_size {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.use_custom_size, "自定义尺寸");
+                if include_gif && self.gif_mode {
+                    if ui
+                        .small_button("512×512 (GIF)")
+                        .on_hover_text("一键启用自定义尺寸并填入 GIF 常用分辨率 512×512")
+                        .clicked()
+                    {
+                        self.use_custom_size = true;
+                        self.custom_width = 512;
+                        self.custom_height = 512;
+                    }
+                }
+            });
             if self.use_custom_size {
-                ui.add(egui::DragValue::new(&mut self.custom_width).range(1..=16384).prefix("W "));
-                ui.add(egui::DragValue::new(&mut self.custom_height).range(1..=16384).prefix("H "));
-                ui.label(RichText::new(format!("{}x{}", self.custom_width, self.custom_height)).monospace().color(ACCENT));
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.custom_width).range(64..=16384).prefix("W "));
+                    ui.label(RichText::new("×").size(11.0).color(FAINT));
+                    ui.add(egui::DragValue::new(&mut self.custom_height).range(64..=16384).prefix("H "));
+                    ui.label(
+                        RichText::new(format!("{}x{}", self.custom_width, self.custom_height))
+                            .size(10.5)
+                            .monospace()
+                            .color(ACCENT),
+                    );
+                });
             }
         }
         ui.add_space(6.0);
@@ -6545,7 +6698,10 @@ impl StudioApp {
                         )
                     })
                     .inner;
-                if resp.changed() || resp.lost_focus() {
+                if resp.changed() {
+                    self.inspiration_search_due = Some(Instant::now() + Duration::from_millis(220));
+                } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.inspiration_search_due = None;
                     let q = self.inspiration_query.clone();
                     self.queue(
                         Section::PromptWorkbench,
@@ -6570,6 +6726,7 @@ impl StudioApp {
                         }
                     }
                     if let Some(next) = pick {
+                        self.inspiration_search_due = None;
                         self.inspiration_category = next.clone();
                         let q = self.inspiration_query.clone();
                         self.queue(
@@ -6617,9 +6774,6 @@ impl StudioApp {
     }
 
     fn draw_prompt_workbench(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("提示词工坊").strong().color(TEXT));
-        ui.label(RichText::new("词库管理、草稿处理与多格式输出分区呈现。").color(MUTED));
-        ui.add_space(6.0);
         self.draw_inspiration(ui);
         ui.add_space(10.0);
         theme::glass_card().show(ui, |ui| {
@@ -6655,6 +6809,13 @@ impl StudioApp {
                         ApiCall::PromptImport {
                             folder: folder.clone(),
                         },
+                    );
+                } else {
+                    let msg = "请先点击「选择提示词目录」选定文件夹后再执行导入。".to_owned();
+                    self.save_status = msg.clone();
+                    self.results.insert(
+                        "prompt_import".to_owned(),
+                        ResultView { tone: WARN, status: msg, body: None },
                     );
                 }
             }
@@ -6902,8 +7063,6 @@ impl StudioApp {
 
     fn draw_comfy(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.heading(RichText::new("本地丹房").strong().color(TEXT));
-            ui.label(RichText::new("本地生成工作台 · 任务预览与历史").color(MUTED));
             theme::glass_card_show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("引擎").strong().color(ACCENT));
@@ -8095,7 +8254,7 @@ impl StudioApp {
         self.gif_mode = false;
     }
 
-    /// 为渠道草稿中的某个模型补全推荐能力（若尚未登记或当前是全空壳），并清理其编辑器缓存。
+    /// 为渠道草稿中的某个模型补全推荐能力（若尚未登记或当前缺少核心尺寸表），并清理其编辑器缓存。
     fn ensure_draft_model_capabilities(&mut self, model_id: &str) {
         let model_id = model_id.trim();
         if model_id.is_empty() {
@@ -8104,15 +8263,15 @@ impl StudioApp {
         let provider = canonical_provider_slug(&self.profile_draft.provider)
             .or_else(|| infer_provider_from_base_url(&self.profile_draft.base_url))
             .unwrap_or("openai-compat");
-        let need_fill = match self.profile_draft.models.get(model_id) {
-            Some(existing) => is_blank_model_capabilities(existing),
-            None => true,
+        let updated = match self.profile_draft.models.get(model_id) {
+            Some(existing) if is_blank_model_capabilities(existing) => {
+                Some(merge_recommended_model_capabilities(existing, provider, model_id))
+            }
+            Some(_) => None,
+            None => Some(recommended_model_capabilities(provider, model_id)),
         };
-        if need_fill {
-            self.profile_draft.models.insert(
-                model_id.to_owned(),
-                recommended_model_capabilities(provider, model_id),
-            );
+        if let Some(cap) = updated {
+            self.profile_draft.models.insert(model_id.to_owned(), cap);
             self.clear_model_editor_cache(model_id);
         }
     }
@@ -9355,6 +9514,12 @@ impl StudioApp {
         }
     }
 
+    /// 第 11 工作台：灵动工坊（SoulRig Studio）60fps OpenGL 交互舞台与热加载插件平台。
+    fn draw_rig_studio(&mut self, ui: &mut egui::Ui) {
+        self.rig_studio
+            .draw(ui, &self.api_origin, &self.audio_engine, &self.profiles);
+    }
+
     /// Wave 4：可折叠右侧「Agent 共创实况舱」抽屉。
     fn draw_agent_drawer_panel(&mut self, ctx: &egui::Context) {
         if !self.agent_drawer.open {
@@ -9421,6 +9586,7 @@ impl StudioApp {
                         }
                         self.go_to(Section::Storyboard);
                     }
+                    "rig" | "rig_studio" | "soulrig" => self.go_to(Section::RigStudio),
                     "profile" => self.go_to(Section::Profiles),
                     _ => {}
                 },
@@ -9458,6 +9624,9 @@ impl StudioApp {
         }
         if let Some(sb_id) = &self.storyboard_studio.selected_id {
             lines.push(format!("分镜工程：{}", truncate_chars(sb_id, 14)));
+        }
+        if let Some(rig_info) = self.rig_studio.active_project_summary_text() {
+            lines.push(format!("灵动绑定：{rig_info}"));
         }
         if let Some(entry) = self.gallery_items.get(self.gallery_selected) {
             lines.push(format!(
@@ -9516,6 +9685,51 @@ impl StudioApp {
         );
     }
 
+    /// 判断是否存在正在推进中的后台任务（供顶栏/抽屉脉冲指示与节能调度使用）。
+    fn has_active_background_tasks(&self) -> bool {
+        self.jobs.values().any(|job| !is_terminal_job_state(&job.state))
+            || self.video_export_job_id.is_some()
+            || self.video_ai_job_id.is_some()
+            || self.video_html_job_id.is_some()
+            || self.video_studio.tts_busy
+            || self.midi_rendering
+            || self.comfy_history_in_flight
+            || self.comfy_import_in_flight
+            || self.model_discovering
+            || self.channel_testing
+            || self.rig_studio.is_busy()
+    }
+
+    /// 消费画廊搜索与灵感搜索的 ~220ms 输入防抖计时器，避免每敲一字重读 1.2MB JSON 或狂发请求。
+    fn pump_search_debounces(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if let Some(due) = self.gallery_search_due {
+            if now >= due {
+                self.gallery_search_due = None;
+                self.gallery_page_cursor = None;
+                self.queue_gallery_page();
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+        if let Some(due) = self.inspiration_search_due {
+            if now >= due {
+                self.inspiration_search_due = None;
+                let q = self.inspiration_query.clone();
+                self.queue(
+                    Section::PromptWorkbench,
+                    "inspiration_search",
+                    ApiCall::InspirationSearch {
+                        q,
+                        category: self.inspiration_category.clone(),
+                    },
+                );
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+    }
+
     /// Wave 2：局部涂抹重绘蒙版浮窗。
     fn draw_inpaint_mask_overlay(&mut self, ctx: &egui::Context) {
         if !self.inpaint_mask.open {
@@ -9534,20 +9748,35 @@ impl StudioApp {
                 } => {
                     let mask_path = std::env::temp_dir()
                         .join(format!("studio-inpaint-mask-{}.png", uuid::Uuid::new_v4()));
-                    if std::fs::write(&mask_path, &mask_png_bytes).is_ok() {
-                        self.edit_files.clear();
-                        if let Some(src) = source_path {
-                            if src.is_file() {
-                                self.edit_files.push(src);
+                    match std::fs::write(&mask_path, &mask_png_bytes) {
+                        Ok(()) => {
+                            self.edit_files.clear();
+                            if let Some(src) = source_path {
+                                if src.is_file() {
+                                    self.edit_files.push(src);
+                                }
                             }
+                            self.edit_files.push(mask_path);
+                            self.image_mode = ImageMode::Edit;
+                            let msg = format!(
+                                "已生成局部涂抹蒙版（覆盖 {:.1}%），输入修改描述即可发起局部重绘",
+                                painted_ratio * 100.0
+                            );
+                            self.save_status = msg.clone();
+                            self.results.insert(
+                                "image_edit".to_owned(),
+                                ResultView { tone: OK, status: msg, body: None },
+                            );
+                            self.go_to(Section::CloudImage);
                         }
-                        self.edit_files.push(mask_path);
-                        self.image_mode = ImageMode::Edit;
-                        self.save_status = format!(
-                            "已生成局部涂抹蒙版（覆盖 {:.1}%），输入修改描述即可发起局部重绘",
-                            painted_ratio * 100.0
-                        );
-                        self.go_to(Section::CloudImage);
+                        Err(err) => {
+                            let msg = format!("局部涂抹蒙版保存失败（临时目录写入出错）：{err}");
+                            self.save_status = msg.clone();
+                            self.results.insert(
+                                "image_edit".to_owned(),
+                                ResultView { tone: ERR, status: msg, body: None },
+                            );
+                        }
                     }
                     self.inpaint_mask.open = false;
                 }
@@ -9560,19 +9789,29 @@ impl StudioApp {
 }
 
 impl eframe::App for StudioApp {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.rig_studio.destroy_gl(gl);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.recheck_core_if_due();
         self.repaint_first_frame_if_pending();
         self.poll_results(ctx);
+        // 消费灵动工坊后台线程事件（HTTP 工程/插件/导出与砚青原声 TTS）
+        self.rig_studio.poll(&self.api_origin, &self.audio_engine);
         // 消费独立视频预览解码线程已解码的 GPU 帧（不阻塞主控制面队列）
         let preview_uploaded = self.video_preview.poll(ctx);
         self.pump_live_companion_sync();
         // 画布改动防抖 600ms 后推给 Core；不放在绘制里，是因为绘制一帧可能跑好几次。
         self.pump_canvas_push();
+        self.pump_search_debounces(ctx);
         self.ensure_brand_textures(ctx);
         let screen = ctx.screen_rect();
         let time = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.08);
+        let window_focused = ctx.input(|i| i.focused);
 
         // 平滑 3D 视差：跟随指针柔和过渡
         let target_parallax = ctx.pointer_hover_pos().map_or(Vec2::ZERO, |p| {
@@ -9598,17 +9837,15 @@ impl eframe::App for StudioApp {
         let drk = 1.0 - (-dt * 11.0).exp();
         self.cloud_drawer_anim += (target_drawer - self.cloud_drawer_anim) * drk;
 
-        let activity = if self.jobs.values().any(|job| !is_terminal_job_state(&job.state)) {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let active_tasks = self.has_active_background_tasks();
+        self.agent_drawer.has_active_tasks = active_tasks;
+        let activity = if active_tasks { 1.0_f32 } else { 0.0_f32 };
 
         theme::paint_backdrop_living(
             &ctx.layer_painter(egui::LayerId::background()),
             screen,
             time,
-            true,
+            window_focused && self.selected == Section::Home,
             self.moon_hero_tex.as_ref(),
             self.darkroom_blend,
             self.parallax,
@@ -9624,7 +9861,10 @@ impl eframe::App for StudioApp {
         self.draw_delete_confirm(ctx);
         self.pump_agent_activity_poll();
 
-        // 智能帧率调度：动效活跃场景满血 60fps+，静止编辑页面空载降至 4Hz（250ms）省电降热
+        // 智能帧率调度：
+        // - 播放/过渡/交互/3D展厅聚焦时 60fps 流畅驱动；
+        // - 首页聚焦静置态 30fps 柔和驱动月光氛围；
+        // - 切到其他页面（静止编辑）或窗口失焦时自动降频至 2Hz（500ms）彻底告别 GPU/CPU 空转！
         let preview_stats = self.video_preview.stats();
         let preview_uploading = preview_uploaded || preview_stats.pending_uploads > 0;
         let video_playing = self.selected == Section::Video
@@ -9637,31 +9877,41 @@ impl eframe::App for StudioApp {
             || self.gallery_view_transition.is_active(time)
             || self.gallery_detail_crossfade.is_active(time)
             || self.gallery_lightbox_crossfade.is_active(time);
-        let live_scene = self.selected == Section::Home
-            || (self.selected == Section::Gallery && self.gallery_3d);
-        let transition_settling = (target_darkroom - self.darkroom_blend).abs() > 0.005
-            || (target_drawer - self.cloud_drawer_anim).abs() > 0.005
-            || (target_parallax - self.parallax).length() > 0.01;
+        let home_live = window_focused && self.selected == Section::Home;
+        let gallery_3d_live = window_focused && self.selected == Section::Gallery && self.gallery_3d;
+        let transition_settling = window_focused
+            && ((target_darkroom - self.darkroom_blend).abs() > 0.005
+                || (target_drawer - self.cloud_drawer_anim).abs() > 0.005
+                || (target_parallax - self.parallax).length() > 0.01);
         let audio_meter = self.audio_engine.meter();
         let audio_active = self.audio_engine.is_clip_playing()
             || audio_meter.active_voices > 0
             || audio_meter.left_rms > 0.002
             || audio_meter.right_rms > 0.002;
-        let toast_active = self.companion_toast.is_some()
-            || self.video_studio.shortcut_toast.is_some();
+        let toast_active = window_focused
+            && (self.companion_toast.is_some() || self.video_studio.shortcut_toast.is_some());
+        let rig_live = self.selected == Section::RigStudio && self.rig_studio.has_active_document();
+        let rig_high_fps = rig_live
+            && (window_focused
+                || self.rig_studio.is_lip_sync_playing()
+                || self.rig_studio.is_interacting());
 
-        if live_scene
-            || video_playing
+        if video_playing
             || audio_active
-            || page_fading
-            || nav_moving
             || preview_uploading
-            || transition_settling
-            || toast_active
+            || (window_focused
+                && (gallery_3d_live || page_fading || nav_moving || transition_settling || toast_active))
         {
             ctx.request_repaint();
-        } else {
+        } else if rig_high_fps {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if home_live {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if rig_live {
+            // 灵动工坊失焦节能：降频至 4Hz，绝不后台满载烧 GPU
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 }
@@ -10015,14 +10265,87 @@ fn is_valid_profile_base_url(value: &str) -> Result<(), &'static str> {
     }
 }
 
+/// 首页状态徽章：支持只读静默徽章（`clickable = false`，绝不显示手型指针或假点击态）
+/// 以及明确可跳转的实效徽章（`clickable = true`）。
+fn draw_home_status_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: Color32,
+    clickable: bool,
+) -> egui::Response {
+    let text_col = if clickable { theme::INK } else { theme::DIM };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(theme::text::MICRO),
+        text_col,
+    );
+    let desired = Vec2::new(galley.size().x + 24.0, 24.0);
+    let sense = if clickable { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    let hovered = clickable && response.hovered();
+    let painter = ui.painter();
+    let radius = egui::CornerRadius::same(12);
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 54)
+    } else {
+        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 30)
+    };
+    let stroke_col = Color32::from_rgba_unmultiplied(
+        tone.r(),
+        tone.g(),
+        tone.b(),
+        if hovered { 188 } else { 112 },
+    );
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
+    painter.circle_filled(egui::pos2(rect.left() + 9.0, rect.center().y), 2.8, tone);
+    painter.galley(
+        egui::pos2(rect.left() + 16.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// 只要缺少核心尺寸声明（`sizes` 与 `size_table` 皆为空），即视为能力表未补全；
+/// 不再因为单独勾选了 `edit_support` / `gif_support` / `supports_custom_size` 而跳过补齐。
 fn is_blank_model_capabilities(cap: &api::ModelCapabilities) -> bool {
-    cap.sizes.is_empty()
-        && cap.size_table.is_empty()
-        && cap.qualities.is_empty()
-        && cap.output_formats.is_empty()
-        && !cap.edit_support
-        && !cap.gif_support
-        && !cap.supports_custom_size
+    cap.sizes.is_empty() && cap.size_table.is_empty()
+}
+
+/// 将不完整的模型能力与推荐表合并：补齐 `sizes / size_table / qualities / output_formats`，
+/// 同时保留用户已显式开启的 `edit_support / gif_support / supports_custom_size / edit_format / extra_body`。
+fn merge_recommended_model_capabilities(
+    existing: &api::ModelCapabilities,
+    provider: &str,
+    model: &str,
+) -> api::ModelCapabilities {
+    let mut merged = recommended_model_capabilities(provider, model);
+    if existing.edit_support {
+        merged.edit_support = true;
+    }
+    if existing.gif_support {
+        merged.gif_support = true;
+    }
+    if existing.supports_custom_size {
+        merged.supports_custom_size = true;
+    }
+    if !existing.qualities.is_empty() {
+        merged.qualities = existing.qualities.clone();
+    }
+    if !existing.output_formats.is_empty() {
+        merged.output_formats = existing.output_formats.clone();
+    }
+    if existing.edit_format.is_some() {
+        merged.edit_format = existing.edit_format.clone();
+    }
+    if existing.extra_body.is_some() {
+        merged.extra_body = existing.extra_body.clone();
+    }
+    merged
 }
 
 fn make_size_table(
@@ -10094,18 +10417,23 @@ fn recommended_model_capabilities(provider: &str, model: &str) -> api::ModelCapa
                 ]
             };
             let mut qualities = str_vec(&["auto", "low", "medium", "high"]);
-            if model_lower.starts_with("gpt-image-2.5-sunburst")
+            if model_lower.starts_with("gpt-image-2.6-sunburst")
+                || model_lower.starts_with("gpt-image-2.6-flare")
+            {
+                qualities.push("ultra".to_owned());
+            } else if model_lower.starts_with("gpt-image-2.5-sunburst")
                 || model_lower.starts_with("gpt-image-2.5-flare")
             {
                 qualities.push("xhigh".to_owned());
                 qualities.push("max".to_owned());
+                qualities.push("ultra".to_owned());
             }
             api::ModelCapabilities {
                 sizes: collect_unique_sizes(rows),
                 size_table: make_size_table(rows),
                 supports_custom_size: true,
                 qualities,
-                output_formats: str_vec(&["png", "jpeg", "webp"]),
+                output_formats: str_vec(&["png", "jpeg", "webp", "gif"]),
                 gif_support: true,
                 edit_support: true,
                 edit_format: None,
@@ -10246,23 +10574,48 @@ fn recommended_model_capabilities(provider: &str, model: &str) -> api::ModelCapa
                 extra_body: None,
             }
         }
-        // openai-compat：qualities 留空，避免在 Core 本地误杀中转站自定义清晰度档位。
+        // openai-compat：通用模型 qualities 留空，避免在 Core 本地误杀中转站自定义清晰度档位；
+        // 对 gpt-image-2.6 / 2.5 的 sunburst / flare 系列补全 16:9 / 9:16 的 4K 档位及完整质量白名单（含 ultra）。
         _ => {
-            let rows: &[(&str, &[(&str, &str)])] = &[
-                ("1:1", &[("1K", "1024x1024"), ("2K", "2048x2048")]),
-                ("3:2", &[("1K", "1536x1024"), ("2K", "2304x1536")]),
-                ("2:3", &[("1K", "1024x1536"), ("2K", "1536x2304")]),
-                ("4:3", &[("1K", "1152x864"), ("2K", "2048x1536")]),
-                ("3:4", &[("1K", "864x1152"), ("2K", "1536x2048")]),
-                ("16:9", &[("1K", "1536x864"), ("2K", "2048x1152")]),
-                ("9:16", &[("1K", "864x1536"), ("2K", "1152x2048")]),
-            ];
+            let is_sunburst_26 = model_lower.starts_with("gpt-image-2.6-sunburst")
+                || model_lower.starts_with("gpt-image-2.6-flare");
+            let is_sunburst_25 = model_lower.starts_with("gpt-image-2.5-sunburst")
+                || model_lower.starts_with("gpt-image-2.5-flare");
+            let is_sunburst_family = is_sunburst_26 || is_sunburst_25;
+            let rows: &[(&str, &[(&str, &str)])] = if is_sunburst_family {
+                &[
+                    ("1:1", &[("1K", "1024x1024"), ("2K", "2048x2048")]),
+                    ("3:2", &[("1K", "1536x1024"), ("2K", "2304x1536")]),
+                    ("2:3", &[("1K", "1024x1536"), ("2K", "1536x2304")]),
+                    ("4:3", &[("1K", "1152x864"), ("2K", "2048x1536")]),
+                    ("3:4", &[("1K", "864x1152"), ("2K", "1536x2048")]),
+                    ("16:9", &[("1K", "1536x864"), ("2K", "2048x1152"), ("4K", "3840x2160")]),
+                    ("9:16", &[("1K", "864x1536"), ("2K", "1152x2048"), ("4K", "2160x3840")]),
+                ]
+            } else {
+                &[
+                    ("1:1", &[("1K", "1024x1024"), ("2K", "2048x2048")]),
+                    ("3:2", &[("1K", "1536x1024"), ("2K", "2304x1536")]),
+                    ("2:3", &[("1K", "1024x1536"), ("2K", "1536x2304")]),
+                    ("4:3", &[("1K", "1152x864"), ("2K", "2048x1536")]),
+                    ("3:4", &[("1K", "864x1152"), ("2K", "1536x2048")]),
+                    ("16:9", &[("1K", "1536x864"), ("2K", "2048x1152")]),
+                    ("9:16", &[("1K", "864x1536"), ("2K", "1152x2048")]),
+                ]
+            };
+            let qualities = if is_sunburst_26 {
+                str_vec(&["auto", "low", "medium", "high", "ultra"])
+            } else if is_sunburst_25 {
+                str_vec(&["auto", "low", "medium", "high", "xhigh", "max", "ultra"])
+            } else {
+                Vec::new()
+            };
             api::ModelCapabilities {
                 sizes: collect_unique_sizes(rows),
                 size_table: make_size_table(rows),
                 supports_custom_size: true,
-                qualities: Vec::new(),
-                output_formats: str_vec(&["png", "jpeg", "webp"]),
+                qualities,
+                output_formats: str_vec(&["png", "jpeg", "webp", "gif"]),
                 gif_support: true,
                 edit_support: true,
                 edit_format: None,
@@ -10275,7 +10628,8 @@ fn recommended_model_capabilities(provider: &str, model: &str) -> api::ModelCapa
 fn resolved_model_capabilities(profile: &Profile, model: &str) -> api::ModelCapabilities {
     match profile.models.get(model) {
         Some(cap) if !is_blank_model_capabilities(cap) => cap.clone(),
-        _ => recommended_model_capabilities(&profile.provider, model),
+        Some(cap) => merge_recommended_model_capabilities(cap, &profile.provider, model),
+        None => recommended_model_capabilities(&profile.provider, model),
     }
 }
 
@@ -10395,7 +10749,7 @@ fn auto_complete_profile(draft: &mut Profile, existing: &[Profile]) -> (Vec<Stri
     let mut filled_blank_count = 0usize;
     for (model_id, cap) in draft.models.iter_mut() {
         if is_blank_model_capabilities(cap) {
-            *cap = recommended_model_capabilities(&provider_for_models, model_id);
+            *cap = merge_recommended_model_capabilities(cap, &provider_for_models, model_id);
             if !refreshed_models.contains(model_id) {
                 refreshed_models.push(model_id.clone());
             }
@@ -10570,13 +10924,13 @@ fn effective_size_table(
     }
     if is_gpt_image_2(profile, model) {
         return make_size_table(&[
-            ("1:1", &[("standard", "1024x1024"), ("2K", "2048x2048")]),
-            ("3:2", &[("standard", "1536x1024"), ("2K", "2304x1536")]),
-            ("2:3", &[("standard", "1024x1536"), ("2K", "1536x2304")]),
-            ("4:3", &[("standard", "1152x864"), ("2K", "2048x1536")]),
-            ("3:4", &[("standard", "864x1152"), ("2K", "1536x2048")]),
-            ("16:9", &[("standard", "1536x864"), ("2K", "2048x1152"), ("4K", "3840x2160")]),
-            ("9:16", &[("standard", "864x1536"), ("2K", "1152x2048"), ("4K", "2160x3840")]),
+            ("1:1", &[("1K", "1024x1024"), ("2K", "2048x2048")]),
+            ("3:2", &[("1K", "1536x1024"), ("2K", "2304x1536")]),
+            ("2:3", &[("1K", "1024x1536"), ("2K", "1536x2304")]),
+            ("4:3", &[("1K", "1152x864"), ("2K", "2048x1536")]),
+            ("3:4", &[("1K", "864x1152"), ("2K", "1536x2048")]),
+            ("16:9", &[("1K", "1536x864"), ("2K", "2048x1152"), ("4K", "3840x2160")]),
+            ("9:16", &[("1K", "864x1536"), ("2K", "1152x2048"), ("4K", "2160x3840")]),
         ]);
     }
     if caps.sizes.is_empty() || is_blank_model_capabilities(caps) {
@@ -11667,8 +12021,10 @@ mod tests {
             ..Profile::default()
         };
         let table = effective_size_table(&profile, "gpt-image-2.1", &api::ModelCapabilities::default());
-        assert_eq!(table["1:1"]["standard"], "1024x1024");
-        assert_eq!(table["3:2"]["standard"], "1536x1024");
+        assert_eq!(table["1:1"]["1K"], "1024x1024");
+        assert_eq!(table["3:2"]["1K"], "1536x1024");
+        assert_eq!(table["16:9"]["4K"], "3840x2160");
+        assert_eq!(table["9:16"]["4K"], "2160x3840");
         assert_eq!(provider_default_quality(&profile, "gpt-image-2.1").as_deref(), Some("auto"));
         assert_eq!(provider_default_format(&profile, "gpt-image-2.1").as_deref(), Some("png"));
     }
@@ -11749,6 +12105,8 @@ mod tests {
     fn test_studio_app() -> (StudioApp, mpsc::Receiver<WorkItem>) {
         let credentials = Arc::new(VolatileCredentialStore::new());
         let preview_credentials: Arc<dyn CredentialProvider> = credentials.clone();
+        let rig_credentials: Arc<dyn CredentialProvider> = credentials.clone();
+        let has_gl = false;
         let (work_tx, work_rx) = mpsc::channel::<WorkItem>();
         let (_result_tx, result_rx) = mpsc::channel::<WorkResult>();
         let app = StudioApp {
@@ -11851,6 +12209,7 @@ mod tests {
             gallery_retry: Vec::new(),
             image_count: 1,
             gallery_query: String::new(),
+            gallery_search_due: None,
             gallery_media: String::new(),
             gallery_favorite_only: false,
             gallery_model_filter: None,
@@ -11858,6 +12217,7 @@ mod tests {
             inspiration_cases: Vec::new(),
             inspiration_categories: Vec::new(),
             inspiration_query: String::new(),
+            inspiration_search_due: None,
             inspiration_category: None,
             inspiration_loaded: false,
             preview_zoom: 1.0,
@@ -11957,6 +12317,7 @@ mod tests {
                 d
             },
             agent_activity_last_poll: Instant::now() - std::time::Duration::from_secs(10),
+            rig_studio: crate::rig_studio::RigStudioState::new(has_gl, rig_credentials),
         };
         (app, work_rx)
     }
@@ -12185,7 +12546,7 @@ mod tests {
             }
             if provider == "openai-compat" {
                 assert!(cap.qualities.is_empty(), "openai-compat qualities must stay empty");
-                assert_eq!(cap.output_formats, vec!["png", "jpeg", "webp"]);
+                assert_eq!(cap.output_formats, vec!["png", "jpeg", "webp", "gif"]);
                 assert_eq!(cap.size_table["1:1"]["1K"], "1024x1024");
                 assert_eq!(cap.size_table["1:1"]["2K"], "2048x2048");
                 assert_eq!(cap.size_table["16:9"]["2K"], "2048x1152");
@@ -12389,5 +12750,67 @@ mod tests {
         let table = effective_size_table(&profile, "qwen-image-3.0", &api::ModelCapabilities::default());
         assert_eq!(table.len(), 7);
         assert_eq!(table["1:1"]["1K"], "1024x1024");
+    }
+
+    #[test]
+    fn partial_flag_only_capabilities_are_completed_and_sunburst_26_gets_4k_and_ultra() {
+        // 仅勾选 edit_support/gif_support 而缺少 sizes/size_table 时必须视为待补全
+        let flag_only = api::ModelCapabilities {
+            edit_support: true,
+            gif_support: true,
+            ..Default::default()
+        };
+        assert!(is_blank_model_capabilities(&flag_only));
+
+        let mut draft = Profile {
+            id: "relay-sunburst".to_owned(),
+            provider: "openai-compat".to_owned(),
+            base_url: "https://relay.example.com/v1".to_owned(),
+            model: "gpt-image-2.6-sunburst".to_owned(),
+            models: [("gpt-image-2.6-sunburst".to_owned(), flag_only)]
+                .into_iter()
+                .collect(),
+            ..Profile::default()
+        };
+        let readiness_before = evaluate_profile_readiness(&draft, &[], true);
+        assert!(!readiness_before.model_ok);
+
+        let _ = auto_complete_profile(&mut draft, &[]);
+        let completed = draft.models.get("gpt-image-2.6-sunburst").expect("model completed");
+        assert!(!is_blank_model_capabilities(completed));
+        assert!(completed.edit_support);
+        assert!(completed.gif_support);
+        assert!(completed.supports_custom_size);
+        assert_eq!(completed.size_table["16:9"]["4K"], "3840x2160");
+        assert_eq!(completed.size_table["9:16"]["4K"], "2160x3840");
+        assert_eq!(completed.qualities, vec!["auto", "low", "medium", "high", "ultra"]);
+
+        let readiness_after = evaluate_profile_readiness(&draft, &[], true);
+        assert!(readiness_after.model_ok);
+    }
+
+    #[test]
+    fn all_eleven_sections_have_unique_icons_and_loopback_tts_detection_works() {
+        assert_eq!(Section::ALL.len(), 11);
+        assert_eq!(Section::ALL.len(), theme::ENTRY_TINTS.len());
+        let mut seen = HashSet::new();
+        for sec in Section::ALL {
+            let icon_idx = sec.icon_index();
+            assert!(icon_idx < theme::ENTRY_TINTS.len());
+            assert!(seen.insert(icon_idx), "duplicate icon_index for {sec:?}");
+        }
+        assert_eq!(Section::Home.icon_index(), 0);
+        assert_eq!(Section::Profiles.icon_index(), 9);
+        assert_eq!(Section::RigStudio.icon_index(), 10);
+        assert_eq!(Section::RigStudio.title(), "灵动工坊");
+        for slug in ["rig", "rig-studio", "live2d", "soulrig", "灵动工坊"] {
+            assert_eq!(Section::from_slug(slug), Some(Section::RigStudio));
+        }
+
+        assert!(crate::video_studio::is_loopback_tts_url("http://127.0.0.1:8899/v1"));
+        assert!(crate::video_studio::is_loopback_tts_url("http://localhost:8899/v1"));
+        assert!(crate::video_studio::is_loopback_tts_url("http://[::1]:8899/v1"));
+        assert!(!crate::video_studio::is_loopback_tts_url("https://api.openai.com/v1"));
+        assert!(!crate::video_studio::is_loopback_tts_url(""));
     }
 }

@@ -85,6 +85,26 @@ impl From<storyboard_routes::HttpApiError> for ToolError {
     }
 }
 
+impl From<rig_routes::HttpApiError> for ToolError {
+    fn from(error: rig_routes::HttpApiError) -> Self {
+        let code = serde_json::to_value(&error.error.code)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "internal_error".to_owned());
+        Self { code, message: error.error.message }
+    }
+}
+
+fn map_rig_service_tool_error(error: rig_routes::RigServiceError) -> ToolError {
+    ToolError::from(rig_routes::map_rig_error(error, Uuid::new_v4()))
+}
+
+fn parse_rig_id(args: &Value, key: &str) -> Result<String, ToolError> {
+    let raw = required(args, key)?;
+    rig_routes::validate_identifier(raw, key)
+        .map_err(|message| ToolError::new("invalid_request", message))
+}
+
 fn map_storyboard_service_tool_error(
     error: studio_core::storyboard_service::StoryboardServiceError,
 ) -> ToolError {
@@ -1226,6 +1246,442 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<ToolOut
                 )),
             }
         }
+        "studio_rig_project" => {
+            let action = required(args, "action")?;
+            match action {
+                "list" => {
+                    let rig = state.rig.clone();
+                    let projects = tokio::task::spawn_blocking(move || rig.list_projects())
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "SoulRig 工程列表任务异常结束"))?
+                        .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "projects": projects })))
+                }
+                "get" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let rig = state.rig.clone();
+                    let project = tokio::task::spawn_blocking(move || rig.get_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "读取 SoulRig 工程任务异常结束"))?
+                        .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "create_demo" => {
+                    let req = rig_routes::CreateDemoRequest {
+                        name: str_arg(args, "name").map(str::to_owned),
+                        preset_id: str_arg(args, "presetId").map(str::to_owned),
+                    };
+                    let project = rig_routes::create_demo_inner(state.rig.clone(), req, Uuid::new_v4())
+                        .await
+                        .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "import_psd" => {
+                    if args.get("psdPath").is_some_and(|v| !v.is_null()) {
+                        return Err(ToolError::new(
+                            "invalid_request",
+                            "HTTP 通道不读取本机路径，请传 psdBase64 或使用 stdio 腿",
+                        ));
+                    }
+                    let psd_base64 = required(args, "psdBase64")?.to_owned();
+                    let req = rig_routes::ImportPsdRequest {
+                        name: str_arg(args, "name").map(str::to_owned),
+                        psd_base64,
+                        preset_id: str_arg(args, "presetId").map(str::to_owned),
+                    };
+                    let project = rig_routes::import_psd_inner(state.rig.clone(), req, Uuid::new_v4())
+                        .await
+                        .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "decompose_image" => {
+                    if args.get("imagePath").is_some_and(|v| !v.is_null()) {
+                        return Err(ToolError::new(
+                            "invalid_request",
+                            "HTTP 通道不读取本机路径，请传 imageBase64 或作品图库 { jobId, assetId }，或使用 stdio 腿",
+                        ));
+                    }
+                    let req = rig_routes::DecomposeImageRequest {
+                        name: str_arg(args, "name").map(str::to_owned),
+                        image_base64: str_arg(args, "imageBase64").map(str::to_owned),
+                        job_id: str_arg(args, "jobId").map(str::to_owned),
+                        asset_id: str_arg(args, "assetId").map(str::to_owned),
+                        mode: str_arg(args, "mode").map(str::to_owned),
+                        profile_id: str_arg(args, "profileId").map(str::to_owned),
+                        model: str_arg(args, "model").map(str::to_owned),
+                        target_max_dim: optional_u32_arg(args, "targetMaxDim")?,
+                        preset_id: str_arg(args, "presetId").map(str::to_owned),
+                        decomposer_plugin_id: str_arg(args, "decomposerPluginId").map(str::to_owned),
+                    };
+                    let outcome = rig_routes::decompose_image_inner(
+                        state.rig.clone(),
+                        state.core.clone(),
+                        req,
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(outcome).unwrap_or(Value::Null),
+                    ))
+                }
+                "auto_rig" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let overrides = match args.get("overrides") {
+                        None | Some(Value::Null) => HashMap::new(),
+                        Some(v) => serde_json::from_value(v.clone()).map_err(|err| {
+                            ToolError::new("invalid_request", format!("overrides 格式不合法：{err}"))
+                        })?,
+                    };
+                    let req = rig_routes::AutoRigRequest {
+                        preset_id: str_arg(args, "presetId").map(str::to_owned),
+                        overrides,
+                    };
+                    let project =
+                        rig_routes::auto_rig_inner(state.rig.clone(), pid, req, Uuid::new_v4())
+                            .await
+                            .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "update_layer" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let lid = parse_rig_id(args, "layerId")?;
+                    let draw_order = match args.get("drawOrder") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_i64()
+                                .and_then(|n| i32::try_from(n).ok())
+                                .ok_or_else(|| ToolError::new("invalid_request", "drawOrder 必须是整数"))?,
+                        ),
+                    };
+                    let mask_meshes = match args.get("maskMeshes") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            serde_json::from_value::<Vec<String>>(v.clone()).map_err(|err| {
+                                ToolError::new("invalid_request", format!("maskMeshes 必须是字符串数组：{err}"))
+                            })?,
+                        ),
+                    };
+                    let req = rig_routes::UpdateLayerRequest {
+                        semantic: str_arg(args, "semantic").map(str::to_owned),
+                        side: str_arg(args, "side").map(str::to_owned),
+                        visible: optional_bool_arg(args, "visible")?,
+                        opacity: optional_f32_arg(args, "opacity")?,
+                        draw_order,
+                        mask_meshes,
+                        invert_mask: optional_bool_arg(args, "invertMask")?,
+                    };
+                    let rig = state.rig.clone();
+                    let project =
+                        tokio::task::spawn_blocking(move || rig.update_layer(&pid, &lid, req))
+                            .await
+                            .map_err(|_| {
+                                ToolError::new("internal_error", "更新 SoulRig 图层任务异常结束")
+                            })?
+                            .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "update_params" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let values_val = args
+                        .get("values")
+                        .cloned()
+                        .ok_or_else(|| ToolError::new("invalid_request", "缺少参数 values"))?;
+                    let values: HashMap<String, f32> = serde_json::from_value(values_val)
+                        .map_err(|err| {
+                            ToolError::new("invalid_request", format!("values 必须是参数名到数字的映射：{err}"))
+                        })?;
+                    let req = rig_routes::UpdateParametersRequest { values };
+                    let rig = state.rig.clone();
+                    let project =
+                        tokio::task::spawn_blocking(move || rig.update_parameters(&pid, req))
+                            .await
+                            .map_err(|_| {
+                                ToolError::new("internal_error", "更新 SoulRig 参数任务异常结束")
+                            })?
+                            .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "update_physics" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let wind = match args.get("wind") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|err| {
+                            ToolError::new("invalid_request", format!("wind 参数不合法：{err}"))
+                        })?),
+                    };
+                    let gravity = match args.get("gravity") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|err| {
+                            ToolError::new("invalid_request", format!("gravity 参数不合法：{err}"))
+                        })?),
+                    };
+                    let req = rig_routes::UpdatePhysicsRequest {
+                        group_id: str_arg(args, "groupId").map(str::to_owned),
+                        stiffness: optional_f32_arg(args, "stiffness")?,
+                        damping: optional_f32_arg(args, "damping")?,
+                        wind,
+                        gravity,
+                    };
+                    let rig = state.rig.clone();
+                    let project =
+                        tokio::task::spawn_blocking(move || rig.update_physics(&pid, req))
+                            .await
+                            .map_err(|_| {
+                                ToolError::new("internal_error", "更新 SoulRig 物理参数任务异常结束")
+                            })?
+                            .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(json!({ "project": project })))
+                }
+                "export_soulrig" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let rig = state.rig.clone();
+                    let outcome =
+                        tokio::task::spawn_blocking(move || rig.export_soulrig_to_disk(&pid))
+                            .await
+                            .map_err(|_| {
+                                ToolError::new("internal_error", "导出 .soulrig 任务异常结束")
+                            })?
+                            .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(outcome).unwrap_or(Value::Null),
+                    ))
+                }
+                "export_psd" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let rig = state.rig.clone();
+                    let outcome = tokio::task::spawn_blocking(move || rig.export_psd_to_disk(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "导出 PSD 任务异常结束"))?
+                        .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(outcome).unwrap_or(Value::Null),
+                    ))
+                }
+                "export_gif" => {
+                    const MAX_INLINE_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let save_to_gallery = optional_bool_arg(args, "saveToGallery")?;
+                    let req = rig_routes::ExportGifRequest {
+                        motion: str_arg(args, "motion").map(str::to_owned),
+                        width: optional_u32_arg(args, "width")?,
+                        height: optional_u32_arg(args, "height")?,
+                        fps: optional_u32_arg(args, "fps")?,
+                        frames: optional_u32_arg(args, "frames")?.map(|n| n as usize),
+                        save_to_gallery,
+                    };
+                    let (outcome, _gif_bytes) = rig_routes::export_gif_inner(
+                        state.rig.clone(),
+                        state.core.clone(),
+                        pid,
+                        req,
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    let mut data = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+                    let mut images = Vec::new();
+                    if let (Some(jid), Some(aid)) = (&outcome.job_id, &outcome.asset_id) {
+                        if let (Ok(job_uuid), Ok(asset_uuid)) =
+                            (Uuid::parse_str(jid), Uuid::parse_str(aid))
+                        {
+                            let (blocks, warnings) =
+                                previews(state, &[(job_uuid, asset_uuid)], 1).await;
+                            // 与 stdio 腿完全对称：仅在图库预览图 <= 2 MiB 时附带内联 image block
+                            let under_limit = blocks.iter().all(|b| {
+                                b.get("data")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| (s.len() * 3) / 4 <= MAX_INLINE_PREVIEW_BYTES)
+                            });
+                            if under_limit {
+                                images = blocks;
+                            } else {
+                                data["previewOmitted"] = json!(true);
+                            }
+                            if !warnings.is_empty() {
+                                data["previewWarnings"] = Value::Array(warnings);
+                            }
+                        }
+                    } else if save_to_gallery == Some(false) {
+                        data["previewNote"] = json!(
+                            "saveToGallery=false，未收录作品图库，预览动画已保存至 savedPath；如需内联预览图请设 saveToGallery=true"
+                        );
+                    }
+                    Ok(ToolOutput {
+                        data,
+                        images,
+                        is_error: false,
+                    })
+                }
+                "list_motions" => {
+                    let resp = state.rig.list_motions();
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(resp).unwrap_or(Value::Null),
+                    ))
+                }
+                "render_motion_gif" => {
+                    const MAX_INLINE_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let save_to_gallery = optional_bool_arg(args, "saveToGallery")?;
+                    let motion_ids = match args.get("motionIds") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            serde_json::from_value::<Vec<String>>(v.clone()).map_err(|err| {
+                                ToolError::new(
+                                    "invalid_request",
+                                    format!("motionIds 必须是字符串数组：{err}"),
+                                )
+                            })?,
+                        ),
+                    };
+                    let req = rig_routes::RenderMotionGifRequest {
+                        motion_id: str_arg(args, "motionId").map(str::to_owned),
+                        motion: None,
+                        motion_ids,
+                        width: optional_u32_arg(args, "width")?,
+                        height: optional_u32_arg(args, "height")?,
+                        fps: optional_u32_arg(args, "fps")?,
+                        save_to_gallery: Some(save_to_gallery.unwrap_or(true)),
+                        include_base64: Some(false),
+                        max_bytes: None,
+                    };
+                    let (outcome, _gif_bytes) = rig_routes::render_motion_gif_inner(
+                        state.rig.clone(),
+                        state.core.clone(),
+                        pid,
+                        req,
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    let mut data = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+                    let mut images = Vec::new();
+                    if let (Some(jid), Some(aid)) = (&outcome.job_id, &outcome.asset_id) {
+                        if let (Ok(job_uuid), Ok(asset_uuid)) =
+                            (Uuid::parse_str(jid), Uuid::parse_str(aid))
+                        {
+                            let (blocks, warnings) =
+                                previews(state, &[(job_uuid, asset_uuid)], 1).await;
+                            let under_limit = blocks.iter().all(|b| {
+                                b.get("data")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| (s.len() * 3) / 4 <= MAX_INLINE_PREVIEW_BYTES)
+                            });
+                            if under_limit {
+                                images = blocks;
+                            } else {
+                                data["previewOmitted"] = json!(true);
+                            }
+                            if !warnings.is_empty() {
+                                data["previewWarnings"] = Value::Array(warnings);
+                            }
+                        }
+                    } else if save_to_gallery == Some(false) {
+                        data["previewNote"] = json!(
+                            "saveToGallery=false，未收录作品图库，3D 动作动画已保存至 savedPath；如需内联预览图请设 saveToGallery=true"
+                        );
+                    }
+                    Ok(ToolOutput {
+                        data,
+                        images,
+                        is_error: false,
+                    })
+                }
+                "push_to_video" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let req = rig_routes::PushToVideoRequest {
+                        video_project_id: str_arg(args, "videoProjectId").map(str::to_owned),
+                        motion: str_arg(args, "motion").map(str::to_owned),
+                        width: optional_u32_arg(args, "width")?,
+                        height: optional_u32_arg(args, "height")?,
+                        fps: optional_u32_arg(args, "fps")?,
+                        frames: optional_u32_arg(args, "frames")?.map(|n| n as usize),
+                    };
+                    let outcome = rig_routes::push_to_video_inner(
+                        state.rig.clone(),
+                        state.core.clone(),
+                        state.video.as_ref().map(|v| v.video.clone()),
+                        pid,
+                        req,
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(outcome).unwrap_or(Value::Null),
+                    ))
+                }
+                "list_plugins" => {
+                    let rig = state.rig.clone();
+                    let resp = tokio::task::spawn_blocking(move || rig.list_plugins())
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "查询插件列表任务异常结束"))?
+                        .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(resp).unwrap_or(Value::Null),
+                    ))
+                }
+                "reload_plugins" => {
+                    let rig = state.rig.clone();
+                    let resp = tokio::task::spawn_blocking(move || rig.reload_plugins())
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "热重载插件任务异常结束"))?
+                        .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(resp).unwrap_or(Value::Null),
+                    ))
+                }
+                "toggle_plugin" => {
+                    let plugin_id = parse_rig_id(args, "pluginId")?;
+                    let enabled = optional_bool_arg(args, "enabled")?.ok_or_else(|| {
+                        ToolError::new("invalid_request", "缺少布尔参数 enabled")
+                    })?;
+                    let rig = state.rig.clone();
+                    let resp =
+                        tokio::task::spawn_blocking(move || rig.toggle_plugin(&plugin_id, enabled))
+                            .await
+                            .map_err(|_| {
+                                ToolError::new("internal_error", "切换插件启停任务异常结束")
+                            })?
+                            .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(resp).unwrap_or(Value::Null),
+                    ))
+                }
+                "run_exporter_plugin" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let plugin_id = parse_rig_id(args, "pluginId")?;
+                    let req = rig_routes::RunExporterPluginRequest {
+                        file_name: str_arg(args, "fileName").map(str::to_owned),
+                    };
+                    let rig = state.rig.clone();
+                    let resp = tokio::task::spawn_blocking(move || {
+                        rig.run_exporter_plugin(&pid, &plugin_id, req)
+                    })
+                    .await
+                    .map_err(|_| ToolError::new("internal_error", "运行导出插件任务异常结束"))?
+                    .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(resp).unwrap_or(Value::Null),
+                    ))
+                }
+                "delete" => {
+                    let pid = parse_rig_id(args, "projectId")?;
+                    let rig = state.rig.clone();
+                    let outcome = tokio::task::spawn_blocking(move || rig.delete_project(&pid))
+                        .await
+                        .map_err(|_| ToolError::new("internal_error", "删除 SoulRig 工程任务异常结束"))?
+                        .map_err(map_rig_service_tool_error)?;
+                    Ok(ToolOutput::data(
+                        serde_json::to_value(outcome).unwrap_or(Value::Null),
+                    ))
+                }
+                other => Err(ToolError::new(
+                    "invalid_request",
+                    format!("不支持的 SoulRig 工程动作：{other}"),
+                )),
+            }
+        }
         other => Err(ToolError::new("unknown_tool", format!("没有这个工具：{other}"))),
     }
 }
@@ -1264,7 +1720,14 @@ fn strip_oversized_audio_base64(root: &mut Value) -> bool {
         return false;
     };
     let mut stripped = false;
-    for field in ["wavBase64", "midBase64", "audioBase64"] {
+    for field in [
+        "wavBase64",
+        "midBase64",
+        "audioBase64",
+        "psdBase64",
+        "gifBase64",
+        "imageBase64",
+    ] {
         let oversized_len = data
             .get(field)
             .and_then(Value::as_str)
@@ -1303,6 +1766,9 @@ fn prune_value(value: &mut Value, max_str_chars: usize, max_array_len: usize) {
                             | "wavBase64"
                             | "midBase64"
                             | "audioBase64"
+                            | "psdBase64"
+                            | "gifBase64"
+                            | "imageBase64"
                     ) && v.as_str().is_some_and(|s| s.len() > 200)
                     {
                         Some(k.clone())
@@ -1530,6 +1996,23 @@ fn resolve_mcp_target(
                 .or_else(|| data.and_then(|d| d.get("storyboard")).and_then(|s| s.get("id")).and_then(Value::as_str).map(str::to_owned));
             (Some("storyboard".to_owned()), tid)
         }
+        "studio_rig_project" => {
+            if action == "push_to_video" {
+                if let Some(vid) = data_str("videoProjectId").or_else(|| arg_str("videoProjectId")) {
+                    return (Some("video".to_owned()), Some(vid));
+                }
+            }
+            let tid = arg_str("projectId")
+                .or_else(|| arg_str("pluginId"))
+                .or_else(|| {
+                    data.and_then(|d| d.get("project"))
+                        .and_then(|p| p.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| data_str("id"));
+            (Some("rig".to_owned()), tid)
+        }
         _ => (None, None),
     }
 }
@@ -1610,6 +2093,37 @@ fn build_mcp_summary(
         ("studio_storyboard", "bind_shot") => "为分镜镜头绑定图库素材".to_owned(),
         ("studio_storyboard", "assemble") => "将分镜工程一键装配成视频工程".to_owned(),
         ("studio_storyboard", "delete") => "删除分镜工程".to_owned(),
+        ("studio_rig_project", "list") => "列举 SoulRig 角色绑定工程".to_owned(),
+        ("studio_rig_project", "get") => "读取 SoulRig 角色绑定工程详情".to_owned(),
+        ("studio_rig_project", "create_demo") => {
+            let name = str_arg(args, "name").unwrap_or("SoulRig 演示角色");
+            format!("创建 SoulRig 演示角色工程「{name}」")
+        }
+        ("studio_rig_project", "import_psd") => {
+            let name = str_arg(args, "name").unwrap_or("导入 PSD 角色");
+            format!("导入 PSD 并自动绑定角色「{name}」")
+        }
+        ("studio_rig_project", "decompose_image") => {
+            let name = str_arg(args, "name").unwrap_or("单图拆层角色");
+            format!("单图自动拆层并一键绑定角色「{name}」")
+        }
+        ("studio_rig_project", "auto_rig") => "重跑 SoulRig 自动绑定".to_owned(),
+        ("studio_rig_project", "update_layer") => "更新 SoulRig 图层语义与遮罩属性".to_owned(),
+        ("studio_rig_project", "update_params") => "更新 SoulRig 角色绑定参数".to_owned(),
+        ("studio_rig_project", "update_physics") => "调整 SoulRig 物理摆锤参数".to_owned(),
+        ("studio_rig_project", "export_soulrig") => "导出 *.soulrig 开放角色容器".to_owned(),
+        ("studio_rig_project", "export_psd") => "导出标准分层 PSD 文件".to_owned(),
+        ("studio_rig_project", "export_gif") => "渲染并导出 SoulRig 物理动画预览 GIF".to_owned(),
+        ("studio_rig_project", "list_motions") => "查看 SoulRig 内置 3D 自由动作编舞列表".to_owned(),
+        ("studio_rig_project", "render_motion_gif") => {
+            "渲染 SoulRig 3D 自由动作 / 多动作串烧 GIF".to_owned()
+        }
+        ("studio_rig_project", "push_to_video") => "推送 SoulRig 角色动画资产至视频工程".to_owned(),
+        ("studio_rig_project", "list_plugins") => "查看 SoulRig 热加载插件列表".to_owned(),
+        ("studio_rig_project", "reload_plugins") => "零重启热重载 SoulRig 插件目录".to_owned(),
+        ("studio_rig_project", "toggle_plugin") => "切换 SoulRig 插件启停状态".to_owned(),
+        ("studio_rig_project", "run_exporter_plugin") => "运行 SoulRig 导出器插件".to_owned(),
+        ("studio_rig_project", "delete") => "删除 SoulRig 角色绑定工程".to_owned(),
         _ => format!("调用 {tool} ({action})"),
     };
 
@@ -1673,7 +2187,9 @@ async fn handle_message(state: &AppState, message: &Value) -> Option<Value> {
                 let args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
                 let started = std::time::Instant::now();
                 let output = call_tool(state, &name, &args).await;
-                let elapsed_ms = started.elapsed().as_millis() as u64;
+                // 微秒级完成的本地调用向上保底为 1ms，避免活动账本中出现误导性的 0ms 耗时（保持 u64 schema 兼容）。
+                let elapsed = started.elapsed();
+                let elapsed_ms = (elapsed.as_millis() as u64).max(1);
                 record_mcp_activity(state, &name, &args, &output, elapsed_ms);
                 Ok(tool_result(output))
             } else {
@@ -1773,7 +2289,8 @@ mod tests {
                 "studio_canvas_design",
                 "studio_prompt_compile",
                 "studio_midi_project",
-                "studio_storyboard"
+                "studio_storyboard",
+                "studio_rig_project"
             ]
         );
         assert!(tools.as_array().unwrap().iter().all(|tool| tool["inputSchema"]["type"] == "object"));
@@ -1997,6 +2514,7 @@ mod tests {
             storyboard: Arc::new(
                 studio_core::storyboard_service::StoryboardService::open_at(dir.clone()).unwrap(),
             ),
+            rig: Arc::new(rig_routes::RigService::open_at(dir.clone()).unwrap()),
             activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
         };
@@ -2096,6 +2614,576 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(del.data["deleted"], true);
+
+        drop(state);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_call_activity_reports_at_least_one_millisecond() {
+        let dir = std::env::temp_dir().join(format!("studio-mcp-dur-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let state = AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: None,
+            midi: Arc::new(midi_routes::MidiService::open_at(dir.clone()).unwrap()),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(dir.clone()).unwrap(),
+            ),
+            rig: Arc::new(rig_routes::RigService::open_at(dir.clone()).unwrap()),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
+        };
+
+        let reply = handle_message(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "studio_status", "arguments": {} }
+            }),
+        )
+        .await
+        .expect("tools/call must reply");
+        assert!(reply.get("result").is_some());
+
+        let entries = state.activity.list_recent(5, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tool, "studio_status");
+        assert!(
+            entries[0].duration_ms >= 1,
+            "微秒级 MCP 调用在活动账本中应保底展示 >=1ms 而非 0ms，实际={}",
+            entries[0].duration_ms
+        );
+
+        drop(state);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_leg_drives_studio_rig_project_end_to_end_with_security_guards() {
+        let dir = std::env::temp_dir().join(format!("studio-mcp-rig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let state = AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: Some(video_routes::state_from_core(core.clone()).unwrap()),
+            midi: Arc::new(midi_routes::MidiService::open_at(dir.clone()).unwrap()),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(dir.clone()).unwrap(),
+            ),
+            rig: Arc::new(rig_routes::RigService::open_at(dir.clone()).unwrap()),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
+        };
+
+        // 1. 核对第 16 个工具 schema 与 18 个 action
+        let tools = tool_definitions();
+        assert_eq!(tools.as_array().unwrap().len(), 16);
+        let rig_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "studio_rig_project")
+            .expect("studio_rig_project must exist in shared tools.json");
+        let actions: Vec<&str> = rig_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(actions.len(), 20);
+        assert_eq!(
+            actions,
+            [
+                "list",
+                "get",
+                "create_demo",
+                "import_psd",
+                "decompose_image",
+                "auto_rig",
+                "update_layer",
+                "update_params",
+                "update_physics",
+                "export_soulrig",
+                "export_psd",
+                "export_gif",
+                "list_motions",
+                "render_motion_gif",
+                "push_to_video",
+                "list_plugins",
+                "reload_plugins",
+                "toggle_plugin",
+                "run_exporter_plugin",
+                "delete"
+            ]
+        );
+
+        // 2. HTTP 腿严格拒读本机 psdPath（包括非字符串 / 空字符串 / 数组 / 数字 / 对象）
+        for bad_psd_path in [
+            json!("C:/Windows/win.ini"),
+            json!(""),
+            json!(123),
+            json!(["/etc/passwd"]),
+            json!({ "path": "a.psd" }),
+        ] {
+            let blocked_path = call_tool(
+                &state,
+                "studio_rig_project",
+                &json!({ "action": "import_psd", "psdPath": bad_psd_path }),
+            )
+            .await;
+            assert!(blocked_path.is_err(), "expected psdPath={bad_psd_path} to be rejected");
+            assert!(blocked_path.err().unwrap().message.contains("HTTP 通道不读取本机路径"));
+        }
+
+        // 3. 路径穿越与 Windows 保留设备名拦截（projectId / layerId / pluginId / fileName）
+        for bad in ["../escape", "a/b", "a\\b", "..", ".", "CON", "NUL", "COM1", "lpt9.json"] {
+            assert!(
+                call_tool(&state, "studio_rig_project", &json!({ "action": "get", "projectId": bad }))
+                    .await
+                    .is_err(),
+                "expected bad projectId {bad:?} to be rejected"
+            );
+        }
+
+        // 4. 创建演示角色并验证详情字段
+        let demo = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({ "action": "create_demo", "name": "MCP 砚青角色", "presetId": "yanqing-slow-hair-preset" }),
+        )
+        .await
+        .unwrap();
+        let pid = demo.data["project"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(demo.data["project"]["name"], "MCP 砚青角色");
+        assert_eq!(demo.data["project"]["presetId"], "yanqing-slow-hair-preset");
+        assert!(demo.data["project"]["stats"]["layerCount"].as_u64().unwrap() >= 10);
+        let first_layer_id = demo.data["project"]["layers"][0]["id"].as_str().unwrap().to_owned();
+
+        // 5. 更新图层 / 参数 / 物理参数（含非法 Inf 拦截）
+        let updated_layer = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "update_layer",
+                "projectId": pid,
+                "layerId": first_layer_id,
+                "opacity": 0.75,
+                "visible": true,
+                "invertMask": true
+            }),
+        )
+        .await
+        .unwrap();
+        assert!((updated_layer.data["project"]["layers"][0]["opacity"].as_f64().unwrap() - 0.75).abs() < 1e-4);
+        assert_eq!(updated_layer.data["project"]["layers"][0]["invertMask"], true);
+
+        let updated_params = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "update_params",
+                "projectId": pid,
+                "values": { "ParamAngleX": 999.0 }
+            }),
+        )
+        .await
+        .unwrap();
+        let angle_x = updated_params.data["project"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "ParamAngleX")
+            .unwrap();
+        assert_eq!(angle_x["value"], 40.0);
+        assert_eq!(angle_x["default"], 0.0, "update_params 不得修改出厂 default");
+
+        let updated_phys = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "update_physics",
+                "projectId": pid,
+                "stiffness": 1.6,
+                "damping": 4.2,
+                "wind": 0.35,
+                "gravity": 1.1
+            }),
+        )
+        .await
+        .unwrap();
+        let p0 = &updated_phys.data["project"]["physicsGroups"][0];
+        assert!((p0["stiffness"].as_f64().unwrap() - 1.6).abs() < 1e-4);
+        assert!((p0["damping"].as_f64().unwrap() - 4.2).abs() < 1e-4);
+        assert!((p0["wind"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+
+        // 6. 导出 soulrig / psd / gif（含图库入库与内联预览 image block）
+        let exp_rig = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({ "action": "export_soulrig", "projectId": pid }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exp_rig.data["crc32Hex"].as_str().unwrap().len(), 8);
+        assert!(std::path::Path::new(exp_rig.data["savedPath"].as_str().unwrap()).is_file());
+
+        let exp_psd = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({ "action": "export_psd", "projectId": pid }),
+        )
+        .await
+        .unwrap();
+        assert!(exp_psd.data["layerCount"].as_u64().unwrap() >= 10);
+        assert!(std::path::Path::new(exp_psd.data["savedPath"].as_str().unwrap()).is_file());
+
+        let exp_gif = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "export_gif",
+                "projectId": pid,
+                "motion": "blink_smile",
+                "width": 128,
+                "height": 160,
+                "fps": 8,
+                "frames": 6,
+                "saveToGallery": true
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(exp_gif.data["jobId"].as_str().is_some());
+        assert!(exp_gif.data["assetId"].as_str().is_some());
+        assert!(!exp_gif.images.is_empty(), "export_gif 应附带内联预览图 block");
+
+        // saveToGallery=false 时与 stdio 腿对称：不附带内联图块并如实返回 savedPath + previewNote
+        let exp_gif_no_gallery = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "export_gif",
+                "projectId": pid,
+                "motion": "idle_breath",
+                "width": 128,
+                "height": 160,
+                "fps": 8,
+                "frames": 6,
+                "saveToGallery": false
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(exp_gif_no_gallery.data.get("jobId").is_none());
+        assert!(exp_gif_no_gallery.images.is_empty());
+        assert!(exp_gif_no_gallery.data["previewNote"].as_str().is_some());
+        assert!(std::path::Path::new(exp_gif_no_gallery.data["savedPath"].as_str().unwrap()).is_file());
+
+        // 6b. SoulRig v2 3D 动作列表与动作 GIF 渲染（HTTP 腿对称验真，确认绝不向工具文本塞入 gifBase64）
+        let motions_list = call_tool(&state, "studio_rig_project", &json!({ "action": "list_motions" }))
+            .await
+            .unwrap();
+        assert_eq!(motions_list.data["motions"].as_array().unwrap().len(), 10);
+
+        let motion_gif = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "render_motion_gif",
+                "projectId": pid,
+                "motionId": "wave_hello",
+                "width": 128,
+                "height": 160,
+                "fps": 8,
+                "saveToGallery": false
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(motion_gif.data["motionIds"], json!(["wave_hello"]));
+        assert!(motion_gif.data.get("gifBase64").is_none());
+        assert!(std::path::Path::new(motion_gif.data["savedPath"].as_str().unwrap()).is_file());
+
+        // 7. 插件列表（含 3 个内置插件：preset + exporter + soulrig-hybrid-decomposer）+ 零重启热加载新导出插件 + 执行导出（含越界 fileName 拦截）
+        let plugins_list = call_tool(&state, "studio_rig_project", &json!({ "action": "list_plugins" }))
+            .await
+            .unwrap();
+        let builtin_plugins = plugins_list.data["plugins"].as_array().unwrap();
+        assert_eq!(builtin_plugins.len(), 3, "内置插件应包含 3 个（含 soulrig-hybrid-decomposer）");
+        assert!(builtin_plugins.iter().any(|p| p["id"] == "soulrig-hybrid-decomposer" && p["kind"] == "decomposer"));
+        let plugins_dir = std::path::PathBuf::from(plugins_list.data["pluginsDir"].as_str().unwrap());
+        let custom_dir = plugins_dir.join("hot-json-exporter");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(
+            custom_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "id": "hot-json-exporter",
+                "name": "热加载自定义导出器",
+                "version": "1.0.0",
+                "kind": "exporter",
+                "enabled": true,
+                "description": "测试零重启热加载",
+                "config": { "mode": "soulrig_json", "strip_textures": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reloaded = call_tool(&state, "studio_rig_project", &json!({ "action": "reload_plugins" }))
+            .await
+            .unwrap();
+        assert!(reloaded.data["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "hot-json-exporter"));
+
+        // 拦截 fileName 路径穿越与 Windows 保留设备名
+        for bad_name in ["../pwn.json", "CON", "NUL.json", "COM1.json"] {
+            assert!(
+                call_tool(
+                    &state,
+                    "studio_rig_project",
+                    &json!({
+                        "action": "run_exporter_plugin",
+                        "projectId": pid,
+                        "pluginId": "hot-json-exporter",
+                        "fileName": bad_name
+                    }),
+                )
+                .await
+                .is_err(),
+                "expected bad fileName {bad_name:?} to be rejected"
+            );
+        }
+
+        let exported = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "run_exporter_plugin",
+                "projectId": pid,
+                "pluginId": "hot-json-exporter",
+                "fileName": "custom-out.json"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(exported.data["outcome"]["bytesWritten"].as_u64().unwrap() > 0);
+        assert!(std::path::Path::new(exported.data["outcome"]["outputPath"].as_str().unwrap()).is_file());
+
+        // toggle 禁用后再运行应被拒绝
+        let toggled = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({ "action": "toggle_plugin", "pluginId": "hot-json-exporter", "enabled": false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(toggled.data["plugin"]["enabled"], false);
+        assert!(
+            call_tool(
+                &state,
+                "studio_rig_project",
+                &json!({
+                    "action": "run_exporter_plugin",
+                    "projectId": pid,
+                    "pluginId": "hot-json-exporter"
+                }),
+            )
+            .await
+            .is_err()
+        );
+
+        // 8. 经由 handle_message 检验 activity 账本记录
+        let reply = handle_message(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "studio_rig_project",
+                    "arguments": { "action": "delete", "projectId": pid }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let acts = state.activity.list_recent(5, None);
+        assert!(acts.iter().any(|e| e.tool == "studio_rig_project" && e.action == "delete" && e.ok));
+
+        drop(state);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_leg_decompose_image_from_gallery_and_rejects_local_image_path() {
+        let dir = std::env::temp_dir().join(format!("studio-mcp-decompose-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let state = AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: None,
+            midi: Arc::new(midi_routes::MidiService::open_at(dir.clone()).unwrap()),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(dir.clone()).unwrap(),
+            ),
+            rig: Arc::new(rig_routes::RigService::open_at(dir.clone()).unwrap()),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
+        };
+
+        // 1. HTTP 腿严格拒绝任何非 null 的 imagePath（包括空串 / 数字 / 数组 / 对象）
+        for bad_image_path in [
+            json!("C:/Windows/win.ini"),
+            json!(""),
+            json!(123),
+            json!(["/etc/passwd"]),
+            json!({ "path": "a.png" }),
+        ] {
+            let blocked = call_tool(
+                &state,
+                "studio_rig_project",
+                &json!({ "action": "decompose_image", "imagePath": bad_image_path }),
+            )
+            .await;
+            assert!(
+                blocked.is_err(),
+                "expected imagePath={bad_image_path} to be rejected on HTTP leg"
+            );
+            assert!(blocked.err().unwrap().message.contains("HTTP 通道不读取本机路径"));
+        }
+
+        // 2. 用内置 16 层二次元演示角色渲染标准透明底 PNG 并写入作品图库
+        let (demo_doc, _, _) = studio_rig::create_demo_rig("拆层测试源立绘", None).unwrap();
+        let evaluated = studio_rig::eval::RigRuntime::evaluate_with_params(
+            &demo_doc,
+            &demo_doc.default_param_map(),
+            Vec::new(),
+        );
+        let demo_png =
+            studio_rig::raster::render_frame_png(&demo_doc, &evaluated, 512, 640, None).unwrap();
+        let receipt = core
+            .import_gallery_image(Uuid::new_v4(), "拆层测试图库原图", "test", &demo_png)
+            .unwrap();
+        let job_id = receipt.job_id.to_string();
+        let asset_id = receipt.artifacts[0].asset_id.clone();
+
+        // 2b. targetMaxDim 显式越界（<256 或 >2048）必须严格报错 invalid_request，不静默 clamp
+        for bad_dim in [128u32, 4096u32] {
+            let bad = call_tool(
+                &state,
+                "studio_rig_project",
+                &json!({
+                    "action": "decompose_image",
+                    "jobId": job_id,
+                    "assetId": asset_id,
+                    "mode": "local_fast",
+                    "targetMaxDim": bad_dim
+                }),
+            )
+            .await
+            .err()
+            .expect("targetMaxDim 越界必须被拒绝");
+            assert_eq!(bad.code, "invalid_request");
+        }
+
+        // 3. 通过 MCP HTTP 腿从图库 { jobId, assetId } 一键拆层（local_fast）
+        let fast_out = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "decompose_image",
+                "name": "MCP 图库一键拆层",
+                "jobId": job_id,
+                "assetId": asset_id,
+                "mode": "local_fast",
+                "targetMaxDim": 512
+            }),
+        )
+        .await
+        .expect("decompose_image from gallery must succeed");
+        let pid = fast_out.data["project"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(fast_out.data["project"]["name"], "MCP 图库一键拆层");
+        assert!(
+            fast_out.data["project"]["stats"]["layerCount"].as_u64().unwrap() >= 16,
+            "单图拆层应产出 >=16 层，实际={}",
+            fast_out.data["project"]["stats"]["layerCount"]
+        );
+        assert_eq!(fast_out.data["decomposeReport"]["mode"], "local_fast");
+        assert_eq!(fast_out.data["decomposeReport"]["hadTransparentBg"], true);
+        assert!(fast_out.data["decomposeReport"]["layerCount"].as_u64().unwrap() >= 16);
+        assert!(fast_out.data["decomposeReport"]["cloudProfileUsed"].is_null());
+        assert_eq!(fast_out.data["decomposeReport"]["cloudHits"], 0);
+        assert_eq!(
+            fast_out.data["decomposeReport"]["auxReports"].as_array().unwrap().len(),
+            4
+        );
+
+        let proj_dir = dir.join("rigs").join(&pid);
+        for expected_file in [
+            "source.png",
+            "source.psd",
+            "model.soulrig",
+            "meta.json",
+            "decompose_report.json",
+        ] {
+            assert!(
+                proj_dir.join(expected_file).is_file(),
+                "工程目录缺少落盘文件 {expected_file}"
+            );
+        }
+
+        // 4. hybrid_cloud 在无云端渠道时优雅降级并上报清晰中文 warning
+        let hybrid_out = call_tool(
+            &state,
+            "studio_rig_project",
+            &json!({
+                "action": "decompose_image",
+                "name": "MCP 端云降级测试",
+                "jobId": job_id,
+                "assetId": asset_id,
+                "mode": "hybrid_cloud",
+                "targetMaxDim": 512
+            }),
+        )
+        .await
+        .expect("hybrid_cloud without configured cloud profile should gracefully fall back");
+        assert_eq!(hybrid_out.data["decomposeReport"]["mode"], "hybrid_cloud");
+        assert!(hybrid_out.data["decomposeReport"]["cloudProfileUsed"].is_null());
+        assert_eq!(hybrid_out.data["decomposeReport"]["cloudHits"], 0);
+        let warnings = hybrid_out.data["decomposeReport"]["warnings"].as_array().unwrap();
+        assert!(!warnings.is_empty(), "无云端渠道降级必须上报清晰中文 warning");
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("回退"))),
+            "warning 应包含清晰中文回退提示：{warnings:?}"
+        );
+        assert_eq!(
+            core.gallery_recent(32, None).unwrap().items.len(),
+            1,
+            "拆层流程不得向作品图库追加中间图像"
+        );
 
         drop(state);
         drop(core);

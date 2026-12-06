@@ -813,6 +813,7 @@ async fn attach_gallery_clip(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TtsVoicesRequest {
     pub base_url: String,
+    #[serde(default)]
     pub api_key: String,
 }
 

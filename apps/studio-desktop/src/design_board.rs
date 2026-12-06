@@ -543,24 +543,24 @@ fn draw_top_toolbar(
     actions: &mut Vec<DesignBoardAction>,
 ) {
     let inner = theme::glass_card()
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
 
                 // 左侧徽标与历史/视口控制
-                let (sr, _) = ui.allocate_exact_size(vec2(16.0, 24.0), Sense::hover());
-                theme::sparkle(ui.painter(), sr.center(), 6.0, theme::LAVENDER);
+                let (sr, _) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::hover());
+                theme::sparkle(ui.painter(), sr.center(), 5.5, theme::LAVENDER);
                 ui.label(
-                    RichText::new("月光设计画板")
-                        .size(theme::text::SUBTITLE)
+                    RichText::new("画板")
+                        .size(theme::text::BODY)
                         .strong()
                         .color(theme::INK),
                 );
                 ui.separator();
 
                 let undo_label = if doc.can_undo() {
-                    format!("撤销 {}", doc.undo_len())
+                    format!("撤销{}", doc.undo_len())
                 } else {
                     "撤销".to_owned()
                 };
@@ -569,7 +569,7 @@ fn draw_top_toolbar(
                         doc.can_undo(),
                         egui::Button::new(
                             RichText::new(undo_label)
-                                .size(theme::text::CAPTION)
+                                .size(theme::text::MICRO)
                                 .color(if doc.can_undo() { theme::INK } else { theme::FAINT }),
                         ),
                     )
@@ -582,7 +582,7 @@ fn draw_top_toolbar(
                 }
 
                 let redo_label = if doc.can_redo() {
-                    format!("重做 {}", doc.redo_len())
+                    format!("重做{}", doc.redo_len())
                 } else {
                     "重做".to_owned()
                 };
@@ -591,7 +591,7 @@ fn draw_top_toolbar(
                         doc.can_redo(),
                         egui::Button::new(
                             RichText::new(redo_label)
-                                .size(theme::text::CAPTION)
+                                .size(theme::text::MICRO)
                                 .color(if doc.can_redo() { theme::INK } else { theme::FAINT }),
                         ),
                     )
@@ -603,7 +603,7 @@ fn draw_top_toolbar(
                     state.status_note = "已重做上一步".to_owned();
                 }
 
-                if theme::pill_button(ui, "适应", false, vec2(48.0, 26.0))
+                if theme::pill_button(ui, "适应", false, vec2(40.0, 26.0))
                     .on_hover_text("缩放画布以完整适应视口")
                     .clicked()
                 {
@@ -616,14 +616,14 @@ fn draw_top_toolbar(
                 }
 
                 let zoom_pct = (view.zoom * 100.0).round() as i32;
-                if theme::pill_button(ui, &format!("{zoom_pct}%"), false, vec2(48.0, 26.0))
+                if theme::pill_button(ui, &format!("{zoom_pct}%"), false, vec2(42.0, 26.0))
                     .on_hover_text("点击重置缩放至 100%")
                     .clicked()
                 {
                     view.zoom = 1.0;
                 }
 
-                if theme::pill_button(ui, "清空", false, vec2(46.0, 26.0))
+                if theme::pill_button(ui, "清空", false, vec2(40.0, 26.0))
                     .on_hover_text("清空画布（支持 Ctrl+Z 撤销）")
                     .clicked()
                 {
@@ -638,7 +638,10 @@ fn draw_top_toolbar(
                 ui.separator();
 
                 // 中间快捷新建元素胶囊
-                if theme::pill_button(ui, "+ 画板", false, vec2(52.0, 26.0)).clicked() {
+                if theme::pill_button(ui, "+画板", false, vec2(46.0, 26.0))
+                    .on_hover_text("添加空白画板")
+                    .clicked()
+                {
                     let id = spawn_centered_node(
                         doc,
                         view,
@@ -650,7 +653,10 @@ fn draw_top_toolbar(
                     state.status_note =
                         format!("已添加 {} 画板", state.export_preset.as_str());
                 }
-                if theme::pill_button(ui, "+ 文字", false, vec2(52.0, 26.0)).clicked() {
+                if theme::pill_button(ui, "+文字", false, vec2(46.0, 26.0))
+                    .on_hover_text("添加文字图层")
+                    .clicked()
+                {
                     spawn_centered_node(
                         doc,
                         view,
@@ -660,7 +666,10 @@ fn draw_top_toolbar(
                     *edited = true;
                     state.status_note = "已添加文字图层".to_owned();
                 }
-                if theme::pill_button(ui, "+ 形状", false, vec2(52.0, 26.0)).clicked() {
+                if theme::pill_button(ui, "+形状", false, vec2(46.0, 26.0))
+                    .on_hover_text("添加琉璃卡片形状")
+                    .clicked()
+                {
                     spawn_centered_node(
                         doc,
                         view,
@@ -670,7 +679,10 @@ fn draw_top_toolbar(
                     *edited = true;
                     state.status_note = "已添加琉璃卡片形状".to_owned();
                 }
-                if theme::pill_button(ui, "+ 贴纸", false, vec2(52.0, 26.0)).clicked() {
+                if theme::pill_button(ui, "+贴纸", false, vec2(46.0, 26.0))
+                    .on_hover_text("添加月光星芒贴纸")
+                    .clicked()
+                {
                     spawn_centered_node(
                         doc,
                         view,
@@ -680,7 +692,7 @@ fn draw_top_toolbar(
                     *edited = true;
                     state.status_note = "已添加月光星芒贴纸".to_owned();
                 }
-                if theme::pill_button(ui, "+ 便签", false, vec2(52.0, 26.0))
+                if theme::pill_button(ui, "+便签", false, vec2(46.0, 26.0))
                     .on_hover_text("添加分镜脚本便签")
                     .clicked()
                 {
@@ -692,16 +704,16 @@ fn draw_top_toolbar(
                 ui.separator();
 
                 // 右侧协同与输出操作
-                if theme::pill_button(ui, "同步 Agent", false, vec2(74.0, 26.0))
-                    .on_hover_text("将当前画布结构实时推送给 Core / MCP Agent")
+                if theme::pill_button(ui, "同步", false, vec2(42.0, 26.0))
+                    .on_hover_text("同步 Agent：将当前画布结构实时推送给 Core / MCP Agent")
                     .clicked()
                 {
                     actions.push(DesignBoardAction::PushCanvasToCore);
                     state.status_note = "正在将画布同步给 Agent…".to_owned();
                 }
 
-                if theme::pill_button(ui, "拉取设计", false, vec2(66.0, 26.0))
-                    .on_hover_text("从 Core 拉取 Agent 刚刚排好的最新画布方案")
+                if theme::pill_button(ui, "拉取", false, vec2(42.0, 26.0))
+                    .on_hover_text("拉取设计：从 Core 拉取 Agent 刚刚排好的最新画布方案")
                     .clicked()
                 {
                     actions.push(DesignBoardAction::PullCanvasFromCore);
@@ -710,17 +722,17 @@ fn draw_top_toolbar(
 
                 let storyboard_seq = doc.storyboard_image_sequence();
                 let sb_label = if storyboard_seq.is_empty() {
-                    "分镜序列".to_owned()
+                    "分镜".to_owned()
                 } else {
-                    format!("分镜序列({})", storyboard_seq.len())
+                    format!("分镜({})", storyboard_seq.len())
                 };
                 if theme::pill_button(
                     ui,
                     &sb_label,
                     !storyboard_seq.is_empty(),
-                    vec2(72.0_f32, 26.0_f32),
+                    vec2(48.0_f32, 26.0_f32),
                 )
-                .on_hover_text("按从上到下、从左到右镜号顺序把画布分镜图批量送入视频时间线")
+                .on_hover_text("分镜序列：按从上到下、从左到右镜号顺序把画布分镜图批量送入视频时间线")
                 .clicked()
                 {
                     if storyboard_seq.is_empty() {
@@ -742,7 +754,7 @@ fn draw_top_toolbar(
                     "送入图库",
                     theme::ACCENT,
                     has_visible,
-                    vec2(86.0_f32, 26.0_f32),
+                    vec2(68.0_f32, 26.0_f32),
                 )
                 .on_hover_text("将当前画板一键渲染为高清 PNG 收录进作品图库")
                 .clicked()
@@ -768,7 +780,7 @@ fn draw_top_toolbar(
                     "送入视频",
                     theme::OK,
                     has_visible,
-                    vec2(86.0_f32, 26.0_f32),
+                    vec2(68.0_f32, 26.0_f32),
                 )
                 .on_hover_text("将当前画板一键渲染为素材卡片直接加入视频工坊时间轴")
                 .clicked()
@@ -790,7 +802,7 @@ fn draw_top_toolbar(
                 }
 
                 let can_export = has_visible;
-                if theme::primary_button(ui, "导出 PNG", can_export, vec2(84.0_f32, 26.0_f32))
+                if theme::primary_button(ui, "导出 PNG", can_export, vec2(74.0_f32, 26.0_f32))
                     .on_hover_text("将目标画板或当前画布光栅化导出为无损 PNG 图像")
                     .clicked()
                 {
@@ -827,7 +839,7 @@ fn moonlight_glass_capsule_button(
         text_color,
     );
     let desired = vec2(
-        min_size.x.max(galley.size().x + 30.0_f32),
+        min_size.x.max(galley.size().x + 20.0_f32),
         min_size.y.max(galley.size().y + 10.0_f32),
     );
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
@@ -1539,19 +1551,22 @@ fn draw_right_inspector(
     let inner = theme::glass_card()
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            ui.set_min_height((height - 22.0).max(320.0));
-            let content_h = (height - 44.0).max(280.0);
-            let layer_h = (content_h * 0.38).clamp(130.0, 260.0);
-            let prop_h = (content_h - layer_h - 24.0).max(150.0);
+            let inner_h = (height - 24.0).max(300.0);
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
+            let top_y = ui.cursor().top();
+            let layer_h = (inner_h * 0.38).clamp(132.0, 240.0);
 
-            // ── 上半：图层栈列表 ──
+            // ── 上半：图层栈列表（内部按实测头部高度扣除，绝不撑超 layer_h） ──
             draw_layer_stack(ui, state, doc, layer_h, edited);
 
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
 
-            // ── 下半：属性检视器 ──
+            // ── 下半：属性检视器（精确吃满剩余高度，防止底部半截裁切） ──
+            let used_h = (ui.cursor().top() - top_y).max(0.0);
+            let prop_h = (inner_h - used_h - 4.0).max(110.0);
             egui::ScrollArea::vertical()
                 .id_salt("design_board_inspector_scroll")
                 .max_height(prop_h)
@@ -1570,6 +1585,7 @@ fn draw_layer_stack(
     max_h: f32,
     edited: &mut bool,
 ) {
+    let section_top = ui.cursor().top();
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("图层栈（{}）", doc.items.len()))
@@ -1656,7 +1672,8 @@ fn draw_layer_stack(
     let mut nodes = doc.nodes();
     nodes.reverse();
 
-    let list_h = (max_h - 52.0).max(70.0);
+    let header_used = (ui.cursor().top() - section_top).max(48.0);
+    let list_h = (max_h - header_used).max(64.0);
     egui::ScrollArea::vertical()
         .id_salt("design_board_layer_list")
         .max_height(list_h)

@@ -11,6 +11,7 @@ mod gallery3d;
 mod inpaint_mask;
 mod midi_studio;
 mod motion;
+mod rig_studio;
 mod storyboard_studio;
 mod theme;
 mod video_preview;

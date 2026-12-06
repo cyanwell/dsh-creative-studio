@@ -337,6 +337,33 @@ function fakeCore({ profiles = [] } = {}) {
     if (url.pathname.endsWith(`/assets/${VIDEO_ASSET}/thumbnail`)) {
       res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG)
     }
+    if (url.pathname === '/api/v1/agent/rigs/motions' && req.method === 'GET') {
+      return json(200, {
+        data: {
+          motions: [
+            { id: 'wave_hello', name: '挥手打招呼', durationSec: 2.6, looping: false, category: 'greeting', trackCount: 9 },
+            { id: 'butterfly_twirl', name: '蝶舞回眸', durationSec: 3.2, looping: false, category: 'signature', trackCount: 11 },
+          ],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/rigs/rig-1/render-motion-gif' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      const ids = Array.isArray(input.motionIds) && input.motionIds.length ? input.motionIds : [input.motionId || 'wave_hello']
+      return json(200, {
+        data: {
+          fileName: `rig-1-motion-${ids[0]}.gif`,
+          savedPath: `D:/mock/rig-1-motion-${ids[0]}.gif`,
+          byteLen: 4096,
+          width: input.width ?? 360,
+          height: input.height ?? 480,
+          fps: input.fps ?? 12,
+          motionIds: ids,
+          durationSec: 2.6 * ids.length,
+          ...(input.saveToGallery ? { jobId: JOB, assetId: ASSET } : {}),
+        },
+      })
+    }
     if (url.pathname === '/api/v1/agent/gallery/page') return json(200, { data: { items: [{ jobId: JOB, assetId: ASSET, mediaType: 'image/png' }], nextCursor: null } })
     json(404, { error: { code: 'not_found', message: 'nope' } })
   })
@@ -355,7 +382,7 @@ test('sniff by magic bytes', () => {
   assert.equal(sniffImage(Buffer.from('hello world!')), null)
 })
 
-test('every tool has an object input schema and matches 15-tool Creative Studio surface', () => {
+test('every tool has an object input schema and matches 16-tool Creative Studio surface', () => {
   const expected = [
     'studio_status',
     'studio_describe',
@@ -372,6 +399,7 @@ test('every tool has an object input schema and matches 15-tool Creative Studio 
     'studio_prompt_compile',
     'studio_midi_project',
     'studio_storyboard',
+    'studio_rig_project',
   ]
   assert.deepEqual(TOOLS.map((t) => t.name), expected)
   for (const tool of TOOLS) {
@@ -487,7 +515,7 @@ test('stdio speaks JSON-RPC: initialize, tools/list, tools/call, unknown method'
     const byId = Object.fromEntries(replies.map((r) => [r.id, r]))
     assert.equal(byId[1].result.protocolVersion, '2025-06-18')
     assert.equal(byId[1].result.serverInfo.name, 'creative-studio')
-    assert.equal(byId[2].result.tools.length, 15)
+    assert.equal(byId[2].result.tools.length, 16)
     assert.equal(byId[3].result.isError, false)
     assert.equal(JSON.parse(byId[3].result.content[0].text).data.health.ready, true)
     assert.equal(byId[4].error.code, -32601)
@@ -1316,6 +1344,66 @@ test('studio_storyboard drives full 7-action storyboard lifecycle and blocks pat
       assetId: ASSET,
     })
     assert.equal(badShot.isError, true)
+    assert.equal(core.seen.length, seenBeforeInvalid)
+  } finally { core.server.close() }
+})
+
+test('studio_rig_project supports v2 list_motions and render_motion_gif with bounds guards', async () => {
+  const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
+  const rigTool = byName.studio_rig_project
+  assert.ok(rigTool, 'studio_rig_project must exist in TOOLS')
+  assert.ok(rigTool.inputSchema.properties.action.enum.includes('list_motions'))
+  assert.ok(rigTool.inputSchema.properties.action.enum.includes('render_motion_gif'))
+
+  const core = await fakeCore()
+  try {
+    const client = createStudioClient({ origin: core.origin })
+
+    const listRes = await client.invoke('studio_rig_project', { action: 'list_motions' })
+    assert.equal(listRes.isError, false, listRes.content[0].text)
+    const listData = JSON.parse(listRes.content[0].text).data
+    assert.equal(listData.motions[0].id, 'wave_hello')
+
+    const singleRes = await client.invoke('studio_rig_project', {
+      action: 'render_motion_gif',
+      projectId: 'rig-1',
+      motionId: 'wave_hello',
+      width: 360,
+      height: 480,
+      fps: 12,
+      saveToGallery: true,
+    })
+    assert.equal(singleRes.isError, false, singleRes.content[0].text)
+    const singleData = JSON.parse(singleRes.content[0].text).data
+    assert.deepEqual(singleData.motionIds, ['wave_hello'])
+    assert.equal(singleRes.content.some((c) => c.type === 'image'), true)
+
+    const reelRes = await client.invoke('studio_rig_project', {
+      action: 'render_motion_gif',
+      projectId: 'rig-1',
+      motionIds: ['wave_hello', 'butterfly_twirl'],
+      saveToGallery: false,
+    })
+    assert.equal(reelRes.isError, false, reelRes.content[0].text)
+    const reelData = JSON.parse(reelRes.content[0].text).data
+    assert.deepEqual(reelData.motionIds, ['wave_hello', 'butterfly_twirl'])
+    assert.match(reelData.previewNote, /saveToGallery=false/)
+
+    const seenBeforeInvalid = core.seen.length
+    const tooMany = await client.invoke('studio_rig_project', {
+      action: 'render_motion_gif',
+      projectId: 'rig-1',
+      motionIds: ['a', 'b', 'c', 'd', 'e', 'f', 'g'],
+    })
+    assert.equal(tooMany.isError, true)
+    assert.equal(JSON.parse(tooMany.content[0].text).error.code, 'invalid_request')
+
+    const badId = await client.invoke('studio_rig_project', {
+      action: 'render_motion_gif',
+      projectId: '../escape',
+      motionId: 'wave_hello',
+    })
+    assert.equal(badId.isError, true)
     assert.equal(core.seen.length, seenBeforeInvalid)
   } finally { core.server.close() }
 })

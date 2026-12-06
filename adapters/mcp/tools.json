@@ -972,5 +972,280 @@
         "action"
       ]
     }
+  },
+  {
+    "name": "studio_rig_project",
+    "description": "全链路驱动 SoulRig 纯 Rust 2D 角色绑定与实时动画工坊：创建 16 层规范二次元演示角色（create_demo）、导入标准 Adobe PSD 并自动生成 6+ 层拓扑 Deformer 树与多段链式物理摆锤（import_psd）、单图端云协同自动拆层并一键绑定成 16-31 层标准 PSD 与 SoulRig 模型（decompose_image，支持 industrial_v3 31 层工业拆件引擎、hybrid_cloud 盲区补全自动降级与 local_fast 纯本地零网络极速拆层，并支持热插拔指定任意云端 profileId / model）、列举/读取/删除绑定工程（list / get / delete）、按最新热加载插件与手工语义覆盖重跑自动绑定（auto_rig）、编辑图层语义/左右侧/显隐/透明度/排序/遮罩（update_layer）、更新绑定参数值（update_params）与物理刚度/阻尼/风力/重力（update_physics）、导出开放二进制容器 *.soulrig（export_soulrig）与标准分层 PSD（export_psd）、纯本地软光栅渲染循环物理动画 GIF 并收录作品图库（export_gif）、一键推送到视频工程主轨（push_to_video），以及零重启热加载与启停插件及运行自定义导出器插件（list_plugins / reload_plugins / toggle_plugin / run_exporter_plugin）。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "get",
+            "create_demo",
+            "import_psd",
+            "decompose_image",
+            "auto_rig",
+            "update_layer",
+            "update_params",
+            "update_physics",
+            "export_soulrig",
+            "export_psd",
+            "export_gif",
+            "list_motions",
+            "render_motion_gif",
+            "push_to_video",
+            "list_plugins",
+            "reload_plugins",
+            "toggle_plugin",
+            "run_exporter_plugin",
+            "delete"
+          ],
+          "description": "SoulRig 操作类型（必填）：list / get / create_demo / import_psd / decompose_image / auto_rig / update_layer / update_params / update_physics / export_soulrig / export_psd / export_gif / list_motions / render_motion_gif / push_to_video / list_plugins / reload_plugins / toggle_plugin / run_exporter_plugin / delete。"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标 SoulRig 工程 id（get / auto_rig / update_layer / update_params / update_physics / export_soulrig / export_psd / export_gif / push_to_video / run_exporter_plugin / delete 必填，仅允许 [A-Za-z0-9._-]）。"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "角色绑定工程名称（create_demo / import_psd / decompose_image 可选，≤120 字）。"
+        },
+        "presetId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "自动绑定使用的 rig_preset 插件 id（create_demo / import_psd / decompose_image / auto_rig 可选，例如 yanqing-slow-hair-preset）。"
+        },
+        "psdBase64": {
+          "type": "string",
+          "maxLength": 46000000,
+          "description": "标准 Adobe PSD 文件（8BPS）的 Base64 内容（action=import_psd 时 HTTP 腿必填，stdio 腿可与 psdPath 二选一；解码后上限 32 MiB）。"
+        },
+        "psdPath": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "本机 PSD 文件绝对路径（仅 stdio 腿 action=import_psd 支持，上限 32 MiB；HTTP 腿出于安全边界拒绝读取本机路径）。"
+        },
+        "imageBase64": {
+          "type": "string",
+          "maxLength": 34000000,
+          "description": "单张 PNG/JPEG/WebP 角色原图的 Base64 内容（action=decompose_image 时可与图库 {jobId, assetId} 或 stdio 腿的 imagePath 互斥择一；解码后上限 24 MiB）。"
+        },
+        "imagePath": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "本机 PNG/JPEG/WebP 角色原图绝对路径（仅 stdio 腿 action=decompose_image 可用，上限 24 MiB；HTTP 腿出于安全边界严格拒绝任何非 null 的 imagePath）。"
+        },
+        "jobId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "作品图库原图 jobId UUID（action=decompose_image 时与 assetId 成对提供，直接从图库读取原图拆层）。"
+        },
+        "assetId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "作品图库原图 assetId UUID（action=decompose_image 时与 jobId 成对提供）。"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "industrial_v3",
+            "hybrid_cloud",
+            "local_fast"
+          ],
+          "description": "单图拆层模式（action=decompose_image 可选：industrial_v3 See-through + 云端多渠道 31 层工业拆件引擎，hybrid_cloud 端云协同盲区补全且无渠道时自动回退本地修复器，local_fast 纯本地零网络极速拆层；省略时读取已启用 decomposer 插件配置或默认 hybrid_cloud）。"
+        },
+        "profileId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "云端图像编辑渠道 id（action=decompose_image 且 mode=industrial_v3 / hybrid_cloud 时可选；省略时自动选取首个已配置密钥且支持编辑的渠道，优先 gpt-image-2.6-sunburst）。"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "云端图像编辑模型名（action=decompose_image 且 mode=industrial_v3 / hybrid_cloud 时可选）。"
+        },
+        "targetMaxDim": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2048,
+          "description": "标准化拆层画布最大单边像素尺寸（action=decompose_image 可选，256-2048，hybrid_cloud 默认 1024，industrial_v3 默认 1536）。"
+        },
+        "decomposerPluginId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "指定已启用的 decomposer 插件 id（action=decompose_image 可选，例如 seethrough-industrial-v3 或 soulrig-hybrid-decomposer）。"
+        },
+        "overrides": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "action=auto_rig 时的手工图层语义覆盖映射：{[layerId]: { semantic?, side?, visible? }}。"
+        },
+        "layerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标图层/ArtMesh id（action=update_layer 必填，如 mesh_01）。"
+        },
+        "semantic": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "部位语义 snake_case（update_layer 可选，如 face / hair_front / hair_back / hair_side / eye_white / eye_iris / eye_lash / eye_highlight / eyebrow / mouth_interior / mouth_lip / teeth / tongue / body / neck / accessory）。"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "center",
+            "none"
+          ],
+          "description": "角色左右侧标记（update_layer 可选：left / right / center / none）。"
+        },
+        "visible": {
+          "type": "boolean",
+          "description": "图层是否可见（update_layer 可选）。"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "图层不透明度 0.0-1.0（update_layer 可选）。"
+        },
+        "drawOrder": {
+          "type": "integer",
+          "description": "图层绘制顺序（update_layer 可选，值越大越靠前）。"
+        },
+        "maskMeshes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "description": "Alpha Coverage 柔边遮罩网格 id 列表（update_layer 可选）。"
+        },
+        "invertMask": {
+          "type": "boolean",
+          "description": "是否反转遮罩（update_layer 可选）。"
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "绑定参数键值对映射（action=update_params 必填，如 {\"ParamAngleX\": 12.0, \"ParamEyeLOpen\": 0.8}，自动 clamp 到参数区间，拒绝 NaN/Inf）。"
+        },
+        "groupId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标物理摆锤组 id（action=update_physics 可选，省略则应用到所有物理组）。"
+        },
+        "stiffness": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 5,
+          "description": "物理弹性刚度倍率（action=update_physics 可选，有限数字，服务端自动 clamp 至 0.1-5.0，拒绝 NaN/Inf）。"
+        },
+        "damping": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 20,
+          "description": "空气阻尼系数（action=update_physics 可选，有限数字，服务端自动 clamp 至 0.5-20.0，拒绝 NaN/Inf）。"
+        },
+        "wind": {
+          "type": "number",
+          "minimum": -5,
+          "maximum": 5,
+          "description": "水平风力强度标量（action=update_physics 可选，有限数字，服务端自动 clamp 至 -5.0 到 5.0，拒绝 NaN/Inf）。"
+        },
+        "gravity": {
+          "type": "number",
+          "minimum": -5,
+          "maximum": 5,
+          "description": "垂直重力倍率标量（action=update_physics 可选，有限数字，服务端自动 clamp 至 -5.0 到 5.0，拒绝 NaN/Inf）。"
+        },
+        "motion": {
+          "type": "string",
+          "enum": [
+            "showcase",
+            "head_turn",
+            "blink_smile",
+            "talk_lip_sync",
+            "idle_breath"
+          ],
+          "description": "预览循环动作预设（export_gif / push_to_video 可选，默认 showcase）。"
+        },
+        "motionId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "SoulRig v2 内置 3D 动作 ID（action=render_motion_gif 可选：free_idle / wave_hello / think_chin / happy_cheer / wink_playful / shy_fidget / surprised_recoil / bow_greet / butterfly_twirl / sleepy_yawn；可用 list_motions 查询）。"
+        },
+        "motionIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "description": "多条 3D 动作串联串烧列表（action=render_motion_gif 可选，1-6 条动作 ID，如 [\"wave_hello\", \"wink_playful\", \"shy_fidget\"]）。"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024,
+          "description": "导出宽度像素 64-1024（export_gif / push_to_video 可选，默认 320）。"
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024,
+          "description": "导出高度像素 64-1024（export_gif / push_to_video 可选，默认 400）。"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 30,
+          "description": "导出帧率 4-30（export_gif / push_to_video 可选，默认 12）。"
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 60,
+          "description": "导出帧数 4-60（export_gif / push_to_video 可选，默认 24）。"
+        },
+        "saveToGallery": {
+          "type": "boolean",
+          "description": "export_gif 后是否同时收录到作品图库并在 <=2 MiB 时返回内联预览图（默认 true；false 时仅落盘至 savedPath 并返回 previewNote）。"
+        },
+        "videoProjectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标视频工程 id（action=push_to_video 可选，省略则自动新建视频工程）。"
+        },
+        "pluginId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "目标插件 id（action=toggle_plugin / run_exporter_plugin 必填，如 inochi-json-exporter）。"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "插件启用状态（action=toggle_plugin 必填）。"
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "导出插件输出文件名（action=run_exporter_plugin 可选，仅允许单层安全文件名，固定写入工程 exports/ 目录）。"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
   }
 ]

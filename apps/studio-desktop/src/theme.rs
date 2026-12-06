@@ -1079,26 +1079,26 @@ pub fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool, min_size: egu
     let radius = CornerRadius::same(RADIUS_SMALL);
     let fill = if selected {
         lerp_color(
-            Color32::from_rgba_unmultiplied(134, 126, 240, 102),
-            Color32::from_rgba_unmultiplied(150, 142, 246, 128),
+            Color32::from_rgba_unmultiplied(74, 70, 174, 192),
+            Color32::from_rgba_unmultiplied(90, 86, 194, 212),
             hov,
         )
     } else {
         lerp_color_premultiplied(GLASS_LO, GLASS_HI, hov)
     };
     let stroke = if selected {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(238, 232, 255, (172.0 + 24.0 * hov) as u8))
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(212, 206, 255, (156.0 + 32.0 * hov) as u8))
     } else {
         Stroke::new(1.0_f32, EDGE)
     };
     painter.rect_filled(rect, radius, fill);
     if selected {
-        paint_top_light(painter, rect, RADIUS_SMALL, 0.75 + 0.25 * hov);
+        paint_top_light(painter, rect, RADIUS_SMALL, 0.30 + 0.12 * hov);
         let r_top = (RADIUS_SMALL as f32).min(rect.width() * 0.5).min(rect.height() * 0.5);
         if rect.width() > r_top * 2.0 + 1.0 {
             painter.line_segment(
                 [egui::pos2(rect.left() + r_top, rect.top() + 1.0), egui::pos2(rect.right() - r_top, rect.top() + 1.0)],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 64)),
             );
         }
     }
@@ -1160,7 +1160,10 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool, size: egui:
     let painter = ui.painter();
     let radius = CornerRadius::same(RADIUS_SMALL);
     if enabled {
-        let lift = (20.0 * hov - 8.0 * press).round() as i16;
+        // 深邃月光蓝紫渐变（深钴蓝 rgb(66,86,206) → 紫晶 rgb(104,66,198)），确保纯白文字对比度 ≥ 5.1:1
+        const PRIMARY_LEFT: Color32 = Color32::from_rgb(66, 86, 206);
+        const PRIMARY_RIGHT: Color32 = Color32::from_rgb(104, 66, 198);
+        let lift = (14.0 * hov - 8.0 * press).round() as i16;
         let lift_col = |c: Color32| {
             Color32::from_rgb(
                 (c.r() as i16 + lift).clamp(0, 255) as u8,
@@ -1168,25 +1171,25 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool, size: egui:
                 (c.b() as i16 + lift).clamp(0, 255) as u8,
             )
         };
-        let left_col = lift_col(ACCENT);
-        let right_col = lift_col(VIOLET);
-        // 底层用圆角填充兜底，叠加精确贴合圆角的 GPU 线性水平渐变 Mesh 与顶部弧形高光
+        let left_col = lift_col(PRIMARY_LEFT);
+        let right_col = lift_col(PRIMARY_RIGHT);
+        // 底层用圆角填充兜底，叠加精确贴合圆角的 GPU 线性水平渐变 Mesh 与克制的顶部弧形高光
         painter.rect_filled(rect, radius, lerp_color(left_col, right_col, 0.5));
         if let Some(mesh) = build_rounded_horizontal_gradient_mesh(rect, RADIUS_SMALL, left_col, right_col) {
             painter.add(egui::Shape::mesh(mesh));
         }
-        paint_top_light(painter, rect, RADIUS_SMALL, 0.9 + 0.35 * hov);
+        paint_top_light(painter, rect, RADIUS_SMALL, 0.28 + 0.10 * hov);
         let r_top = (RADIUS_SMALL as f32).min(rect.width() * 0.5).min(rect.height() * 0.5);
         if rect.width() > r_top * 2.0 + 1.0 {
             painter.line_segment(
                 [egui::pos2(rect.left() + r_top, rect.top() + 1.0), egui::pos2(rect.right() - r_top, rect.top() + 1.0)],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (118.0 + 37.0 * hov) as u8)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (64.0 + 28.0 * hov) as u8)),
             );
         }
         painter.rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 240, 255, (138.0 + 57.0 * hov) as u8)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(228, 222, 255, (118.0 + 42.0 * hov) as u8)),
             egui::StrokeKind::Inside,
         );
     } else {
@@ -1369,74 +1372,160 @@ pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     });
 }
 /// 手绘几何图标：不用 emoji，也不引入图标字体。
-/// 每个图元都用同一套线宽与圆角，保证放在一起是一组。
+/// 与 `Section::ALL` 全部 11 个工作台严格一一对应，统一线宽与圆角风格：
+/// 0=创作首页, 1=作品图库, 2=云端生图, 3=设计画板, 4=导演分镜,
+/// 5=视频工坊, 6=编曲工坊, 7=提示词工坊, 8=本地丹房, 9=渠道设置, 10=灵动工坊。
 pub fn glyph(painter: &egui::Painter, center: egui::Pos2, kind: u8, color: Color32) {
     let stroke = Stroke::new(1.3_f32, color);
     let r = 5.5;
     match kind {
-        // 云端生图：一个方框里升起的光点
+        // 0 · 创作首页：屋顶折线 + 居所方框 + 小门
         0 => {
+            let apex = egui::pos2(center.x, center.y - r);
+            let left_eave = egui::pos2(center.x - r, center.y - 0.8);
+            let right_eave = egui::pos2(center.x + r, center.y - 0.8);
+            painter.line_segment([left_eave, apex], stroke);
+            painter.line_segment([apex, right_eave], stroke);
+            let body = egui::Rect::from_min_max(
+                egui::pos2(center.x - r * 0.72, center.y - 1.2),
+                egui::pos2(center.x + r * 0.72, center.y + r * 0.9),
+            );
+            painter.line_segment([body.left_top(), body.left_bottom()], stroke);
+            painter.line_segment([body.right_top(), body.right_bottom()], stroke);
+            painter.line_segment([body.left_bottom(), body.right_bottom()], stroke);
+            painter.line_segment(
+                [egui::pos2(center.x, body.bottom()), egui::pos2(center.x, center.y + 1.8)],
+                stroke,
+            );
+        }
+        // 1 · 作品图库：两张错位叠放的照片框
+        1 => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center + egui::vec2(-1.6, -1.6), egui::vec2(r * 1.55, r * 1.35)),
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center + egui::vec2(1.8, 1.8), egui::vec2(r * 1.55, r * 1.35)),
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        // 2 · 云端生图：画框中升起的四芒星光点
+        2 => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(r * 2.0, r * 1.7)),
                 egui::CornerRadius::same(3),
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            painter.circle_filled(center + egui::vec2(0.0, -1.0), 2.0, color);
+            painter.circle_filled(center + egui::vec2(-2.2, -1.4), 1.5, color);
+            painter.line_segment(
+                [egui::pos2(center.x - r * 0.65, center.y + r * 0.45), egui::pos2(center.x + 0.5, center.y - 0.6)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x + 0.5, center.y - 0.6), egui::pos2(center.x + r * 0.65, center.y + r * 0.45)],
+                stroke,
+            );
         }
-        // 提示词工坊：三条长短不一的横线
-        1 => {
-            for (index, width) in [1.8f32, 1.4, 1.0].iter().enumerate() {
-                let y = center.y - r * 0.6 + index as f32 * 5.0;
-                painter.line_segment(
-                    [egui::pos2(center.x - r, y), egui::pos2(center.x - r + r * 2.0 * width, y)],
-                    stroke,
-                );
+        // 3 · 设计画板：四宫格排版画板块
+        3 => {
+            let gap = 1.2;
+            let cell = r * 0.82;
+            let rects = [
+                egui::Rect::from_min_size(egui::pos2(center.x - cell - gap * 0.5, center.y - cell - gap * 0.5), egui::vec2(cell, cell * 1.2)),
+                egui::Rect::from_min_size(egui::pos2(center.x + gap * 0.5, center.y - cell - gap * 0.5), egui::vec2(cell, cell * 0.75)),
+                egui::Rect::from_min_size(egui::pos2(center.x - cell - gap * 0.5, center.y + gap * 0.7), egui::vec2(cell, cell * 0.75)),
+                egui::Rect::from_min_size(egui::pos2(center.x + gap * 0.5, center.y - cell * 0.15), egui::vec2(cell, cell * 1.15)),
+            ];
+            for rect in rects {
+                painter.rect_stroke(rect, egui::CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
             }
         }
-        // 本地丹房：炉膛（圆 + 中心点）
-        2 => {
-            painter.circle_stroke(center, r * 0.9, stroke);
-            painter.circle_filled(center, 2.2, color);
+        // 4 · 导演分镜：场记板（顶部斜纹打板条 + 镜框）
+        4 => {
+            let box_rect = egui::Rect::from_center_size(center, egui::vec2(r * 2.0, r * 1.7));
+            painter.rect_stroke(box_rect, egui::CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let bar_y = box_rect.top() + 3.4;
+            painter.line_segment([egui::pos2(box_rect.left(), bar_y), egui::pos2(box_rect.right(), bar_y)], stroke);
+            painter.line_segment([egui::pos2(center.x - 2.6, box_rect.top()), egui::pos2(center.x - 1.0, bar_y)], stroke);
+            painter.line_segment([egui::pos2(center.x + 1.4, box_rect.top()), egui::pos2(center.x + 3.0, bar_y)], stroke);
         }
-        // 视频剪辑：胶片两孔
-        3 => {
+        // 5 · 视频工坊：胶片框 + 中央播放三角
+        5 => {
             painter.rect_stroke(
-                egui::Rect::from_center_size(center, egui::vec2(r * 2.0, r * 1.4)),
+                egui::Rect::from_center_size(center, egui::vec2(r * 2.05, r * 1.55)),
                 egui::CornerRadius::same(3),
                 stroke,
                 egui::StrokeKind::Inside,
             );
+            let tri = vec![
+                egui::pos2(center.x - 2.0, center.y - 2.6),
+                egui::pos2(center.x + 3.0, center.y),
+                egui::pos2(center.x - 2.0, center.y + 2.6),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        // 6 · 编曲工坊：双八分音符（连梁 + 双符干 + 双实心符头）
+        6 => {
+            let left_head = egui::pos2(center.x - 3.0, center.y + 3.2);
+            let right_head = egui::pos2(center.x + 2.6, center.y + 2.0);
+            let left_top = egui::pos2(left_head.x + 1.4, center.y - 3.6);
+            let right_top = egui::pos2(right_head.x + 1.4, center.y - 4.8);
+            painter.line_segment([egui::pos2(left_head.x + 1.4, left_head.y), left_top], stroke);
+            painter.line_segment([egui::pos2(right_head.x + 1.4, right_head.y), right_top], stroke);
+            painter.line_segment([left_top, right_top], Stroke::new(1.8_f32, color));
+            painter.circle_filled(left_head, 2.0, color);
+            painter.circle_filled(right_head, 2.0, color);
+        }
+        // 7 · 提示词工坊：三条长短不一的文本行 + 右下角星点
+        7 => {
+            for (index, width) in [1.85f32, 1.45, 0.95].iter().enumerate() {
+                let y = center.y - r * 0.65 + index as f32 * 4.2;
+                painter.line_segment(
+                    [egui::pos2(center.x - r, y), egui::pos2(center.x - r + r * width, y)],
+                    stroke,
+                );
+            }
+            painter.circle_filled(egui::pos2(center.x + r * 0.65, center.y + r * 0.55), 1.6, color);
+        }
+        // 8 · 本地丹房：丹炉圆环 + 中心炽点 + 顶部炉耳
+        8 => {
+            painter.circle_stroke(center + egui::vec2(0.0, 0.8), r * 0.82, stroke);
+            painter.circle_filled(center + egui::vec2(0.0, 0.8), 2.0, color);
             painter.line_segment(
-                [egui::pos2(center.x - r * 0.5, center.y - r * 0.4), egui::pos2(center.x - r * 0.5, center.y + r * 0.4)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(center.x + r * 0.5, center.y - r * 0.4), egui::pos2(center.x + r * 0.5, center.y + r * 0.4)],
+                [egui::pos2(center.x - 2.6, center.y - r * 0.92), egui::pos2(center.x + 2.6, center.y - r * 0.92)],
                 stroke,
             );
         }
-        // 作品图库：两张叠起来的照片（后一张错位，读作"多张"）
-        5 => {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(center + egui::vec2(-1.5, -1.5), egui::vec2(r * 1.6, r * 1.4)),
-                egui::CornerRadius::same(2),
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            painter.rect_stroke(
-                egui::Rect::from_center_size(center + egui::vec2(1.8, 1.8), egui::vec2(r * 1.6, r * 1.4)),
-                egui::CornerRadius::same(2),
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-        }
-        // 渠道设置：滑块
-        _ => {
+        // 9 · 渠道设置：双轨滑块
+        9 => {
             painter.line_segment([egui::pos2(center.x - r, center.y - 3.0), egui::pos2(center.x + r, center.y - 3.0)], stroke);
             painter.circle_filled(egui::pos2(center.x + 2.0, center.y - 3.0), 2.2, color);
             painter.line_segment([egui::pos2(center.x - r, center.y + 3.5), egui::pos2(center.x + r, center.y + 3.5)], stroke);
             painter.circle_filled(egui::pos2(center.x - 3.0, center.y + 3.5), 2.2, color);
+        }
+        // 10 · 灵动工坊：对称几何月光蝴蝶 / 灵动菱翼
+        _ => {
+            let body_top = egui::pos2(center.x, center.y - r * 0.56);
+            let body_mid = egui::pos2(center.x, center.y + 0.5);
+            let body_bot = egui::pos2(center.x, center.y + r * 0.68);
+            painter.line_segment([body_top, body_bot], stroke);
+            for side in [-1.0_f32, 1.0_f32] {
+                let upper_tip = egui::pos2(center.x + side * r * 1.02, center.y - r * 0.78);
+                let upper_outer = egui::pos2(center.x + side * r * 0.84, center.y + 0.55);
+                let lower_tip = egui::pos2(center.x + side * r * 0.54, center.y + r * 0.92);
+                painter.line_segment([egui::pos2(center.x, center.y - 0.8), upper_tip], stroke);
+                painter.line_segment([upper_tip, upper_outer], stroke);
+                painter.line_segment([upper_outer, body_mid], stroke);
+                painter.line_segment([upper_outer, lower_tip], stroke);
+                painter.line_segment([lower_tip, body_bot], stroke);
+                painter.circle_filled(egui::pos2(center.x + side * 1.7, center.y - r * 0.94), 0.95, color);
+            }
+            painter.circle_filled(egui::pos2(center.x, center.y - 0.35), 1.35, color);
         }
     }
 }
@@ -1462,14 +1551,19 @@ pub fn star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32)
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// 分类色：每个入口一个低饱和色，只做识别用，不做装饰。
-pub const ENTRY_TINTS: [Color32; 6] = [
-    Color32::from_rgb(96, 156, 240),
-    Color32::from_rgb(126, 200, 168),
-    Color32::from_rgb(226, 168, 108),
-    Color32::from_rgb(180, 150, 228),
-    Color32::from_rgb(150, 168, 196),
-    Color32::from_rgb(238, 176, 196),
+/// 分类色：与 `Section::ALL` 全部 11 个入口一一对应，低饱和月光宝石色系只做识别用。
+pub const ENTRY_TINTS: [Color32; 11] = [
+    Color32::from_rgb(168, 186, 255), // 0 创作首页
+    Color32::from_rgb(238, 176, 196), // 1 作品图库
+    Color32::from_rgb(112, 174, 248), // 2 云端生图
+    Color32::from_rgb(120, 212, 186), // 3 设计画板
+    Color32::from_rgb(240, 186, 122), // 4 导演分镜
+    Color32::from_rgb(192, 152, 242), // 5 视频工坊
+    Color32::from_rgb(126, 206, 236), // 6 编曲工坊
+    Color32::from_rgb(144, 212, 156), // 7 提示词工坊
+    Color32::from_rgb(236, 152, 128), // 8 本地丹房
+    Color32::from_rgb(164, 180, 212), // 9 渠道设置
+    Color32::from_rgb(132, 224, 214), // 10 灵动工坊（月光浅碧）
 ];
 
 /// 一张入口卡：图标 + 标题 + 说明 + 分类色点，悬停时整卡抬升。
@@ -1863,11 +1957,15 @@ pub fn entry_card_sized(ui: &mut egui::Ui, index: usize, card_size: egui::Vec2, 
             Color32::from_rgba_unmultiplied(8, 6, 30, alpha),
         );
     }
-    // ★ 静息态也要有层次，且悬停时丝滑过渡到 GLASS_HI（消除 0.35 处硬切换闪烁）。
-    let card_fill = lerp_color_premultiplied(GLASS, GLASS_HI, hover_clamped);
+    // ★ 深色半透明月光衬底（静息→悬停平滑提亮），在首页明亮人物/月亮高光背景上依然保证文字高对比度
+    let card_fill = lerp_color(
+        Color32::from_rgba_unmultiplied(24, 23, 58, 182),
+        Color32::from_rgba_unmultiplied(38, 36, 84, 210),
+        hover_clamped,
+    );
     painter.rect_filled(body, radius, card_fill);
-    // 贴合圆角的顶部弧形漫反射高光（0px 越出圆角顶角）
-    paint_top_light(painter, body, RADIUS_CARD, 1.0 + 0.35 * hover_clamped);
+    // 贴合圆角的克制顶部弧形漫反射高光（0px 越出圆角顶角，且不压淡白字）
+    paint_top_light(painter, body, RADIUS_CARD, 0.34 + 0.16 * hover_clamped);
     // 描边分两层：外面一层珠光切边，里面一层玻璃边缘折射。
     painter.rect_stroke(body, radius, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
     // 边缘折射：玻璃的「厚度」来自这一圈，而不是描边本身。

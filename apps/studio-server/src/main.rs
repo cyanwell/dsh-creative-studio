@@ -2,6 +2,7 @@ mod comfy_routes;
 mod mcp_routes;
 mod midi_routes;
 mod prompt_routes;
+mod rig_routes;
 mod storyboard_routes;
 mod video_routes;
 
@@ -38,6 +39,7 @@ struct AppState {
     video: Option<video_routes::VideoRouteState>,
     midi: Arc<studio_core::midi_service::MidiService>,
     storyboard: Arc<studio_core::storyboard_service::StoryboardService>,
+    rig: Arc<rig_routes::RigService>,
     activity: Arc<studio_core::agent_activity::AgentActivityLog>,
     thumbnail_slots: Arc<Semaphore>,
 }
@@ -1837,6 +1839,12 @@ fn app_router(state: AppState) -> Router {
         midi: state.midi.clone(),
         activity: state.activity.clone(),
     };
+    let rig_state = rig_routes::RigRouteState {
+        core: state.core.clone(),
+        rig: state.rig.clone(),
+        video: video.as_ref().map(|v| v.video.clone()),
+        activity: state.activity.clone(),
+    };
     let router = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
@@ -1855,6 +1863,11 @@ fn app_router(state: AppState) -> Router {
         .merge(storyboard_routes::router_with_state(storyboard_state.clone()))
         .merge(
             storyboard_routes::agent_router_with_state(storyboard_state)
+                .route_layer(middleware::from_fn(authorize_agent)),
+        )
+        .merge(rig_routes::router_with_state(rig_state.clone()))
+        .merge(
+            rig_routes::agent_router_with_state(rig_state)
                 .route_layer(middleware::from_fn(authorize_agent)),
         );
     match video {
@@ -1888,6 +1901,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storyboard = Arc::new(studio_core::storyboard_service::StoryboardService::open_at(
         core.data_dir().to_path_buf(),
     )?);
+    let rig = Arc::new(rig_routes::RigService::open_at(
+        core.data_dir().to_path_buf(),
+    )?);
     let activity = Arc::new(studio_core::agent_activity::AgentActivityLog::new());
     let state = AppState {
         core,
@@ -1895,6 +1911,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         video,
         midi,
         storyboard,
+        rig,
         activity,
         thumbnail_slots: Arc::new(Semaphore::new(2)),
     };
@@ -1941,6 +1958,9 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            rig: Arc::new(
+                rig_routes::RigService::open_at(core.data_dir().to_path_buf()).unwrap(),
+            ),
             activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
         });
@@ -1979,6 +1999,9 @@ mod tests {
                     core.data_dir().to_path_buf(),
                 )
                 .unwrap(),
+            ),
+            rig: Arc::new(
+                rig_routes::RigService::open_at(core.data_dir().to_path_buf()).unwrap(),
             ),
             activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
@@ -2048,7 +2071,7 @@ mod tests {
 
         let (_, response) = request(address, "POST", "/mcp", None, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
         let tools = json_body(&response)["result"]["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 15);
+        assert_eq!(tools, 16);
 
         let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"studio_status","arguments":{}}}"#;
         let (_, response) = request(address, "POST", "/mcp", None, call).await;
@@ -2371,6 +2394,9 @@ mod tests {
                     core.data_dir().to_path_buf(),
                 )
                 .unwrap(),
+            ),
+            rig: Arc::new(
+                rig_routes::RigService::open_at(core.data_dir().to_path_buf()).unwrap(),
             ),
             activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
@@ -3186,6 +3212,653 @@ mod tests {
         assert_eq!(after_clear["entries"].as_array().unwrap().len(), 0);
         assert_eq!(after_clear["latestSeq"], latest_before_clear);
 
+        server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn soulrig_http_routes_psd_roundtrip_hot_reload_plugin_and_mcp_end_to_end() {
+        let (address, server, core, dir) = start_mock_server_with_video(true).await;
+
+        // 1. Protected Bearer 路由鉴权保护
+        let (status, _) = request(address, "GET", "/api/v1/rigs", None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+        let (status, resp) =
+            request(address, "GET", "/api/v1/rigs", Some("mock-api-token"), "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert_eq!(json_body(&resp)["data"]["projects"].as_array().unwrap().len(), 0);
+
+        // 2. 创建演示角色（201 Created）
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/demo",
+            None,
+            r#"{"name":"端到端砚青角色","presetId":"yanqing-slow-hair-preset"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{resp}");
+        let created = json_body(&resp)["data"]["project"].clone();
+        let pid = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["name"], "端到端砚青角色");
+        assert_eq!(created["presetId"], "yanqing-slow-hair-preset");
+        assert_eq!(created["canvasWidth"], 512);
+        assert_eq!(created["canvasHeight"], 640);
+        let layer0_id = created["layers"][0]["id"].as_str().unwrap().to_owned();
+
+        // 3. 导出 .soulrig 二进制流与落盘 JSON
+        let (status, hdrs, soulrig_bin) = request_raw(
+            address,
+            "GET",
+            &format!("/api/v1/agent/rigs/{pid}/export/soulrig"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(hdrs.to_ascii_lowercase().contains("application/octet-stream"));
+        assert!(soulrig_bin.starts_with(b"SOULRIG1"));
+
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/rigs/{pid}/export/soulrig"),
+            None,
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let exp_rig = json_body(&resp)["data"].clone();
+        assert_eq!(exp_rig["byteLen"].as_u64().unwrap() as usize, soulrig_bin.len());
+        assert_eq!(exp_rig["crc32Hex"].as_str().unwrap().len(), 8);
+
+        // 4. 导出分层 PSD 二进制流并执行 import-psd 往返（同时验证非 8BPS 被拒绝）
+        let (status, hdrs, psd_bin) = request_raw(
+            address,
+            "GET",
+            &format!("/api/v1/agent/rigs/{pid}/export/psd"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(hdrs.to_ascii_lowercase().contains("image/vnd.adobe.photoshop"));
+        assert!(psd_bin.starts_with(b"8BPS"));
+
+        let bad_psd_body = serde_json::json!({
+            "name": "坏文件",
+            "psdBase64": midi_routes::base64_encode(b"NOT_A_PSD_HEADER")
+        })
+        .to_string();
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/import-psd",
+            None,
+            &bad_psd_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        let reimport_body = serde_json::json!({
+            "name": "往返再导入角色",
+            "psdBase64": midi_routes::base64_encode(&psd_bin)
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/import-psd",
+            None,
+            &reimport_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{resp}");
+        let reimported = json_body(&resp)["data"]["project"].clone();
+        let reimported_id = reimported["id"].as_str().unwrap().to_owned();
+        assert_ne!(reimported_id, pid);
+        assert_eq!(reimported["stats"]["layerCount"], created["stats"]["layerCount"]);
+
+        // 5. auto-rig 重跑 + overrides + 参数/物理校验（拒绝 Inf）
+        let autorig_body = serde_json::json!({
+            "overrides": {
+                layer0_id.clone(): { "semantic": "hair_back", "visible": false }
+            }
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/rigs/{pid}/auto-rig"),
+            None,
+            &autorig_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16(), "{resp}");
+        assert_eq!(json_body(&resp)["data"]["project"]["layers"][0]["visible"], false);
+
+        // 恢复图层可见性用于渲染
+        let (status, _) = request(
+            address,
+            "PUT",
+            &format!("/api/v1/agent/rigs/{pid}/layers/{layer0_id}"),
+            None,
+            r#"{"visible":true,"opacity":0.95}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+
+        // 正常更新参数不得篡改出厂 default
+        let (status, resp) = request(
+            address,
+            "PUT",
+            &format!("/api/v1/agent/rigs/{pid}/parameters"),
+            None,
+            r#"{"values":{"ParamAngleX":15.0}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let param_angle_x = json_body(&resp)["data"]["project"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "ParamAngleX")
+            .unwrap()
+            .clone();
+        assert_eq!(param_angle_x["value"], 15.0);
+        assert_eq!(param_angle_x["default"], 0.0);
+
+        // 拒绝极大溢出 Inf 参数
+        let (status, _) = request(
+            address,
+            "PUT",
+            &format!("/api/v1/agent/rigs/{pid}/parameters"),
+            None,
+            r#"{"values":{"ParamAngleX":1e40}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        let (status, _) = request(
+            address,
+            "PUT",
+            &format!("/api/v1/agent/rigs/{pid}/physics"),
+            None,
+            r#"{"damping":1e40}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        // 6. render-frame 输出真实 PNG + export/gif 入图库 + push-to-video 挂入视频工程
+        let (status, hdrs, frame_png) = request_raw(
+            address,
+            "POST",
+            &format!("/api/v1/agent/rigs/{pid}/render-frame"),
+            None,
+            r#"{"width":160,"height":200,"transparent":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert!(hdrs.to_ascii_lowercase().contains("image/png"));
+        assert!(frame_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/rigs/{pid}/push-to-video"),
+            None,
+            r#"{"motion":"idle_breath","width":128,"height":160,"fps":8,"frames":6}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16(), "{resp}");
+        let pushed = json_body(&resp)["data"].clone();
+        assert_eq!(pushed["attached"], true);
+        assert!(pushed["videoProjectId"].as_str().is_some());
+        assert!(pushed["jobId"].as_str().is_some());
+        assert!(pushed["assetId"].as_str().is_some());
+
+        // 7. 零重启热加载新插件并在同一运行实例上直接执行插件导出
+        let (status, resp) = request(address, "GET", "/api/v1/agent/rig-plugins", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let plugins_dir =
+            std::path::PathBuf::from(json_body(&resp)["data"]["pluginsDir"].as_str().unwrap());
+        let new_plugin_dir = plugins_dir.join("runtime-hot-exporter");
+        std::fs::create_dir_all(&new_plugin_dir).unwrap();
+        std::fs::write(
+            new_plugin_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "runtime-hot-exporter",
+                "name": "运行期热加载导出器",
+                "version": "1.0.0",
+                "kind": "exporter",
+                "enabled": true,
+                "description": "无需重启服务即可被加载并导出",
+                "config": { "mode": "inochi_json" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (status, resp) =
+            request(address, "POST", "/api/v1/agent/rig-plugins/reload", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let reload_data = json_body(&resp)["data"].clone();
+        assert!(reload_data["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "runtime-hot-exporter"));
+
+        let (status, resp) = request(
+            address,
+            "POST",
+            &format!("/api/v1/agent/rigs/{pid}/export/plugin/runtime-hot-exporter"),
+            None,
+            r#"{"fileName":"hot-puppet.json"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16(), "{resp}");
+        let export_out = json_body(&resp)["data"]["outcome"].clone();
+        assert_eq!(export_out["pluginId"], "runtime-hot-exporter");
+        assert!(export_out["bytesWritten"].as_u64().unwrap() > 100);
+        assert!(std::path::Path::new(export_out["outputPath"].as_str().unwrap()).is_file());
+
+        // 8. 路径穿越与 Windows 保留设备名拦截 + MCP HTTP 通道与 Activity 账本验证
+        for bad_export_name in ["../escape.json", "CON", "NUL.json", "COM1.json"] {
+            let (status, _) = request(
+                address,
+                "POST",
+                &format!("/api/v1/agent/rigs/{pid}/export/plugin/runtime-hot-exporter"),
+                None,
+                &serde_json::json!({ "fileName": bad_export_name }).to_string(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+                "expected bad fileName {bad_export_name:?} to return 422"
+            );
+        }
+
+        for bad_id in ["bad..id", "CON", "NUL", "AUX"] {
+            let (status, _) = request(
+                address,
+                "GET",
+                &format!("/api/v1/agent/rigs/{bad_id}"),
+                None,
+                "",
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+                "expected bad projectId {bad_id:?} to return 422"
+            );
+        }
+
+        // 验证各变更/导出 HTTP 路由均已记入 activity 账本（与 MCP 粒度一致）
+        let (status, act_resp) =
+            request(address, "GET", "/api/v1/agent/activity?limit=30", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let act_entries = json_body(&act_resp)["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .clone();
+        for expected_action in [
+            "create_demo",
+            "export_soulrig",
+            "import_psd",
+            "auto_rig",
+            "update_layer",
+            "update_params",
+            "push_to_video",
+            "reload_plugins",
+            "run_exporter_plugin",
+        ] {
+            assert!(
+                act_entries
+                    .iter()
+                    .any(|e| e["tool"] == "studio_rig_project" && e["action"] == expected_action),
+                "activity 账本缺少 HTTP 动作 {expected_action}"
+            );
+        }
+
+        let mcp_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_rig_project",
+                "arguments": { "action": "list" }
+            }
+        })
+        .to_string();
+        let (status, resp) = request(address, "POST", "/mcp", None, &mcp_call).await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let mcp_res = json_body(&resp)["result"].clone();
+        assert_eq!(mcp_res["isError"], false);
+        let mcp_payload: serde_json::Value =
+            serde_json::from_str(mcp_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mcp_payload["data"]["projects"].as_array().unwrap().len(), 2);
+
+        // 9. 删除往返导入工程
+        let (status, resp) = request(
+            address,
+            "DELETE",
+            &format!("/api/v1/agent/rigs/{reimported_id}"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        assert_eq!(json_body(&resp)["data"]["deleted"], true);
+
+        server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn soulrig_phase2_decompose_image_http_hybrid_fallback_and_cloud_mock_end_to_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (address, server, core, dir) = start_mock_server_with_video(true).await;
+
+        // 构造真实透明底二次元正面立绘 PNG（512x640）
+        let (demo_doc, _, _) = studio_rig::create_demo_rig("拆层原图立绘", None).unwrap();
+        let evaluated = studio_rig::eval::RigRuntime::evaluate_with_params(
+            &demo_doc,
+            &demo_doc.default_param_map(),
+            Vec::new(),
+        );
+        let demo_png =
+            studio_rig::raster::render_frame_png(&demo_doc, &evaluated, 512, 640, None).unwrap();
+        let demo_b64 = midi_routes::base64_encode(&demo_png);
+
+        // 1. Bearer 路由 /api/v1/rigs/decompose-image 必须鉴权
+        let local_req_body = serde_json::json!({
+            "name": "本地极速拆层角色",
+            "imageBase64": demo_b64,
+            "mode": "local_fast",
+            "targetMaxDim": 512
+        })
+        .to_string();
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v1/rigs/decompose-image",
+            None,
+            &local_req_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+        // 2. 非法格式（GIF 魔数）与互斥输入拦截
+        let gif_body = serde_json::json!({
+            "imageBase64": midi_routes::base64_encode(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"),
+            "mode": "local_fast"
+        })
+        .to_string();
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/decompose-image",
+            None,
+            &gif_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        let half_gallery_body = serde_json::json!({
+            "jobId": Uuid::new_v4().to_string(),
+            "mode": "local_fast"
+        })
+        .to_string();
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/decompose-image",
+            None,
+            &half_gallery_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        // 显式传入越界 targetMaxDim（<256 或 >2048）必须返回 422，严禁静默 clamp
+        for bad_dim in [128u32, 4096u32] {
+            let bad_dim_body = serde_json::json!({
+                "imageBase64": demo_b64,
+                "mode": "local_fast",
+                "targetMaxDim": bad_dim
+            })
+            .to_string();
+            let (status, resp) = request(
+                address,
+                "POST",
+                "/api/v1/agent/rigs/decompose-image",
+                None,
+                &bad_dim_body,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+                "targetMaxDim={bad_dim} 应返回 422：{resp}"
+            );
+        }
+
+        // 3. POST /api/v1/agent/rigs/decompose-image（local_fast 纯单图拆出 16+ 层并原子落盘全部 5 个文件）
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/decompose-image",
+            None,
+            &local_req_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{resp}");
+        let fast_data = json_body(&resp)["data"].clone();
+        let fast_pid = fast_data["project"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(fast_data["project"]["name"], "本地极速拆层角色");
+        assert!(
+            fast_data["project"]["stats"]["layerCount"].as_u64().unwrap() >= 16,
+            "local_fast 应拆出 >=16 层，实际={}",
+            fast_data["project"]["stats"]["layerCount"]
+        );
+        let fast_rep = &fast_data["decomposeReport"];
+        assert_eq!(fast_rep["mode"], "local_fast");
+        assert_eq!(fast_rep["hadTransparentBg"], true);
+        assert!(fast_rep["layerCount"].as_u64().unwrap() >= 16);
+        assert!(fast_rep["cloudProfileUsed"].is_null());
+        assert!(fast_rep["cloudModelUsed"].is_null());
+        assert_eq!(fast_rep["cloudHits"], 0);
+        assert_eq!(fast_rep["cloudFallbacks"], 4);
+        assert_eq!(fast_rep["auxReports"].as_array().unwrap().len(), 4);
+
+        let fast_dir = dir.join("rigs").join(&fast_pid);
+        assert!(std::fs::read(fast_dir.join("source.png")).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(std::fs::read(fast_dir.join("source.psd")).unwrap().starts_with(b"8BPS"));
+        assert!(std::fs::read(fast_dir.join("model.soulrig")).unwrap().starts_with(b"SOULRIG1"));
+        assert!(fast_dir.join("meta.json").is_file());
+        let saved_report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fast_dir.join("decompose_report.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_report["mode"], "local_fast");
+        assert_eq!(saved_report["layerCount"], fast_rep["layerCount"]);
+
+        // 验证活动账本已记录 decompose_image
+        let (status, act_resp) =
+            request(address, "GET", "/api/v1/agent/activity?limit=10", None, "").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let acts = json_body(&act_resp)["data"]["entries"].as_array().unwrap().clone();
+        assert!(
+            acts.iter().any(|e| e["tool"] == "studio_rig_project"
+                && e["action"] == "decompose_image"
+                && e["targetId"] == fast_pid
+                && e["ok"] == true),
+            "activity 账本缺少 decompose_image 记录"
+        );
+
+        // 4. hybrid_cloud 在无云端渠道配置时优雅降级不崩溃并上报清晰中文 warning
+        let hybrid_fallback_body = serde_json::json!({
+            "name": "端云无渠道降级角色",
+            "imageBase64": demo_b64,
+            "mode": "hybrid_cloud",
+            "targetMaxDim": 512
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/agent/rigs/decompose-image",
+            None,
+            &hybrid_fallback_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{resp}");
+        let fb_data = json_body(&resp)["data"].clone();
+        assert_eq!(fb_data["decomposeReport"]["mode"], "hybrid_cloud");
+        assert!(fb_data["decomposeReport"]["cloudProfileUsed"].is_null());
+        assert_eq!(fb_data["decomposeReport"]["cloudHits"], 0);
+        let fb_warnings = fb_data["decomposeReport"]["warnings"].as_array().unwrap();
+        assert!(!fb_warnings.is_empty(), "无云端渠道时必须上报中文降级 warning");
+        assert!(fb_warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("回退"))));
+
+        // 5. 配置本地 mock OpenAI-compat 图像编辑渠道，端到端实测端云协同并发调度 + 单路容错脱敏
+        let mock_secret = format!("{}{}", "sk-mock-decompose-", "never-leak-778899");
+        let mock_calls = Arc::new(AtomicUsize::new(0));
+        let mock_b64_reply = demo_b64.clone();
+        let mock_secret_echo = mock_secret.clone();
+        let mock_calls_for_route = mock_calls.clone();
+        let mock_app = Router::new().route(
+            "/v1/images/edits",
+            post(move |_body: axum::body::Bytes| {
+                let seq = mock_calls_for_route.fetch_add(1, Ordering::SeqCst);
+                let reply_b64 = mock_b64_reply.clone();
+                let secret_echo = mock_secret_echo.clone();
+                async move {
+                    if seq == 0 {
+                        // 首路模拟 400 错误并故意回显模拟密钥，验证局部降级且绝不泄露密钥
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": {
+                                    "message": format!("mock slot failure with Bearer {secret_echo}")
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "data": [{ "b64_json": reply_b64 }]
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        core.upsert_profile(
+            "gpt-image-2.6-sunburst",
+            ProfileUpsertRequest {
+                label: "Mock Sunburst Edit".into(),
+                provider: "openai-compat".into(),
+                base_url: format!("http://{mock_addr}/v1"),
+                model: "gpt-image-2.6-sunburst".into(),
+                text_model: None,
+                models: serde_json::from_value(serde_json::json!({
+                    "gpt-image-2.6-sunburst": {
+                        "sizes": ["1024x1024"],
+                        "sizeTable": {},
+                        "supportsCustomSize": true,
+                        "qualities": [],
+                        "outputFormats": ["png"],
+                        "gifSupport": false,
+                        "editSupport": true,
+                        "extraBody": null
+                    }
+                }))
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        core.store_provider_credential("gpt-image-2.6-sunburst", &mock_secret)
+            .unwrap();
+
+        let hybrid_live_body = serde_json::json!({
+            "name": "端云协同真实配准角色",
+            "imageBase64": demo_b64,
+            "mode": "hybrid_cloud",
+            "targetMaxDim": 512
+        })
+        .to_string();
+        let (status, resp) = request(
+            address,
+            "POST",
+            "/api/v1/rigs/decompose-image",
+            Some("mock-api-token"),
+            &hybrid_live_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{resp}");
+        assert!(!resp.contains(&mock_secret), "响应中绝对禁止泄露云端凭据！");
+        let live_data = json_body(&resp)["data"].clone();
+        let live_rep = &live_data["decomposeReport"];
+        assert_eq!(live_rep["mode"], "hybrid_cloud");
+        assert_eq!(live_rep["cloudProfileUsed"], "gpt-image-2.6-sunburst");
+        assert_eq!(live_rep["cloudModelUsed"], "gpt-image-2.6-sunburst");
+        assert!(
+            live_rep["cloudHits"].as_u64().unwrap() >= 2,
+            "端云协同其余成功槽位应通过 NCC 配准命中 cloud_aligned，report={live_rep}"
+        );
+        assert!(
+            live_rep["cloudFallbacks"].as_u64().unwrap() >= 1,
+            "模拟失败的槽位应自然回退本地修复器"
+        );
+        assert!(
+            !live_rep["warnings"].as_array().unwrap().is_empty(),
+            "单路失败应记录到 warnings"
+        );
+
+        // 核心回归断言 [H2]：端云协同补全走零落库临时通道，拆层完毕后 gallery_recent 严禁多出任何云端补全半成品图！
+        let (gal_status, gal_resp) = request(
+            address,
+            "GET",
+            "/api/v1/gallery/recent?limit=32",
+            Some("mock-api-token"),
+            "",
+        )
+        .await;
+        assert_eq!(gal_status, StatusCode::OK.as_u16(), "{gal_resp}");
+        let gal_items = json_body(&gal_resp)["data"]["items"]
+            .as_array()
+            .expect("gallery_recent.items must be array")
+            .clone();
+        assert!(
+            gal_items.is_empty(),
+            "端云拆层临时补全图严禁污染 gallery_recent，实际={gal_items:?}"
+        );
+        assert!(
+            core.gallery_recent(32, None).unwrap().items.is_empty(),
+            "core.gallery_recent 必须保持为空"
+        );
+        assert!(
+            !dir.join("assets").exists(),
+            "云端盲区补全不得在 assets/ 目录残留任何半成品图像"
+        );
+
+        mock_task.abort();
         server.abort();
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);

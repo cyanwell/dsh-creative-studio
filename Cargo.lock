@@ -722,6 +722,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "studio-rig",
  "uuid",
  "zeroize",
 ]
@@ -3091,6 +3092,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "studio-rig"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "glow",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "studio-server"
 version = "0.1.0"
 dependencies = [
@@ -3100,6 +3117,7 @@ dependencies = [
  "serde_json",
  "studio-api",
  "studio-core",
+ "studio-rig",
  "tokio",
  "tower-http",
  "tracing",

@@ -1,6 +1,6 @@
-# DSH Creative Studio v4
+# DSH Creative Studio v4.1
 
-**纯 Rust + egui/eframe 原生打造的 Windows 多模态 AI 创作工作台**——零 Electron、零 WebView 网页套壳，毫秒级冷启，一站打通 **云端/本地生图、3D 星环图库、无限设计画板、纯 Rust MIDI 多轨编曲、四轨 NVENC 视频剪辑、HTML 代码动画渲染、导演分镜流水线** 与 **15 项标准 MCP 智能体共创工具**。
+**纯 Rust + egui/eframe 原生打造的 Windows 多模态 AI 创作工作台**——零 Electron、零 WebView 网页套壳，毫秒级冷启，一站打通 **云端/本地生图、3D 星环图库、无限设计画板、纯 Rust MIDI 多轨编曲、四轨 NVENC 视频剪辑、HTML 代码动画渲染、导演分镜流水线、SoulRig 工业 31 层 Live2D 3D 绑定工坊** 与 **16 项标准 MCP 智能体共创工具**。
 
 - **独立可用**：Rust Core 提供本机回环 HTTP API；原生桌面端直连 Core，不开任何宿主或 Agent 也可完整使用。
 - **Agent 原生共创**：暴露宿主无关的标准 MCP 工具面（stdio 与 Core HTTP `/mcp` 双通道，共享同一份 [`adapters/mcp/tools.json`](adapters/mcp/tools.json)），可接入 Antigravity、Claude Code、Codex、DSH 等多宿主协同编排，同时所有修改自动进入桌面端「Agent 共创实况舱」并支持撤回。
@@ -12,11 +12,11 @@
 
 | 指标 | 实测值 | 说明 |
 |---|---|---|
-| **纯 Rust 源码规模** | **60 个 `.rs` 文件 · 124,835 行**（117,350 非空行） | 桌面端 + 本地 Core 服务端 + API + 提示词内核全纯 Rust |
-| **适配与桥接脚本** | **8 个 `.js/.mjs` 文件 · 4,926 行** | 宿主无关 MCP Server、DSH Host 桥接与 HTML 动画渲染器 |
-| **Release 可执行体积** | **桌面端 26.86 MiB + Core 31.41 MiB** | `dsh-creative-studio.exe` + `studio-server.exe`，0 网页套壳 |
-| **自动化测试** | **750 / 750 全绿** | Core / Desktop / Server / API / Prompt Workbench + MCP stdio 契约 |
-| **标准 MCP 工具面** | **15 项全链路工具** | 图像、画板、提示词、MIDI、分镜、HTML 动画、4 轨视频工程全开放 |
+| **纯 Rust 源码规模** | **80 个 `.rs` 文件 · 167,867 行**（157,690 非空行） | 桌面端 + 本地 Core 服务端 + API + SoulRig 引擎 + 提示词内核全纯 Rust |
+| **适配与桥接脚本** | **8 个 `.js/.mjs` 文件 · 5,391 行** | 宿主无关 MCP Server、DSH Host 桥接与 HTML 动画渲染器 |
+| **Release 可执行体积** | **桌面端 30.70 MiB + Core 36.80 MiB** | `dsh-creative-studio.exe` + `studio-server.exe`，0 网页套壳 |
+| **自动化测试** | **843 / 843 全绿** | Core / Desktop / Server / API / SoulRig / Prompt Workbench (817) + MCP stdio 契约 (26) |
+| **标准 MCP 工具面** | **16 项全链路工具** | 图像、画板、提示词、MIDI、分镜、HTML 动画、4 轨视频工程、SoulRig Live2D 全开放 |
 | **开源协议** | **MIT License** | 完整代码开源，见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
 
 ---
@@ -37,7 +37,7 @@
 
 ---
 
-## v4 全链路九大工作台能力
+## v4.1 全链路十大工作台能力
 
 1. **创作首页与双境工作流**：实时展示 Core 健康态、本地/云端双境自动切换、最近作品与一键进入各工坊；空态不虚构占位作品。
 2. **智能渠道设置（Profile Auto-Complete）**：支持 OpenAI 兼容中转、DashScope、订阅通道、本地 ComfyUI 等多渠道；仅填服务地址、API Key 与模型名即可一键「自动完善配置」（智能补全 `/v1` 端点与协议形态、拉取模型列表、自动补齐尺寸/质量/编辑能力表、实时探活连通性），API Key 存入 Windows Credential Manager。
@@ -52,10 +52,13 @@
    - **云端 AI 视频**：支持 OpenAI `/videos`、中转 `/video/generations`、Veo、Kling、Runway、DashScope、Seedance 首尾帧/文生视频。
 8. **提示词工坊与本地丹房（ComfyUI）**：导入本地 Prompt Workbench 词库进行结构化解析/编译/扩写（内置 541 条灵感提示词）；直连本机回环 ComfyUI，支持内置工作流排队、SHA-256 去重搬运参考图、历史查询与一键导入图库。
 9. **导演分镜流水线 & Agent 共创实况舱**：输入一句话灵感或完整剧本即可智能拆镜、绑定图库画面、选择导演风格包与 MIDI 配乐，一键装配为可继续精修的四轨视频工程；右上角「Agent 实况」抽屉实时呈现 MCP 调用记录、上下文速递与一键定位，支持随时接管与撤回。
+10. **SoulRig 灵动工坊（纯 Rust MIT 工业 31 层 Live2D 3D 动作与自动拆层产线）**：
+    - **三档单图自动拆层 + 云端渠道/模型热插拔**：支持 **`工业31层 v3` (`industrial_v3`)**（本机轻量 See-through 语义分割 + 任意已配置云端生图 Provider 5 槽无遮挡底板补全 + 亚像素配准，缺省本机工具时平滑降级）、**`端云精拆` (`hybrid_cloud`)** 与 **`纯本地极速` (`local_fast`)**；
+    - **统一 3D 球面绑定 & 10 组编舞动作**：标准 8-bit RGBA 分层 Adobe PSD 双向无损读写、四语种部位识别、CDT 三角网格、统一 3D 头部球面投影、`def_neck_follow` 颈肩联动、双嘴交融、多段发丝与服饰摆锤物理、Alpha Coverage 柔边 OpenGL 实时渲染、10 套 3D 编舞动作与 10 套微表情、以及热加载插件体系（`semantic_pack` / `rig_preset` / `exporter` / `decomposer`），一键导出开放 `*.soulrig` 容器、分层 PSD 与循环动态 GIF。
 
 ---
 
-## 15 项标准 MCP 工具全表
+## 16 项标准 MCP 工具全表
 
 所有工具共享唯一定义 [`adapters/mcp/tools.json`](adapters/mcp/tools.json)，同时可通过 **stdio**（`node adapters/mcp/stdio.mjs`）或 **Core HTTP `/mcp`** 接入任意兼容 MCP 的客户端（Antigravity、Claude Code、Codex、Cursor、DSH 等）：
 
@@ -76,6 +79,7 @@
 | 13 | `studio_prompt_compile` | 调用提示词工坊编译规范提示词（支持 `moss` / `wai` / `pony` / `animagine` / `krea` 等格式） |
 | 14 | `studio_midi_project` | 驱动纯 Rust MIDI 多轨编曲（模板、音轨与音符编辑、撤回/重做、WAV 渲染、SMF 导入导出、直通视频 A1 轨） |
 | 15 | `studio_storyboard` | 剧本智能拆镜、镜头绑定图库素材、一键装配成四轨视频工程与原创配乐 |
+| 16 | `studio_rig_project` | 驱动 SoulRig 纯 Rust 工业 16–31 层 Live2D 自动拆层、PSD 导入、自动绑定、10 动作 3D GIF 导出、热加载插件与 `*.soulrig` 导出 |
 
 ### MCP 快速接入示例（stdio）
 

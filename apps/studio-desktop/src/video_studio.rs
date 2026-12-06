@@ -5123,15 +5123,22 @@ fn draw_timeline_inspector(
             let has_clips = current_project.is_some_and(|p| !p.clips.is_empty());
             egui::ScrollArea::horizontal()
                 .id_salt("video_director_presets_strip")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         for preset in presets {
                             let accent = parse_hex_color(&preset.accent_color)
                                 .unwrap_or(theme::LAVENDER);
+                            let text_col = if has_clips { theme::INK } else { theme::FAINT };
+                            let label_galley = ui.painter().layout_no_wrap(
+                                preset.name.clone(),
+                                FontId::proportional(10.5),
+                                text_col,
+                            );
+                            let pill_w = (label_galley.size().x + 26.0).max(62.0);
                             let (r, resp) = ui.allocate_exact_size(
-                                vec2(68.0, 22.0),
+                                vec2(pill_w, 24.0),
                                 if has_clips { Sense::click() } else { Sense::hover() },
                             );
                             let painter = ui.painter();
@@ -5147,10 +5154,10 @@ fn draw_timeline_inspector(
                             } else {
                                 Color32::from_rgba_unmultiplied(26, 28, 56, 200)
                             };
-                            painter.rect_filled(r, CornerRadius::same(11), fill);
+                            painter.rect_filled(r, CornerRadius::same(12), fill);
                             painter.rect_stroke(
                                 r,
-                                CornerRadius::same(11),
+                                CornerRadius::same(12),
                                 Stroke::new(
                                     1.0_f32,
                                     if resp.hovered() && has_clips {
@@ -5171,12 +5178,10 @@ fn draw_timeline_inspector(
                                 3.0,
                                 if has_clips { accent } else { theme::FAINT },
                             );
-                            painter.text(
-                                pos2(r.left() + 16.0, r.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                truncate_chars(&preset.name, 4),
-                                FontId::proportional(10.0),
-                                if has_clips { theme::INK } else { theme::FAINT },
+                            painter.galley(
+                                pos2(r.left() + 16.0, r.center().y - label_galley.size().y * 0.5),
+                                label_galley,
+                                text_col,
                             );
                             if has_clips && resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -6608,6 +6613,36 @@ fn draw_inspector_pip(
     }
 }
 
+/// 判断 TTS 服务端点地址是否为本机回环地址（`127.0.0.1` / `localhost` / `::1` 等），
+/// 回环地址允许免 `apiKey` 直连（如本机 `:8899` 砚青原声 TTS 服务）。
+pub fn is_loopback_tts_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rest = trimmed
+        .split_once("://")
+        .map(|(_, after)| after)
+        .unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default().trim();
+    if authority.is_empty() {
+        return false;
+    }
+    // 去掉可能存在的 userinfo
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_lbracket) = host_port.strip_prefix('[') {
+        after_lbracket.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// 检视器「配音字幕」页签：上半部 AI 配音与自动字幕打轴（TTS），下半部 SRT 字幕导入/导出。
 fn draw_inspector_voice_sub(
     ui: &mut egui::Ui,
@@ -6643,16 +6678,41 @@ fn draw_inspector_voice_sub(
         }
     });
 
+    ui.add_space(5.0);
+    // 一键快捷预设：本机 :8899 砚青原声 TTS（OpenAI 语音兼容，免 Key 直连）
+    let yanqing_preset_active = state.tts_provider == TtsProviderKind::OpenAiSpeech
+        && state.tts_base_url.trim().eq_ignore_ascii_case("http://127.0.0.1:8899/v1")
+        && state.tts_model_id.trim() == "yanqing-tts";
+    ui.horizontal(|ui| {
+        if theme::pill_button(
+            ui,
+            "砚青原声 (:8899)",
+            yanqing_preset_active,
+            vec2(ui.available_width(), 24.0),
+        )
+        .on_hover_text("一键填入本机 :8899 砚青原声 TTS（http://127.0.0.1:8899/v1 · model=yanqing-tts · voice=zh），免 Key 直连")
+        .clicked()
+        {
+            state.tts_provider = TtsProviderKind::OpenAiSpeech;
+            state.tts_base_url = "http://127.0.0.1:8899/v1".to_owned();
+            state.tts_model_id = "yanqing-tts".to_owned();
+            state.tts_voice_id = "zh".to_owned();
+            state.tts_api_key.clear();
+            state.tts_status = "已载入「砚青原声 (:8899)」本机预设，免密钥即可直接合成配音".to_owned();
+        }
+    });
+
     ui.add_space(6.0);
 
     if state.tts_provider.is_cloud() {
+        let is_local_tts = is_loopback_tts_url(&state.tts_base_url);
         ui.label(RichText::new("服务端点地址").size(10.0).color(theme::FAINT));
         theme::glass_sunken()
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.tts_base_url)
-                        .hint_text("输入兼容服务端点地址（仅存于内存）")
+                        .hint_text("输入兼容服务端点地址（本机 127.0.0.1 / localhost 免 Key）")
                         .background_color(Color32::TRANSPARENT)
                         .text_color(theme::INK)
                         .frame(false)
@@ -6661,14 +6721,26 @@ fn draw_inspector_voice_sub(
             });
         ui.add_space(4.0);
 
-        ui.label(RichText::new("接口密钥").size(10.0).color(theme::FAINT));
+        ui.label(
+            RichText::new(if is_local_tts {
+                "接口密钥（本机回环免填）"
+            } else {
+                "接口密钥"
+            })
+            .size(10.0)
+            .color(if is_local_tts { theme::OK } else { theme::FAINT }),
+        );
         theme::glass_sunken()
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.tts_api_key)
                         .password(true)
-                        .hint_text("输入接口密钥（掩码显示，仅驻留内存）")
+                        .hint_text(if is_local_tts {
+                            "本机回环服务免密钥直连（留空即可）"
+                        } else {
+                            "输入接口密钥（掩码显示，仅驻留内存）"
+                        })
                         .background_color(Color32::TRANSPARENT)
                         .text_color(theme::INK)
                         .frame(false)
@@ -6677,10 +6749,10 @@ fn draw_inspector_voice_sub(
             });
         ui.add_space(5.0);
 
-        // 拉取音色 + 音色选择/输入
+        // 拉取音色 + 音色选择/输入（本机回环地址放行空 apiKey）
         let can_fetch = !state.tts_busy
             && !state.tts_base_url.trim().is_empty()
-            && !state.tts_api_key.trim().is_empty();
+            && (is_local_tts || !state.tts_api_key.trim().is_empty());
         ui.horizontal(|ui| {
             ui.label(RichText::new("配音音色").size(10.0).color(theme::FAINT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6817,7 +6889,8 @@ fn draw_inspector_voice_sub(
 
     ui.add_space(6.0);
     let cloud_ready = !state.tts_provider.is_cloud()
-        || (!state.tts_base_url.trim().is_empty() && !state.tts_api_key.trim().is_empty());
+        || (!state.tts_base_url.trim().is_empty()
+            && (is_loopback_tts_url(&state.tts_base_url) || !state.tts_api_key.trim().is_empty()));
     let can_synth = !state.tts_busy && !state.tts_script.trim().is_empty() && cloud_ready;
     let synth_lbl = if state.tts_busy {
         "正在合成配音并入轨…"
@@ -7546,8 +7619,14 @@ fn draw_nle_multitrack(
                         } else {
                             format!("{:.1}s", tick as f64 / 1000.0)
                         };
+                        // 当刻度在时间轴最左端（0s）时右偏 10px，避开 playhead_ms == 0 的五边形播放头游标
+                        let label_x = if (x - tracks_rect.left()).abs() < 0.5 {
+                            x + 10.0
+                        } else {
+                            x + 3.0
+                        };
                         painter.text(
-                            pos2(x + 3.0, ruler_rect.top() + 3.0),
+                            pos2(label_x, ruler_rect.top() + 3.0),
                             egui::Align2::LEFT_TOP,
                             label,
                             FontId::monospace(9.5),

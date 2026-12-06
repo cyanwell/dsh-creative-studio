@@ -16,6 +16,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+studio-rig = { path = "../../crates/studio-rig", features = ["gl-renderer"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 

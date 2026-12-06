@@ -258,13 +258,20 @@ pub fn recommended_capability(provider: Provider, model: &str) -> ModelCapabilit
                 crate::capability_tables::OPENAI_OFFICIAL_ROWS
             };
             let gif_support = !legacy;
-            // OpenAiCompat 面向各类第三方中转站，qualities 留空避免本地拦截上游支持的任意清晰度/质量档位。
-            let qualities = if provider == Provider::OpenAiCompat {
-                Vec::new()
-            } else if legacy {
-                vec!["standard".into(), "hd".into(), "auto".into()]
-            } else {
+            // OpenAiCompat 对已知的 gpt-image-2.5/2.6 sunburst/flare 给出完整官方质量表（含 ultra）；
+            // 其余通用第三方中转模型 qualities 留空，避免本地拦截上游支持的任意清晰度/质量档位。
+            let qualities = if legacy {
+                if provider == Provider::OpenAiCompat {
+                    Vec::new()
+                } else {
+                    vec!["standard".into(), "hd".into(), "auto".into()]
+                }
+            } else if provider == Provider::OpenAi
+                || crate::capability_tables::is_openai_sunburst_or_flare(model)
+            {
                 crate::capability_tables::official_quality_values(model)
+            } else {
+                Vec::new()
             };
             ModelCapability {
                 sizes: collect_sizes_with_pixels(rows, true),
@@ -363,16 +370,30 @@ pub fn recommended_capability(provider: Provider, model: &str) -> ModelCapabilit
     }
 }
 
-/// 将空壳能力升级为推荐能力；若已有用户显式配置，仅在缺失 `output_formats` 时补齐默认输出格式。
+/// 将空壳或半空壳能力按维度补齐为推荐能力，同时保留用户显式填写的字段：
+/// - 9 字段全空壳：整份升级为 `recommended_capability(provider, model)`；
+/// - 非全空壳时按维度独立补齐：
+///   - `sizes` 与 `size_table` 均为空 → 从推荐表补齐 `sizes`、`size_table` 与 `supports_custom_size`；
+///   - `qualities` 为空且推荐表非空 → 从推荐表补齐 `qualities`；
+///   - `output_formats` 为空 → 补齐默认输出格式（随 `gif_support` 决定是否包含 `gif`）。
 pub fn merge_missing_capability(
     existing: &ModelCapability,
     provider: Provider,
     model: &str,
 ) -> ModelCapability {
+    let recommended = recommended_capability(provider, model);
     if is_empty_capability(existing) {
-        return recommended_capability(provider, model);
+        return recommended;
     }
     let mut merged = existing.clone();
+    if merged.sizes.is_empty() && merged.size_table.is_empty() {
+        merged.sizes = recommended.sizes;
+        merged.size_table = recommended.size_table;
+        merged.supports_custom_size = merged.supports_custom_size || recommended.supports_custom_size;
+    }
+    if merged.qualities.is_empty() && !recommended.qualities.is_empty() {
+        merged.qualities = recommended.qualities;
+    }
     if merged.output_formats.is_empty() {
         merged.output_formats = default_output_formats(merged.gif_support);
     }
@@ -2525,10 +2546,18 @@ mod tests {
                 );
             }
             if provider == Provider::OpenAiCompat {
-                assert!(
-                    cap.qualities.is_empty(),
-                    "OpenAiCompat 应留空 qualities 避免误杀中转站档位"
-                );
+                if crate::capability_tables::is_openai_sunburst_or_flare(model) {
+                    assert!(
+                        cap.qualities.iter().any(|q| q == "ultra"),
+                        "{model} 在 OpenAiCompat 下应提供包含 ultra 的完整质量表：{:?}",
+                        cap.qualities
+                    );
+                } else {
+                    assert!(
+                        cap.qualities.is_empty(),
+                        "OpenAiCompat 通用模型应留空 qualities 避免误杀中转站档位：{model}"
+                    );
+                }
             }
             // 空壳合并应完整升级为推荐能力
             assert_eq!(
@@ -2536,6 +2565,47 @@ mod tests {
                 cap
             );
         }
+
+        // gpt-image-2.6-sunburst 满血推荐能力核验：24 尺寸 + 7 比例 1K/2K/4K + ultra 质量 + GIF/编辑
+        for provider in [Provider::OpenAiCompat, Provider::OpenAi] {
+            let cap = recommended_capability(provider, "gpt-image-2.6-sunburst");
+            assert_eq!(cap.sizes.len(), 24, "{provider:?} 应包含 24 个完整尺寸");
+            assert_eq!(cap.size_table.len(), 7, "{provider:?} 应包含 7 档比例表");
+            assert_eq!(cap.size_table["16:9"]["4K"], "3840x2160");
+            assert_eq!(cap.size_table["9:16"]["4K"], "2160x3840");
+            assert!(cap.supports_custom_size);
+            assert_eq!(cap.qualities, vec!["auto", "low", "medium", "high", "ultra"]);
+            assert_eq!(cap.output_formats, vec!["png", "jpeg", "webp", "gif"]);
+            assert!(cap.gif_support);
+            assert!(cap.edit_support);
+        }
+
+        // 半空壳（仅设置了 edit_support / gif_support，sizes/size_table/qualities/output_formats 均空）
+        // 必须按维度独立补齐，而不再因非 9 字段全空就放弃补全！
+        let partial_shell = ModelCapability {
+            sizes: Vec::new(),
+            size_table: BTreeMap::new(),
+            supports_custom_size: false,
+            qualities: Vec::new(),
+            output_formats: Vec::new(),
+            gif_support: true,
+            edit_support: true,
+            edit_format: None,
+            extra_body: None,
+        };
+        let healed = merge_missing_capability(
+            &partial_shell,
+            Provider::OpenAiCompat,
+            "gpt-image-2.6-sunburst",
+        );
+        assert_eq!(healed.sizes.len(), 24);
+        assert_eq!(healed.size_table.len(), 7);
+        assert_eq!(healed.size_table["16:9"]["4K"], "3840x2160");
+        assert!(healed.supports_custom_size);
+        assert_eq!(healed.qualities, vec!["auto", "low", "medium", "high", "ultra"]);
+        assert_eq!(healed.output_formats, vec!["png", "jpeg", "webp", "gif"]);
+        assert!(healed.gif_support);
+        assert!(healed.edit_support);
 
         // 显式非空配置必须保留用户开关与自定义尺寸表，仅补齐空 output_formats
         let explicit = ModelCapability {

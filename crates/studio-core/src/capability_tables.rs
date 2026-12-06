@@ -269,20 +269,42 @@ pub fn official_size_table(model: &str) -> SizeTable {
 }
 
 /// 官方质量选项（openai-output.ts:141-144）。
-/// xhigh/max 只挂在 2.5 代的 sunburst/flare 上 —— 给别的模型发这两个值，
-/// 上游不是降级处理，而是 400；所以它们不能进通用的能力质量表。
+/// - 2.6 代 sunburst / flare 支持 ultra 档位（auto / low / medium / high / ultra）；
+/// - 2.5 代 sunburst / flare 同时放行 ultra 及 xhigh / max 档位；
+/// - 其余模型保持四档基础值，避免向不支持的模型发送非法质量枚举。
 pub fn official_quality_values(model: &str) -> Vec<String> {
     let mut values = vec!["auto".to_owned(), "low".into(), "medium".into(), "high".into()];
-    if openai_2_5_extra_effort(model) {
+    if openai_2_6_extra_effort(model) {
+        values.push("ultra".into());
+    } else if openai_2_5_extra_effort(model) {
+        values.push("ultra".into());
         values.push("xhigh".into());
         values.push("max".into());
     }
     values
 }
 
+/// 识别支持扩展质量档位的 gpt-image-2.5 / 2.6 sunburst / flare 模型族（大小写不敏感）。
+pub fn is_openai_sunburst_or_flare(model: &str) -> bool {
+    openai_2_6_extra_effort(model) || openai_2_5_extra_effort(model)
+}
+
+/// 前缀 gpt-image-2.6-sunburst 或 gpt-image-2.6-flare，之后为空或以 - 开头。
+fn openai_2_6_extra_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("gpt-image-2.6-") else {
+        return false;
+    };
+    ["sunburst", "flare"].iter().any(|name| match rest.strip_prefix(name) {
+        Some(tail) => tail.is_empty() || tail.starts_with('-'),
+        None => false,
+    })
+}
+
 /// 前缀 gpt-image-2.5-sunburst 或 gpt-image-2.5-flare，之后为空或以 - 开头。
 fn openai_2_5_extra_effort(model: &str) -> bool {
-    let Some(rest) = model.trim().strip_prefix("gpt-image-2.5-") else {
+    let lower = model.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("gpt-image-2.5-") else {
         return false;
     };
     ["sunburst", "flare"].iter().any(|name| match rest.strip_prefix(name) {
@@ -390,9 +412,16 @@ pub fn quality_values(provider: Provider, model: &str) -> Vec<String> {
         Provider::Google => vec!["1K".into(), "2K".into(), "4K".into()],
         Provider::OpenAi => official_quality_values(model),
         // 兼容通道的渠道默认值（__default__）不在这里：它不是发给上游的值。
-        Provider::OpenAiCompat => ["auto", "low", "medium", "high"]
-            .map(str::to_owned)
-            .to_vec(),
+        // 已知的 gpt-image-2.5/2.6 sunburst/flare 走完整官方质量表（放行 ultra）。
+        Provider::OpenAiCompat => {
+            if is_openai_sunburst_or_flare(model) {
+                official_quality_values(model)
+            } else {
+                ["auto", "low", "medium", "high"]
+                    .map(str::to_owned)
+                    .to_vec()
+            }
+        }
         Provider::Seedream => union_tiers(seedream_rows(model))
             .into_iter()
             .map(|(tier, _)| tier.to_owned())
@@ -429,6 +458,45 @@ pub fn ratio_options(provider: Provider, model: &str) -> Vec<StudioOption> {
         .collect()
 }
 
+/// 优先依据模型实际 `capability.size_table` 的有效比例键生成选择器选项（按 `RATIO_ORDER` 排序），
+/// 避免 `OpenAiCompat` 等渠道被 `LEGACY_COMPAT_ROWS` 硬编码截断为仅 3 档比例；
+/// 若 `size_table` 为空或无有效条目，则回退到 `ratio_options(provider, model)`。
+pub fn ratio_options_for_capability(
+    provider: Provider,
+    model: &str,
+    capability: &studio_api::ModelCapability,
+) -> Vec<StudioOption> {
+    if !capability.size_table.is_empty() {
+        let mut ratios: Vec<String> = Vec::new();
+        for (raw_ratio, tiers) in &capability.size_table {
+            let ratio = raw_ratio.trim();
+            if ratio.is_empty()
+                || !tiers.values().any(|size| !size.trim().is_empty())
+                || ratios.iter().any(|existing| existing.eq_ignore_ascii_case(ratio))
+            {
+                continue;
+            }
+            ratios.push(ratio.to_owned());
+        }
+        if !ratios.is_empty() {
+            ratios.sort_by_key(|ratio| ratio_position(ratio));
+            if matches!(provider, Provider::Seedream | Provider::Xai)
+                && !ratios.iter().any(|ratio| ratio.eq_ignore_ascii_case("auto"))
+            {
+                ratios.insert(0, "auto".to_owned());
+            }
+            return ratios
+                .into_iter()
+                .map(|value| {
+                    let label = ratio_label(&value, LabelLang::Zh).to_owned();
+                    StudioOption { value, label }
+                })
+                .collect();
+        }
+    }
+    ratio_options(provider, model)
+}
+
 pub fn quality_options(provider: Provider, model: &str) -> Vec<StudioOption> {
     quality_values(provider, model)
         .into_iter()
@@ -437,6 +505,31 @@ pub fn quality_options(provider: Provider, model: &str) -> Vec<StudioOption> {
             StudioOption { value, label }
         })
         .collect()
+}
+
+/// 优先依据模型实际 `capability.qualities` 生成清晰度/质量选项；留空时回退到通道推荐表。
+pub fn quality_options_for_capability(
+    provider: Provider,
+    model: &str,
+    capability: &studio_api::ModelCapability,
+) -> Vec<StudioOption> {
+    let explicit: Vec<String> = capability
+        .qualities
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !explicit.is_empty() {
+        return explicit
+            .into_iter()
+            .map(|value| {
+                let label = quality_label(&value);
+                StudioOption { value, label }
+            })
+            .collect();
+    }
+    quality_options(provider, model)
 }
 
 // ───────────────────── 档位归一化（别名 / 大小写） ─────────────────────
@@ -1089,20 +1182,28 @@ mod tests {
     }
 
     #[test]
-    fn official_quality_only_adds_xhigh_max_for_2_5_flare_and_sunburst() {
+    fn official_quality_allows_ultra_for_2_6_and_2_5_sunburst_and_flare() {
+        assert_eq!(
+            official_quality_values("gpt-image-2.6-sunburst"),
+            ["auto", "low", "medium", "high", "ultra"]
+        );
         assert_eq!(
             official_quality_values("gpt-image-2.6-flare"),
-            ["auto", "low", "medium", "high"]
+            ["auto", "low", "medium", "high", "ultra"]
         );
         assert_eq!(
             official_quality_values("gpt-image-2.5-flare"),
-            ["auto", "low", "medium", "high", "xhigh", "max"]
+            ["auto", "low", "medium", "high", "ultra", "xhigh", "max"]
         );
         assert_eq!(
             official_quality_values("gpt-image-2.5-sunburst-20260101"),
-            ["auto", "low", "medium", "high", "xhigh", "max"]
+            ["auto", "low", "medium", "high", "ultra", "xhigh", "max"]
         );
-        // 2.5 的其它产品线没有这两档
+        assert_eq!(
+            quality_values(Provider::OpenAiCompat, "gpt-image-2.6-sunburst"),
+            ["auto", "low", "medium", "high", "ultra"]
+        );
+        // 2.5 的其它产品线没有扩展档位
         assert_eq!(
             official_quality_values("gpt-image-2.5-flash"),
             ["auto", "low", "medium", "high"]

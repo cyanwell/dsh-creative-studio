@@ -1,4 +1,4 @@
-// Creative Studio · 宿主无关的全链路工具面（MCP 用，15 工具）
+// Creative Studio · 宿主无关的全链路工具面（MCP 用，16 工具）
 //
 // ★ 为什么另起一套而不是复用 dsh-host-bridge/bridge.js：
 //   bridge.js 绑死了 DSH 的三样东西 —— credentials（配对令牌）、attachments（附件仓）、
@@ -10,7 +10,8 @@
 //   - 不能写渠道 / 密钥（agent 组根本没有那几条路由）
 //   - 覆盖图像生成/编辑、图库/工作区/灵感库、云端视频生成、HTML 代码动画渲染、
 //     多轨视频工程剪辑/画中画/SRT/TTS 配音导出、MIDI 多轨编曲合成与视频配乐联动、
-//     剧本分镜流水线与一键装配成片、无限画布设计板协作、提示词工坊编译
+//     剧本分镜流水线与一键装配成片、SoulRig 2D 角色绑定与热加载插件工坊、
+//     无限画布设计板协作、提示词工坊编译
 //   - 出图 / 编辑 / 云端视频生成可能花钱：工具描述里写明，由宿主那一侧的模型决定何时调用
 
 import { readFile, stat } from 'node:fs/promises'
@@ -25,6 +26,9 @@ export const SERVER_VERSION = '0.3.0'
 const JSON_LIMIT = 4 * 1024 * 1024
 const MIDI_RENDER_JSON_LIMIT = 32 * 1024 * 1024
 const MIDI_SMF_MAX_BYTES = 4 * 1024 * 1024
+const RIG_PSD_MAX_BYTES = 32 * 1024 * 1024
+const RIG_DECOMPOSE_IMAGE_MAX_BYTES = 24 * 1024 * 1024
+const RIG_PREVIEW_MAX_BYTES = 2 * 1024 * 1024
 const ASSET_LIMIT = 16 * 1024 * 1024
 const TOTAL_REFERENCE_LIMIT = 48 * 1024 * 1024
 const PREVIEW_LIMIT = 4 * 1024 * 1024
@@ -33,6 +37,13 @@ const MAX_TOOL_TEXT_CHARS = 60000
 const TRUNCATION_HINT = '内容较长已精简大字段，请按 id 单独查询'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CANVAS_SESSION_RE = /^[A-Za-z0-9._-]{1,128}$/
+
+const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
+
+function isWindowsReservedName(raw) {
+  const stem = String(raw).split('.')[0].trimEnd()
+  return WINDOWS_RESERVED_NAME_RE.test(stem)
+}
 
 export class StudioIssue extends Error {
   constructor(code, message, extra = {}) {
@@ -91,7 +102,7 @@ export function createStudioClient(options = {}) {
   const readLocal = options.readFile || readFile
   const statLocal = options.stat || stat
 
-  async function call(method, path, { body, form, accept = 'application/json', raw = false, limit = JSON_LIMIT } = {}) {
+  async function call(method, path, { body, form, accept = 'application/json', raw = false, limit = JSON_LIMIT, timeoutMs: reqTimeoutMs } = {}) {
     const url = new URL(path, origin)
     if (url.origin !== origin || !(url.pathname === '/health' || url.pathname.startsWith('/api/v1/agent/'))) {
       throw new StudioIssue('invalid_request', '路由不在 agent 通道内：' + url.pathname)
@@ -104,14 +115,15 @@ export function createStudioClient(options = {}) {
       headers['Content-Type'] = 'application/json; charset=utf-8'
       payload = JSON.stringify(body)
     }
+    const effectiveTimeoutMs = reqTimeoutMs ?? timeoutMs
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     let response
     try {
       response = await fetchImpl(url, { method, headers, body: payload, signal: controller.signal, redirect: 'error' })
     } catch (error) {
       clearTimeout(timer)
-      if (controller.signal.aborted) throw new StudioIssue('timeout', `Creative Studio Core ${timeoutMs}ms 内没有响应（${path}）。`)
+      if (controller.signal.aborted) throw new StudioIssue('timeout', `Creative Studio Core ${effectiveTimeoutMs}ms 内没有响应（${path}）。`)
       throw new StudioIssue('service_unavailable', `连不上 Creative Studio Core（${origin}）。先启动 Core：解压包里双击 start-studio.cmd，或运行 studio-server.exe；端口不是 47321 时设 CREATIVE_STUDIO_PORT。`)
     }
     try {
@@ -140,8 +152,8 @@ export function createStudioClient(options = {}) {
 
   function safeSegment(value, label) {
     const text = typeof value === 'string' ? value.trim() : ''
-    if (!text || text.length > 128 || /[\\/?#\x00-\x1f\x7f]/.test(text) || text === '.' || text === '..' || text.includes('..')) {
-      throw new StudioIssue('invalid_request', `${label} 不合法：必须为 1-128 字符的标识符，且不能包含路径分隔符`)
+    if (!text || text.length > 128 || /[\\/?#\x00-\x1f\x7f]/.test(text) || text === '.' || text === '..' || text.includes('..') || isWindowsReservedName(text)) {
+      throw new StudioIssue('invalid_request', `${label} 不合法：必须为 1-128 字符的安全标识符，且不能包含路径分隔符或 Windows 保留设备名`)
     }
     return encodeURIComponent(text)
   }
@@ -178,6 +190,10 @@ export function createStudioClient(options = {}) {
 
   function storyboardPath(projectId, suffix = '') {
     return '/api/v1/agent/storyboards/' + safeSegment(projectId, 'projectId') + suffix
+  }
+
+  function rigPath(projectId, suffix = '') {
+    return '/api/v1/agent/rigs/' + safeSegment(projectId, 'projectId') + suffix
   }
 
   async function waitJob(receipt, args, defaultWaitSeconds = 170) {
@@ -789,6 +805,346 @@ export function createStudioClient(options = {}) {
           throw new StudioIssue('invalid_request', 'action 必须是 list | create | get | update | bind_shot | assemble | delete')
       }
     },
+    async studio_rig_project(args) {
+      switch (args.action) {
+        case 'list':
+          return { data: await call('GET', '/api/v1/agent/rigs') }
+        case 'get':
+          return { data: await call('GET', rigPath(args.projectId)) }
+        case 'create_demo': {
+          const body = {}
+          if (args.name !== undefined && args.name !== null) {
+            if (typeof args.name !== 'string') throw new StudioIssue('invalid_request', 'name 必须是字符串')
+            const trimmed = args.name.trim()
+            if (Array.from(trimmed).length > 120) throw new StudioIssue('invalid_request', '工程名称不能超过 120 字')
+            if (trimmed) body.name = trimmed
+          }
+          if (args.presetId !== undefined && args.presetId !== null && String(args.presetId).trim()) {
+            safeSegment(args.presetId, 'presetId')
+            body.presetId = String(args.presetId).trim()
+          }
+          return { data: await call('POST', '/api/v1/agent/rigs/demo', { body }) }
+        }
+        case 'import_psd': {
+          let psdBase64 = ''
+          if (typeof args.psdPath === 'string' && args.psdPath.trim()) {
+            const localPath = args.psdPath.trim()
+            if (!isAbsolute(localPath)) {
+              throw new StudioIssue('invalid_request', 'psdPath 必须是本机绝对路径：' + localPath)
+            }
+            const info = await statLocal(localPath).catch(() => null)
+            if (!info || !info.isFile()) {
+              throw new StudioIssue('invalid_request', '找不到 PSD 文件：' + localPath)
+            }
+            if (info.size === 0) {
+              throw new StudioIssue('invalid_request', 'PSD 文件为空：' + localPath)
+            }
+            if (info.size > RIG_PSD_MAX_BYTES) {
+              throw new StudioIssue('invalid_request', `PSD 文件超过 32 MiB 上限：${localPath}`)
+            }
+            const bytes = Buffer.from(await readLocal(localPath))
+            // 堵住 stat -> readFile TOCTOU 竞态：读取真实字节后再次强校验非空与 32 MiB 上限
+            if (bytes.length === 0) {
+              throw new StudioIssue('invalid_request', 'PSD 文件为空：' + localPath)
+            }
+            if (bytes.length > RIG_PSD_MAX_BYTES) {
+              throw new StudioIssue('invalid_request', `PSD 文件读取后超过 32 MiB 上限：${localPath}`)
+            }
+            if (bytes.length < 4 || bytes.toString('ascii', 0, 4) !== '8BPS') {
+              throw new StudioIssue('invalid_request', '仅接受标准 Adobe PSD 文件（缺少 8BPS 文件头）：' + localPath)
+            }
+            psdBase64 = bytes.toString('base64')
+          } else if (typeof args.psdBase64 === 'string' && args.psdBase64.trim()) {
+            const compact = args.psdBase64.replace(/\s+/g, '')
+            const estimatedBytes = Math.floor((compact.length * 3) / 4)
+            if (estimatedBytes > RIG_PSD_MAX_BYTES) {
+              throw new StudioIssue('invalid_request', 'psdBase64 解码后超过 32 MiB 上限')
+            }
+            psdBase64 = compact
+          } else {
+            throw new StudioIssue('invalid_request', 'action=import_psd 必须提供 psdPath（本机绝对路径）或 psdBase64')
+          }
+          const body = { psdBase64 }
+          if (args.name !== undefined && args.name !== null) {
+            if (typeof args.name !== 'string') throw new StudioIssue('invalid_request', 'name 必须是字符串')
+            const trimmed = args.name.trim()
+            if (Array.from(trimmed).length > 120) throw new StudioIssue('invalid_request', '工程名称不能超过 120 字')
+            if (trimmed) body.name = trimmed
+          }
+          if (args.presetId !== undefined && args.presetId !== null && String(args.presetId).trim()) {
+            safeSegment(args.presetId, 'presetId')
+            body.presetId = String(args.presetId).trim()
+          }
+          return { data: await call('POST', '/api/v1/agent/rigs/import-psd', { body, limit: 8 * 1024 * 1024 }) }
+        }
+        case 'decompose_image': {
+          const hasImagePath = args.imagePath !== undefined && args.imagePath !== null && String(args.imagePath).trim() !== ''
+          const hasImageBase64 = args.imageBase64 !== undefined && args.imageBase64 !== null && String(args.imageBase64).trim() !== ''
+          const hasJobId = args.jobId !== undefined && args.jobId !== null && String(args.jobId).trim() !== ''
+          const hasAssetId = args.assetId !== undefined && args.assetId !== null && String(args.assetId).trim() !== ''
+
+          if (hasJobId !== hasAssetId) {
+            throw new StudioIssue('invalid_request', 'jobId 与 assetId 必须成对提供')
+          }
+          const sourceCount = Number(hasImagePath) + Number(hasImageBase64) + Number(hasJobId)
+          if (sourceCount === 0) {
+            throw new StudioIssue('invalid_request', 'action=decompose_image 必须提供 imagePath（本机绝对路径）、imageBase64 或图库 { jobId, assetId }')
+          }
+          if (sourceCount > 1) {
+            throw new StudioIssue('invalid_request', 'imagePath、imageBase64 与图库 { jobId, assetId } 请三选一，不要同时传入')
+          }
+
+          const body = {}
+          if (hasImagePath) {
+            if (typeof args.imagePath !== 'string') {
+              throw new StudioIssue('invalid_request', 'imagePath 必须是本机绝对路径字符串')
+            }
+            const localPath = args.imagePath.trim()
+            if (!isAbsolute(localPath)) {
+              throw new StudioIssue('invalid_request', 'imagePath 必须是本机绝对路径：' + localPath)
+            }
+            const info = await statLocal(localPath).catch(() => null)
+            if (!info || !info.isFile()) {
+              throw new StudioIssue('invalid_request', '找不到原图文件：' + localPath)
+            }
+            if (info.size === 0) {
+              throw new StudioIssue('invalid_request', '原图文件为空：' + localPath)
+            }
+            if (info.size > RIG_DECOMPOSE_IMAGE_MAX_BYTES) {
+              throw new StudioIssue('invalid_request', `原图文件超过 24 MiB 上限：${localPath}`)
+            }
+            const bytes = Buffer.from(await readLocal(localPath))
+            // 堵住 stat -> readFile TOCTOU 竞态：读取真实字节后再次强校验非空与 24 MiB 上限
+            if (bytes.length === 0) {
+              throw new StudioIssue('invalid_request', '原图文件为空：' + localPath)
+            }
+            if (bytes.length > RIG_DECOMPOSE_IMAGE_MAX_BYTES) {
+              throw new StudioIssue('invalid_request', `原图文件读取后超过 24 MiB 上限：${localPath}`)
+            }
+            const mime = sniffImage(bytes)
+            if (!mime || mime === 'image/gif') {
+              throw new StudioIssue('invalid_request', '单图拆层原图只接受 PNG / JPEG / WebP（按文件头判断）：' + localPath)
+            }
+            body.imageBase64 = bytes.toString('base64')
+          } else if (hasImageBase64) {
+            if (typeof args.imageBase64 !== 'string') {
+              throw new StudioIssue('invalid_request', 'imageBase64 必须是字符串')
+            }
+            const compact = args.imageBase64.replace(/\s+/g, '')
+            const estimatedBytes = Math.floor((compact.length * 3) / 4)
+            if (estimatedBytes > RIG_DECOMPOSE_IMAGE_MAX_BYTES) {
+              throw new StudioIssue('invalid_request', 'imageBase64 解码后超过 24 MiB 上限')
+            }
+            body.imageBase64 = compact
+          } else {
+            const jobId = String(args.jobId).trim()
+            const assetId = String(args.assetId).trim()
+            if (!UUID.test(jobId)) throw new StudioIssue('invalid_request', 'jobId 必须是 UUID')
+            if (!UUID.test(assetId)) throw new StudioIssue('invalid_request', 'assetId 必须是 UUID')
+            body.jobId = jobId
+            body.assetId = assetId
+          }
+
+          if (args.name !== undefined && args.name !== null) {
+            if (typeof args.name !== 'string') throw new StudioIssue('invalid_request', 'name 必须是字符串')
+            const trimmed = args.name.trim()
+            if (Array.from(trimmed).length > 120) throw new StudioIssue('invalid_request', '工程名称不能超过 120 字')
+            if (trimmed) body.name = trimmed
+          }
+          if (args.mode !== undefined && args.mode !== null && String(args.mode).trim() !== '') {
+            if (typeof args.mode !== 'string' || !['industrial_v3', 'hybrid_cloud', 'local_fast'].includes(args.mode.trim())) {
+              throw new StudioIssue('invalid_request', 'mode 只能是 industrial_v3、hybrid_cloud 或 local_fast')
+            }
+            body.mode = args.mode.trim()
+          }
+          if (args.profileId !== undefined && args.profileId !== null && String(args.profileId).trim() !== '') {
+            if (typeof args.profileId !== 'string' || args.profileId.trim().length > 128) {
+              throw new StudioIssue('invalid_request', 'profileId 必须是 1-128 字符的字符串')
+            }
+            body.profileId = args.profileId.trim()
+          }
+          if (args.model !== undefined && args.model !== null && String(args.model).trim() !== '') {
+            if (typeof args.model !== 'string' || args.model.trim().length > 256) {
+              throw new StudioIssue('invalid_request', 'model 必须是 1-256 字符的字符串')
+            }
+            body.model = args.model.trim()
+          }
+          if (args.targetMaxDim !== undefined && args.targetMaxDim !== null) {
+            if (!Number.isInteger(args.targetMaxDim) || args.targetMaxDim < 256 || args.targetMaxDim > 2048) {
+              throw new StudioIssue('invalid_request', 'targetMaxDim 必须是 256-2048 之间的整数')
+            }
+            body.targetMaxDim = args.targetMaxDim
+          }
+          if (args.presetId !== undefined && args.presetId !== null && String(args.presetId).trim()) {
+            safeSegment(args.presetId, 'presetId')
+            body.presetId = String(args.presetId).trim()
+          }
+          if (args.decomposerPluginId !== undefined && args.decomposerPluginId !== null && String(args.decomposerPluginId).trim()) {
+            safeSegment(args.decomposerPluginId, 'decomposerPluginId')
+            body.decomposerPluginId = String(args.decomposerPluginId).trim()
+          }
+          const decomposeTimeoutMs = body.mode === 'local_fast'
+            ? timeoutMs
+            : (body.mode === 'hybrid_cloud' ? Math.max(timeoutMs, 180000) : Math.max(timeoutMs, 480000))
+          return {
+            data: await call('POST', '/api/v1/agent/rigs/decompose-image', {
+              body,
+              limit: 8 * 1024 * 1024,
+              timeoutMs: decomposeTimeoutMs,
+            }),
+          }
+        }
+        case 'auto_rig': {
+          const path = rigPath(args.projectId, '/auto-rig')
+          const body = {}
+          if (args.presetId !== undefined && args.presetId !== null && String(args.presetId).trim()) {
+            safeSegment(args.presetId, 'presetId')
+            body.presetId = String(args.presetId).trim()
+          }
+          if (args.overrides !== undefined && args.overrides !== null) {
+            if (!isObject(args.overrides)) throw new StudioIssue('invalid_request', 'overrides 必须是 JSON 对象')
+            body.overrides = args.overrides
+          }
+          return { data: await call('POST', path, { body }) }
+        }
+        case 'update_layer': {
+          const pid = safeSegment(args.projectId, 'projectId')
+          const lid = safeSegment(args.layerId, 'layerId')
+          if (args.opacity !== undefined && (typeof args.opacity !== 'number' || !Number.isFinite(args.opacity))) {
+            throw new StudioIssue('invalid_request', 'opacity 必须是 0.0-1.0 的有限数字')
+          }
+          if (args.maskMeshes !== undefined && (!Array.isArray(args.maskMeshes) || args.maskMeshes.some((m) => typeof m !== 'string'))) {
+            throw new StudioIssue('invalid_request', 'maskMeshes 必须是字符串数组')
+          }
+          const body = pick(args, ['semantic', 'side', 'visible', 'opacity', 'drawOrder', 'maskMeshes', 'invertMask'])
+          return { data: await call('PUT', `/api/v1/agent/rigs/${pid}/layers/${lid}`, { body }) }
+        }
+        case 'update_params': {
+          const path = rigPath(args.projectId, '/parameters')
+          if (!isObject(args.values)) {
+            throw new StudioIssue('invalid_request', 'action=update_params 必须提供 values 对象')
+          }
+          for (const [k, v] of Object.entries(args.values)) {
+            if (typeof v !== 'number' || !Number.isFinite(v)) {
+              throw new StudioIssue('invalid_request', `参数 ${k} 的值必须是有限数字`)
+            }
+          }
+          return { data: await call('PUT', path, { body: { values: args.values } }) }
+        }
+        case 'update_physics': {
+          const path = rigPath(args.projectId, '/physics')
+          const body = {}
+          if (args.groupId !== undefined && args.groupId !== null && String(args.groupId).trim()) {
+            safeSegment(args.groupId, 'groupId')
+            body.groupId = String(args.groupId).trim()
+          }
+          for (const k of ['stiffness', 'damping', 'wind', 'gravity']) {
+            if (args[k] !== undefined && args[k] !== null) {
+              if (typeof args[k] !== 'number' || !Number.isFinite(args[k])) {
+                throw new StudioIssue('invalid_request', `${k} 必须是有限数字`)
+              }
+              body[k] = args[k]
+            }
+          }
+          return { data: await call('PUT', path, { body }) }
+        }
+        case 'export_soulrig':
+          return { data: await call('POST', rigPath(args.projectId, '/export/soulrig'), { body: {} }) }
+        case 'export_psd':
+          return { data: await call('POST', rigPath(args.projectId, '/export/psd'), { body: {} }) }
+        case 'export_gif': {
+          const path = rigPath(args.projectId, '/export/gif')
+          const body = pick(args, ['motion', 'width', 'height', 'fps', 'frames', 'saveToGallery'])
+          const data = await call('POST', path, { body })
+          let images = []
+          if (isObject(data) && data.jobId && data.assetId) {
+            const { blocks, warnings } = await previews([{ jobId: data.jobId, assetId: data.assetId }], 1)
+            const underLimit = blocks.every((b) => typeof b.data === 'string' && Math.floor((b.data.length * 3) / 4) <= RIG_PREVIEW_MAX_BYTES)
+            if (underLimit) {
+              images = blocks
+            } else {
+              data.previewOmitted = true
+            }
+            if (warnings.length) data.previewWarnings = warnings
+          } else if (isObject(data) && args.saveToGallery === false) {
+            data.previewNote = 'saveToGallery=false，未收录作品图库，预览动画已保存至 savedPath；如需内联预览图请设 saveToGallery=true'
+          }
+          return { data, images }
+        }
+        case 'list_motions':
+          return { data: await call('GET', '/api/v1/agent/rigs/motions') }
+        case 'render_motion_gif': {
+          const path = rigPath(args.projectId, '/render-motion-gif')
+          const body = pick(args, ['width', 'height', 'fps'])
+          body.saveToGallery = args.saveToGallery !== undefined ? Boolean(args.saveToGallery) : true
+          body.includeBase64 = false
+          if (args.motionId !== undefined && args.motionId !== null && String(args.motionId).trim()) {
+            safeSegment(args.motionId, 'motionId')
+            body.motionId = String(args.motionId).trim()
+          }
+          if (args.motionIds !== undefined && args.motionIds !== null) {
+            if (!Array.isArray(args.motionIds) || args.motionIds.length === 0 || args.motionIds.length > 6) {
+              throw new StudioIssue('invalid_request', 'motionIds 必须是包含 1-6 条动作 ID 的数组')
+            }
+            body.motionIds = args.motionIds.map((id) => {
+              safeSegment(id, 'motionId')
+              return String(id).trim()
+            })
+          }
+          const data = await call('POST', path, { body, timeoutMs: Math.max(timeoutMs, 120000) })
+          let images = []
+          if (isObject(data) && data.jobId && data.assetId) {
+            const { blocks, warnings } = await previews([{ jobId: data.jobId, assetId: data.assetId }], 1)
+            const underLimit = blocks.every((b) => typeof b.data === 'string' && Math.floor((b.data.length * 3) / 4) <= RIG_PREVIEW_MAX_BYTES)
+            if (underLimit) {
+              images = blocks
+            } else {
+              data.previewOmitted = true
+            }
+            if (warnings.length) data.previewWarnings = warnings
+          } else if (isObject(data) && args.saveToGallery === false) {
+            data.previewNote = 'saveToGallery=false，未收录作品图库，3D 动作动画已保存至 savedPath；如需内联预览图请设 saveToGallery=true'
+          }
+          return { data, images }
+        }
+        case 'push_to_video': {
+          const path = rigPath(args.projectId, '/push-to-video')
+          const body = pick(args, ['motion', 'width', 'height', 'fps', 'frames'])
+          if (args.videoProjectId !== undefined && args.videoProjectId !== null && String(args.videoProjectId).trim()) {
+            safeSegment(args.videoProjectId, 'videoProjectId')
+            body.videoProjectId = String(args.videoProjectId).trim()
+          }
+          return { data: await call('POST', path, { body }) }
+        }
+        case 'list_plugins':
+          return { data: await call('GET', '/api/v1/agent/rig-plugins') }
+        case 'reload_plugins':
+          return { data: await call('POST', '/api/v1/agent/rig-plugins/reload', { body: {} }) }
+        case 'toggle_plugin': {
+          const pluginId = safeSegment(args.pluginId, 'pluginId')
+          if (typeof args.enabled !== 'boolean') {
+            throw new StudioIssue('invalid_request', 'action=toggle_plugin 必须提供布尔值 enabled')
+          }
+          return { data: await call('POST', `/api/v1/agent/rig-plugins/${pluginId}/toggle`, { body: { enabled: args.enabled } }) }
+        }
+        case 'run_exporter_plugin': {
+          const pid = safeSegment(args.projectId, 'projectId')
+          const pluginId = safeSegment(args.pluginId, 'pluginId')
+          const body = {}
+          if (args.fileName !== undefined && args.fileName !== null && String(args.fileName).trim()) {
+            body.fileName = String(args.fileName).trim()
+          }
+          return { data: await call('POST', `/api/v1/agent/rigs/${pid}/export/plugin/${pluginId}`, { body }) }
+        }
+        case 'delete':
+          return { data: await call('DELETE', rigPath(args.projectId)) }
+        default:
+          throw new StudioIssue(
+            'invalid_request',
+            'action 必须是 list | get | create_demo | import_psd | decompose_image | auto_rig | update_layer | update_params | update_physics | export_soulrig | export_psd | export_gif | list_motions | render_motion_gif | push_to_video | list_plugins | reload_plugins | toggle_plugin | run_exporter_plugin | delete',
+          )
+      }
+    },
   }
 
   /** 统一出口：永远返回 MCP CallToolResult 形状，失败也不抛。 */
@@ -832,7 +1188,7 @@ function stripOversizedAudioBase64(root) {
   const data = root?.data
   if (!isObject(data)) return false
   let stripped = false
-  for (const field of ['wavBase64', 'midBase64', 'audioBase64']) {
+  for (const field of ['wavBase64', 'midBase64', 'audioBase64', 'psdBase64', 'gifBase64', 'imageBase64']) {
     if (typeof data[field] === 'string' && data[field].length > 200) {
       const len = data[field].length
       delete data[field]
@@ -854,7 +1210,7 @@ function pruneValue(value, maxStrChars, maxArrayLen) {
   if (isObject(value)) {
     const out = {}
     for (const [k, v] of Object.entries(value)) {
-      if ((k === 'html' || k === 'rawHtml' || k === 'jpegBase64' || k === 'base64' || k === 'wavBase64' || k === 'midBase64' || k === 'audioBase64') && typeof v === 'string' && v.length > 200) {
+      if ((k === 'html' || k === 'rawHtml' || k === 'jpegBase64' || k === 'base64' || k === 'wavBase64' || k === 'midBase64' || k === 'audioBase64' || k === 'psdBase64' || k === 'gifBase64' || k === 'imageBase64') && typeof v === 'string' && v.length > 200) {
         continue
       }
       out[k] = pruneValue(v, maxStrChars, maxArrayLen)

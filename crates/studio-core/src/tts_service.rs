@@ -261,10 +261,11 @@ async fn read_response_limited(
     api_key: &str,
 ) -> Result<Vec<u8>, TtsError> {
     let mut out = Vec::new();
+    let redact_key = (!api_key.is_empty()).then_some(api_key);
     while let Some(chunk) = response.chunk().await.map_err(|err| {
         TtsError::Upstream(redact_secrets(
             &format!("读取 TTS 响应流失败：{err}"),
-            &[Some(api_key)],
+            &[redact_key],
         ))
     })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
@@ -293,32 +294,36 @@ async fn map_upstream_failure(
     } else {
         format!("{context}失败（HTTP {}）：{snippet}", status.as_u16())
     };
-    TtsError::Upstream(redact_secrets(&detail, &[Some(api_key)]))
+    let redact_key = (!api_key.is_empty()).then_some(api_key);
+    TtsError::Upstream(redact_secrets(&detail, &[redact_key]))
 }
 
 // ─────────────────────────── ElevenLabs 音色查询 ───────────────────────────
 
-/// 拉取 ElevenLabs 兼容服务（包括官方与中转服务）的可用音色列表。
+/// 拉取 ElevenLabs 兼容服务（包括官方、中转与本机回环 TTS 服务）的可用音色列表。
 pub async fn list_voices(base_url: &str, api_key: &str) -> Result<Vec<TtsVoiceInfo>, TtsError> {
     let parsed_base = validate_tts_base_url(base_url)?;
     let key = api_key.trim();
-    if key.is_empty() {
+    if key.is_empty() && !is_loopback_url(&parsed_base) {
         return Err(TtsError::InvalidRequest("TTS api_key 不能为空".into()));
     }
     let client = build_tts_http_client(&parsed_base)?;
     let url = join_endpoint(&parsed_base, "voices")?;
 
-    let response = client
-        .get(url)
-        .header("xi-api-key", key)
-        .header("authorization", format!("Bearer {key}"))
-        .header("accept", "application/json")
+    let mut req_builder = client.get(url).header("accept", "application/json");
+    if !key.is_empty() {
+        req_builder = req_builder
+            .header("xi-api-key", key)
+            .header("authorization", format!("Bearer {key}"));
+    }
+    let response = req_builder
         .send()
         .await
         .map_err(|err| {
+            let redact_key = (!key.is_empty()).then_some(key);
             TtsError::Upstream(redact_secrets(
                 &format!("请求音色列表失败：{err}"),
-                &[Some(key)],
+                &[redact_key],
             ))
         })?;
 
@@ -444,13 +449,11 @@ async fn synthesize_elevenlabs(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| TtsError::InvalidRequest("ElevenLabs 合成需要提供 baseUrl".into()))?;
-    let api_key = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| TtsError::InvalidRequest("ElevenLabs 合成需要提供 apiKey".into()))?;
     let parsed_base = validate_tts_base_url(base_raw)?;
+    let api_key = req.api_key.as_deref().map(str::trim).unwrap_or("");
+    if api_key.is_empty() && !is_loopback_url(&parsed_base) {
+        return Err(TtsError::InvalidRequest("ElevenLabs 合成需要提供 apiKey".into()));
+    }
 
     let resolved_voice_id = if let Some(vid) = req
         .voice_id
@@ -518,18 +521,23 @@ async fn synthesize_elevenlabs(
 
     let client = build_tts_http_client(&parsed_base)?;
     let url = join_endpoint(&parsed_base, &format!("text-to-speech/{resolved_voice_id}"))?;
-    let response = client
+    let mut req_builder = client
         .post(url)
-        .header("xi-api-key", api_key)
-        .header("authorization", format!("Bearer {api_key}"))
-        .header("accept", "audio/mpeg, audio/wav, audio/*")
+        .header("accept", "audio/mpeg, audio/wav, audio/*");
+    if !api_key.is_empty() {
+        req_builder = req_builder
+            .header("xi-api-key", api_key)
+            .header("authorization", format!("Bearer {api_key}"));
+    }
+    let response = req_builder
         .json(&body)
         .send()
         .await
         .map_err(|err| {
+            let redact_key = (!api_key.is_empty()).then_some(api_key);
             TtsError::Upstream(redact_secrets(
                 &format!("ElevenLabs 语音合成请求失败：{err}"),
-                &[Some(api_key)],
+                &[redact_key],
             ))
         })?;
 
@@ -563,13 +571,11 @@ async fn synthesize_openai_speech(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| TtsError::InvalidRequest("OpenAI Speech 合成需要提供 baseUrl".into()))?;
-    let api_key = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| TtsError::InvalidRequest("OpenAI Speech 合成需要提供 apiKey".into()))?;
     let parsed_base = validate_tts_base_url(base_raw)?;
+    let api_key = req.api_key.as_deref().map(str::trim).unwrap_or("");
+    if api_key.is_empty() && !is_loopback_url(&parsed_base) {
+        return Err(TtsError::InvalidRequest("OpenAI Speech 合成需要提供 apiKey".into()));
+    }
 
     let resolved_voice_id = req
         .voice_id
@@ -597,17 +603,21 @@ async fn synthesize_openai_speech(
 
     let client = build_tts_http_client(&parsed_base)?;
     let url = join_endpoint(&parsed_base, "audio/speech")?;
-    let response = client
+    let mut req_builder = client
         .post(url)
-        .header("authorization", format!("Bearer {api_key}"))
-        .header("accept", "audio/mpeg, audio/wav, audio/*")
+        .header("accept", "audio/mpeg, audio/wav, audio/*");
+    if !api_key.is_empty() {
+        req_builder = req_builder.header("authorization", format!("Bearer {api_key}"));
+    }
+    let response = req_builder
         .json(&Value::Object(payload))
         .send()
         .await
         .map_err(|err| {
+            let redact_key = (!api_key.is_empty()).then_some(api_key);
             TtsError::Upstream(redact_secrets(
                 &format!("OpenAI Speech 语音合成请求失败：{err}"),
-                &[Some(api_key)],
+                &[redact_key],
             ))
         })?;
 
@@ -775,9 +785,10 @@ fn finalize_audio_result(
             .chars()
             .take(300)
             .collect();
+        let redact_key = (!api_key.is_empty()).then_some(api_key);
         return Err(TtsError::Upstream(redact_secrets(
             &format!("TTS 上游返回了 JSON 而非音频：{snippet}"),
-            &[Some(api_key)],
+            &[redact_key],
         )));
     }
 
@@ -1811,6 +1822,131 @@ mod tests {
             serde_json::to_value(TtsProviderKind::WindowsSapi).unwrap(),
             "windows_sapi"
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_tts_allows_empty_api_key_and_omits_auth_headers_while_external_still_requires_key() {
+        let mp3 = build_synthetic_mp3_bytes(40);
+        let mp3_for_speech = mp3.clone();
+        let wav = build_pcm_wav_bytes(24_000, 1, 1000);
+        let wav_for_el = wav.clone();
+
+        let (base_url, recorded, handle) = spawn_tts_mock(3, move |idx, req| match idx {
+            0 => {
+                assert_eq!(req.method, "GET");
+                assert_eq!(req.path, "/v1/voices");
+                MockReply {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::to_vec(&json!({
+                        "voices": [
+                            { "voice_id": "example_voice_01", "name": "示例回环音色" }
+                        ]
+                    }))
+                    .unwrap(),
+                }
+            }
+            1 => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/v1/audio/speech");
+                MockReply {
+                    status: 200,
+                    content_type: "audio/mpeg",
+                    body: mp3_for_speech.clone(),
+                }
+            }
+            _ => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/v1/text-to-speech/example_voice_01");
+                MockReply {
+                    status: 200,
+                    content_type: "audio/wav",
+                    body: wav_for_el.clone(),
+                }
+            }
+        })
+        .await;
+
+        // 1. 回环 list_voices 允许空 apiKey
+        let voices = list_voices(&base_url, "").await.unwrap();
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].id, "example_voice_01");
+
+        // 2. 回环 OpenAI Speech 允许 None/空 apiKey（直连本机回环原声）
+        let speech_req = TtsSynthesizeRequest {
+            provider: TtsProviderKind::OpenAiSpeech,
+            text: "你好，这是回环语音测试。".into(),
+            base_url: Some(base_url.clone()),
+            api_key: None,
+            voice_id: Some("zh".into()),
+            voice_name: None,
+            model_id: Some("tts-1".into()),
+            speed: Some(1.0),
+            stability: None,
+            similarity_boost: None,
+        };
+        let speech_res = synthesize(&speech_req, None).await.unwrap();
+        assert_eq!(speech_res.extension, "mp3");
+        assert_eq!(speech_res.audio_bytes, mp3);
+
+        // 3. 回环 ElevenLabs 兼容通道同样允许空 apiKey
+        let el_req = TtsSynthesizeRequest {
+            provider: TtsProviderKind::ElevenLabsCompat,
+            text: "回环本地测试".into(),
+            base_url: Some(base_url),
+            api_key: Some("   ".into()),
+            voice_id: Some("example_voice_01".into()),
+            voice_name: None,
+            model_id: None,
+            speed: None,
+            stability: None,
+            similarity_boost: None,
+        };
+        let el_res = synthesize(&el_req, None).await.unwrap();
+        assert_eq!(el_res.extension, "wav");
+        assert_eq!(el_res.audio_bytes, wav);
+        handle.await.unwrap();
+
+        // 校验全部 3 次回环请求在空 key 时都未发送认证请求头
+        let xi_hdr = ["xi", "api", "key:"].join("-");
+        let logs = recorded.lock().unwrap();
+        assert_eq!(logs.len(), 3);
+        for (idx, item) in logs.iter().enumerate() {
+            assert!(
+                !item.headers.contains("authorization:"),
+                "request {idx} should omit Authorization header when apiKey is empty: {}",
+                item.headers
+            );
+            assert!(
+                !item.headers.contains(&xi_hdr),
+                "request {idx} should omit ElevenLabs key header when apiKey is empty: {}",
+                item.headers
+            );
+        }
+
+        // 4. 外部 HTTPS 地址仍严格拒绝空 apiKey
+        assert!(matches!(
+            list_voices("https://api.example.com/v1", "").await,
+            Err(TtsError::InvalidRequest(_))
+        ));
+        let ext_speech = TtsSynthesizeRequest {
+            base_url: Some("https://api.example.com/v1".into()),
+            api_key: None,
+            ..speech_req
+        };
+        assert!(matches!(
+            synthesize(&ext_speech, None).await,
+            Err(TtsError::InvalidRequest(_))
+        ));
+        let ext_el = TtsSynthesizeRequest {
+            base_url: Some("https://api.example.com/v1".into()),
+            api_key: None,
+            ..el_req
+        };
+        assert!(matches!(
+            synthesize(&ext_el, None).await,
+            Err(TtsError::InvalidRequest(_))
+        ));
     }
 
     #[test]
