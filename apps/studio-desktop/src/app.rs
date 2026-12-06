@@ -2,7 +2,7 @@ use crate::brand;
 use crate::api::{
     self, ApiCall, ApiClient, ApiError, ApiReply, ComfyAction, CredentialProvider, DEFAULT_ORIGIN,
     GalleryItem, ImageEditMetadata, ImageGenerationRequest, JobReceipt, Profile, ProfileUpdate, PromptCompileRequest,
-    PromptExpandRequest, PromptParseRequest, VideoEdit, VideoProjectCreateRequest,
+    PromptExpandRequest, PromptParseRequest,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use image::AnimationDecoder;
@@ -3884,12 +3884,12 @@ impl StudioApp {
                                 let box_center = egui::pos2(rect.left() + 15.0, rect.top() + 15.0);
                                 let box_rect = egui::Rect::from_center_size(box_center, Vec2::splat(16.0));
                                 painter.rect_filled(box_rect, egui::CornerRadius::same(4), if checked { ACCENT } else { Color32::from_rgba_unmultiplied(12, 16, 26, (200.0 * hover) as u8) });
-                                painter.rect_stroke(box_rect, egui::CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * if checked { 1.0 } else { hover }) as u8)), egui::StrokeKind::Inside);
+                                painter.rect_stroke(box_rect, egui::CornerRadius::same(4), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * if checked { 1.0 } else { hover }) as u8)), egui::StrokeKind::Inside);
                                 if checked {
                                     // 一个简单的对勾，两点折线。
                                     let c = box_center;
-                                    painter.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)], Stroke::new(1.8, Color32::WHITE));
-                                    painter.line_segment([egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.0, c.y - 3.0)], Stroke::new(1.8, Color32::WHITE));
+                                    painter.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)], Stroke::new(1.8_f32, Color32::WHITE));
+                                    painter.line_segment([egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.0, c.y - 3.0)], Stroke::new(1.8_f32, Color32::WHITE));
                                 }
                                 let hit = egui::Rect::from_center_size(box_center, Vec2::splat(24.0));
                                 if hover > 0.2 && ui.ctx().pointer_hover_pos().is_some_and(|p| hit.contains(p)) && ui.input(|i| i.pointer.primary_clicked()) {
@@ -7075,7 +7075,7 @@ impl StudioApp {
             ui.add_space(8.0);
             let wide = ui.available_width() >= 850.0;
             if wide {
-                let panel_style = ui.style().clone();
+                let _panel_style = ui.style().clone();
                 ui.columns(3, |c| {
                 theme::glass_card_show(&mut c[0], |ui| {
                     rail_header(ui, "任务与历史", None);
@@ -8120,7 +8120,7 @@ impl StudioApp {
                         ui.painter().rect_stroke(
                             rect,
                             4.0,
-                            Stroke::new(1.0, ACCENT),
+                            Stroke::new(1.0_f32, ACCENT),
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().text(

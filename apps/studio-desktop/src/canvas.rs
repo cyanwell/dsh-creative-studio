@@ -3690,7 +3690,7 @@ pub fn draw_canvas(
             painter.rect_stroke(
                 screen_rect,
                 stroke_rad,
-                Stroke::new(2.0, border_color),
+                Stroke::new(2.0_f32, border_color),
                 StrokeKind::Outside,
             );
             if meta.locked {
@@ -3700,7 +3700,7 @@ pub fn draw_canvas(
             painter.rect_stroke(
                 screen_rect,
                 stroke_rad,
-                Stroke::new(1.2, Color32::from_rgba_unmultiplied(150, 178, 255, 160)),
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(150, 178, 255, 160)),
                 StrokeKind::Outside,
             );
         }
@@ -3724,7 +3724,7 @@ pub fn draw_canvas(
             painter.circle_stroke(
                 center,
                 r,
-                Stroke::new(1.5, Color32::from_rgb(104, 140, 255)),
+                Stroke::new(1.5_f32, Color32::from_rgb(104, 140, 255)),
             );
         }
     }
@@ -3744,7 +3744,7 @@ pub fn draw_canvas(
         // 外晕线 + 青金核心虚线
         painter.line_segment(
             [a, b],
-            Stroke::new(3.5, Color32::from_rgba_unmultiplied(110, 224, 210, 44)),
+            Stroke::new(3.5_f32, Color32::from_rgba_unmultiplied(110, 224, 210, 44)),
         );
         draw_dashed_line(
             &painter,
@@ -3752,7 +3752,7 @@ pub fn draw_canvas(
             b,
             6.0,
             4.0,
-            Stroke::new(1.2, Color32::from_rgba_unmultiplied(128, 240, 224, 235)),
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(128, 240, 224, 235)),
         );
         painter.circle_filled(a, 2.4, Color32::from_rgb(142, 246, 232));
         painter.circle_filled(b, 2.4, Color32::from_rgb(142, 246, 232));
@@ -3776,7 +3776,7 @@ pub fn draw_canvas(
         painter.rect_stroke(
             mrect,
             CornerRadius::same(4),
-            Stroke::new(1.2, Color32::from_rgba_unmultiplied(164, 192, 255, 220)),
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(164, 192, 255, 220)),
             StrokeKind::Inside,
         );
     }
@@ -3818,7 +3818,7 @@ fn paint_node(
             painter.rect_stroke(
                 screen_rect,
                 CornerRadius::same(4),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 214, 255, (72.0 * opacity) as u8)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 214, 255, (72.0 * opacity) as u8)),
                 StrokeKind::Inside,
             );
             let title = if label.is_empty() {
@@ -3865,7 +3865,7 @@ fn paint_node(
             } else {
                 // 精致占位框：对角细光丝 + 说明标签
                 let guide = Stroke::new(
-                    1.0,
+                    1.0_f32,
                     Color32::from_rgba_unmultiplied(166, 178, 232, (36.0 * opacity) as u8),
                 );
                 painter.line_segment([screen_rect.left_top(), screen_rect.right_bottom()], guide);
@@ -3882,7 +3882,7 @@ fn paint_node(
             painter.rect_stroke(
                 screen_rect,
                 rad,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 * opacity) as u8)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 * opacity) as u8)),
                 StrokeKind::Inside,
             );
         }
@@ -3934,7 +3934,7 @@ fn paint_node(
                             pos2(screen_rect.right() - inset, screen_rect.top() + 1.0),
                         ],
                         Stroke::new(
-                            1.2,
+                            1.2_f32,
                             Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * opacity) as u8),
                         ),
                     );
@@ -4002,7 +4002,7 @@ fn paint_node(
                 screen_rect,
                 rad,
                 Stroke::new(
-                    1.0,
+                    1.0_f32,
                     Color32::from_rgba_unmultiplied(226, 222, 255, (86.0 * opacity) as u8),
                 ),
                 StrokeKind::Inside,
@@ -4041,13 +4041,13 @@ fn paint_node(
 fn paint_lock_badge(painter: &egui::Painter, rect: Rect) {
     let center = pos2(rect.right() - 12.0, rect.top() + 12.0);
     painter.circle_filled(center, 9.0, Color32::from_rgba_unmultiplied(24, 22, 46, 220));
-    painter.circle_stroke(center, 9.0, Stroke::new(1.0, Color32::from_rgb(240, 200, 120)));
+    painter.circle_stroke(center, 9.0, Stroke::new(1.0_f32, Color32::from_rgb(240, 200, 120)));
     let body = Rect::from_center_size(center + vec2(0.0, 1.8), vec2(7.5, 5.5));
     painter.rect_filled(body, CornerRadius::same(1), Color32::from_rgb(240, 200, 120));
     painter.circle_stroke(
         center + vec2(0.0, -2.0),
         2.6,
-        Stroke::new(1.2, Color32::from_rgb(240, 200, 120)),
+        Stroke::new(1.2_f32, Color32::from_rgb(240, 200, 120)),
     );
 }
 
@@ -4157,7 +4157,7 @@ fn paint_sticker(painter: &egui::Painter, kind: StickerKind, rect: Rect, tint: C
             painter.add(egui::Shape::mesh(mesh));
             painter.line_segment(
                 [pos2(c.x, c.y - ry * 0.48), pos2(c.x, c.y + ry * 0.52)],
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(250, 248, 255, tint.a())),
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(250, 248, 255, tint.a())),
             );
         }
         StickerKind::FilmBadge => {
@@ -4167,7 +4167,7 @@ fn paint_sticker(painter: &egui::Painter, kind: StickerKind, rect: Rect, tint: C
                 rad,
                 Color32::from_rgba_unmultiplied(24, 28, 54, tint.a()),
             );
-            painter.rect_stroke(rect, rad, Stroke::new(1.4, tint), StrokeKind::Inside);
+            painter.rect_stroke(rect, rad, Stroke::new(1.4_f32, tint), StrokeKind::Inside);
             // 两侧胶片齿孔
             let hole_w = (rect.width() * 0.12).max(2.0);
             let hole_h = (rect.height() * 0.14).max(2.0);

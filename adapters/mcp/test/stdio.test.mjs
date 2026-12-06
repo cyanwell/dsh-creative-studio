@@ -343,7 +343,19 @@ function fakeCore({ profiles = [] } = {}) {
           motions: [
             { id: 'wave_hello', name: '挥手打招呼', durationSec: 2.6, looping: false, category: 'greeting', trackCount: 9 },
             { id: 'butterfly_twirl', name: '蝶舞回眸', durationSec: 3.2, looping: false, category: 'signature', trackCount: 11 },
+            { id: 'heart_hands', name: '双手比心', durationSec: 2.8, looping: false, category: 'v4_gesture', trackCount: 12 },
+            { id: 'point_explain', name: '优雅指点', durationSec: 2.6, looping: false, category: 'v4_gesture', trackCount: 10 },
+            { id: 'gentle_stretch', name: '舒展伸懒腰', durationSec: 3.0, looping: false, category: 'v4_gesture', trackCount: 11 },
           ],
+        },
+      })
+    }
+    if (url.pathname === '/api/v1/agent/rigs/decompose-image' && req.method === 'POST') {
+      const input = JSON.parse(body.toString())
+      return json(200, {
+        data: {
+          project: { id: 'rig-v4-1', name: input.name || 'SoulRig v4', stats: { layerCount: input.mode === 'industrial_v4' ? 68 : 31 } },
+          decomposeReport: { mode: input.mode || 'hybrid_cloud', layerCount: input.mode === 'industrial_v4' ? 68 : 31, warnings: [] },
         },
       })
     }
@@ -359,6 +371,7 @@ function fakeCore({ profiles = [] } = {}) {
           height: input.height ?? 480,
           fps: input.fps ?? 12,
           motionIds: ids,
+          ambientPreset: input.ambientPreset ?? 'natural',
           durationSec: 2.6 * ids.length,
           ...(input.saveToGallery ? { jobId: JOB, assetId: ASSET } : {}),
         },
@@ -1348,12 +1361,17 @@ test('studio_storyboard drives full 7-action storyboard lifecycle and blocks pat
   } finally { core.server.close() }
 })
 
-test('studio_rig_project supports v2 list_motions and render_motion_gif with bounds guards', async () => {
+test('studio_rig_project supports v4 list_motions, ambientPreset, industrial_v4 and render_motion_gif with bounds guards', async () => {
   const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]))
   const rigTool = byName.studio_rig_project
   assert.ok(rigTool, 'studio_rig_project must exist in TOOLS')
   assert.ok(rigTool.inputSchema.properties.action.enum.includes('list_motions'))
   assert.ok(rigTool.inputSchema.properties.action.enum.includes('render_motion_gif'))
+  assert.ok(rigTool.inputSchema.properties.mode.enum.includes('industrial_v4'))
+  assert.deepEqual(rigTool.inputSchema.properties.ambientPreset.enum, ['natural', 'moonlight', 'cyan_morning', 'obsidian_cool'])
+  for (const m of ['heart_hands', 'point_explain', 'gentle_stretch']) {
+    assert.ok(rigTool.inputSchema.properties.motionId.description.includes(m), `motionId schema missing ${m}`)
+  }
 
   const core = await fakeCore()
   try {
@@ -1363,33 +1381,61 @@ test('studio_rig_project supports v2 list_motions and render_motion_gif with bou
     assert.equal(listRes.isError, false, listRes.content[0].text)
     const listData = JSON.parse(listRes.content[0].text).data
     assert.equal(listData.motions[0].id, 'wave_hello')
+    assert.ok(listData.motions.some((m) => m.id === 'heart_hands'))
 
     const singleRes = await client.invoke('studio_rig_project', {
       action: 'render_motion_gif',
       projectId: 'rig-1',
-      motionId: 'wave_hello',
-      width: 360,
-      height: 480,
-      fps: 12,
+      motionId: 'heart_hands',
+      ambientPreset: 'moonlight',
+      width: 512,
+      height: 640,
+      fps: 24,
       saveToGallery: true,
     })
     assert.equal(singleRes.isError, false, singleRes.content[0].text)
     const singleData = JSON.parse(singleRes.content[0].text).data
-    assert.deepEqual(singleData.motionIds, ['wave_hello'])
+    assert.deepEqual(singleData.motionIds, ['heart_hands'])
+    assert.equal(singleData.ambientPreset, 'moonlight')
+    assert.equal(singleData.width, 512)
+    assert.equal(singleData.fps, 24)
     assert.equal(singleRes.content.some((c) => c.type === 'image'), true)
+
+    const v4DecomposeRes = await client.invoke('studio_rig_project', {
+      action: 'decompose_image',
+      name: 'SoulRig v4 工业拆层',
+      jobId: JOB,
+      assetId: ASSET,
+      mode: 'industrial_v4',
+    })
+    assert.equal(v4DecomposeRes.isError, false, v4DecomposeRes.content[0].text)
+    const v4DecomposeData = JSON.parse(v4DecomposeRes.content[0].text).data
+    assert.equal(v4DecomposeData.decomposeReport.mode, 'industrial_v4')
+    assert.equal(v4DecomposeData.decomposeReport.layerCount, 68)
 
     const reelRes = await client.invoke('studio_rig_project', {
       action: 'render_motion_gif',
       projectId: 'rig-1',
-      motionIds: ['wave_hello', 'butterfly_twirl'],
+      motionIds: ['wave_hello', 'point_explain', 'gentle_stretch'],
+      ambientPreset: 'cyan_morning',
       saveToGallery: false,
     })
     assert.equal(reelRes.isError, false, reelRes.content[0].text)
     const reelData = JSON.parse(reelRes.content[0].text).data
-    assert.deepEqual(reelData.motionIds, ['wave_hello', 'butterfly_twirl'])
+    assert.deepEqual(reelData.motionIds, ['wave_hello', 'point_explain', 'gentle_stretch'])
+    assert.equal(reelData.ambientPreset, 'cyan_morning')
     assert.match(reelData.previewNote, /saveToGallery=false/)
 
     const seenBeforeInvalid = core.seen.length
+    const badAmbient = await client.invoke('studio_rig_project', {
+      action: 'render_motion_gif',
+      projectId: 'rig-1',
+      motionId: 'heart_hands',
+      ambientPreset: 'invalid_glow',
+    })
+    assert.equal(badAmbient.isError, true)
+    assert.equal(JSON.parse(badAmbient.content[0].text).error.code, 'invalid_request')
+
     const tooMany = await client.invoke('studio_rig_project', {
       action: 'render_motion_gif',
       projectId: 'rig-1',

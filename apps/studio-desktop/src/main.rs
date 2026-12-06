@@ -21,6 +21,7 @@ mod tests;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        multisampling: 4,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("DSH 创作工作台")
             .with_inner_size([1480.0, 940.0])

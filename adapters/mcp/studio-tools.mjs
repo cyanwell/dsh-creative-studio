@@ -952,8 +952,8 @@ export function createStudioClient(options = {}) {
             if (trimmed) body.name = trimmed
           }
           if (args.mode !== undefined && args.mode !== null && String(args.mode).trim() !== '') {
-            if (typeof args.mode !== 'string' || !['industrial_v3', 'hybrid_cloud', 'local_fast'].includes(args.mode.trim())) {
-              throw new StudioIssue('invalid_request', 'mode 只能是 industrial_v3、hybrid_cloud 或 local_fast')
+            if (typeof args.mode !== 'string' || !['industrial_v4', 'industrial_v3', 'hybrid_cloud', 'local_fast'].includes(args.mode.trim())) {
+              throw new StudioIssue('invalid_request', 'mode 只能是 industrial_v4、industrial_v3、hybrid_cloud 或 local_fast')
             }
             body.mode = args.mode.trim()
           }
@@ -1090,6 +1090,13 @@ export function createStudioClient(options = {}) {
               safeSegment(id, 'motionId')
               return String(id).trim()
             })
+          }
+          if (args.ambientPreset !== undefined && args.ambientPreset !== null && String(args.ambientPreset).trim() !== '') {
+            const preset = String(args.ambientPreset).trim()
+            if (!['natural', 'moonlight', 'cyan_morning', 'obsidian_cool'].includes(preset)) {
+              throw new StudioIssue('invalid_request', 'ambientPreset 只能是 natural、moonlight、cyan_morning 或 obsidian_cool')
+            }
+            body.ambientPreset = preset
           }
           const data = await call('POST', path, { body, timeoutMs: Math.max(timeoutMs, 120000) })
           let images = []

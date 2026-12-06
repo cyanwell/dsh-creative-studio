@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
 use std::time::Duration;
 use studio_api::{
     ApiError, ApiErrorCode, ArtifactRef, CapabilitiesResponse, CapabilityStatus, CompatEditFormat,
@@ -3657,6 +3658,59 @@ fn validate_size_tables(models: &BTreeMap<String, ModelCapability>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// 将 Straight RGBA8 像素缓冲无损编码为 PNG 字节流。
+pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "PNG 尺寸像素数量溢出".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "PNG 编码缓冲长度不匹配：期望 {expected}，实际 {}",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut out));
+    image::ImageEncoder::write_image(encoder, rgba, width, height, image::ColorType::Rgba8.into())
+        .map_err(|err| format!("编码 PNG 失败：{err}"))?;
+    Ok(out)
+}
+
+/// 将多帧 Straight RGBA8 像素序列编码为无限循环动画 GIF 字节流。
+pub fn encode_rgba_gif(
+    frames: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    delay_ms: u32,
+) -> Result<Vec<u8>, String> {
+    if frames.is_empty() {
+        return Err("GIF 编码至少需要 1 帧".to_owned());
+    }
+    let delay = delay_ms.max(20);
+    let mut gif_bytes = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut gif_bytes, 10);
+        encoder
+            .set_repeat(image::codecs::gif::Repeat::Infinite)
+            .map_err(|err| format!("设置 GIF 循环模式失败：{err}"))?;
+        for (idx, rgba) in frames.iter().enumerate() {
+            let img = image::RgbaImage::from_raw(width, height, rgba.clone())
+                .ok_or_else(|| format!("构建第 {idx} 帧 RGBA 图像失败"))?;
+            let frame = image::Frame::from_parts(
+                img,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(delay, 1),
+            );
+            encoder
+                .encode_frame(frame)
+                .map_err(|err| format!("编码第 {idx} 帧 GIF 失败：{err}"))?;
+        }
+    }
+    Ok(gif_bytes)
 }
 
 #[cfg(test)]

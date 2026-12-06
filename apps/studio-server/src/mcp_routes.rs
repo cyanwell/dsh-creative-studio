@@ -1544,6 +1544,7 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<ToolOut
                         save_to_gallery: Some(save_to_gallery.unwrap_or(true)),
                         include_base64: Some(false),
                         max_bytes: None,
+                        ambient_preset: str_arg(args, "ambientPreset").map(str::to_owned),
                     };
                     let (outcome, _gif_bytes) = rig_routes::render_motion_gif_inner(
                         state.rig.clone(),
@@ -2893,11 +2894,18 @@ mod tests {
         assert!(exp_gif_no_gallery.data["previewNote"].as_str().is_some());
         assert!(std::path::Path::new(exp_gif_no_gallery.data["savedPath"].as_str().unwrap()).is_file());
 
-        // 6b. SoulRig v2 3D 动作列表与动作 GIF 渲染（HTTP 腿对称验真，确认绝不向工具文本塞入 gifBase64）
+        // 6b. SoulRig v4 13 套 3D 动作列表与动作 GIF 渲染（含 heart_hands + ambientPreset，HTTP 腿对称验真且绝不塞入 gifBase64）
         let motions_list = call_tool(&state, "studio_rig_project", &json!({ "action": "list_motions" }))
             .await
             .unwrap();
-        assert_eq!(motions_list.data["motions"].as_array().unwrap().len(), 10);
+        let listed_motions = motions_list.data["motions"].as_array().unwrap();
+        assert_eq!(listed_motions.len(), 13);
+        for expected_id in ["wave_hello", "heart_hands", "point_explain", "gentle_stretch"] {
+            assert!(
+                listed_motions.iter().any(|m| m["id"] == expected_id),
+                "list_motions missing v4 motion {expected_id}"
+            );
+        }
 
         let motion_gif = call_tool(
             &state,
@@ -2905,16 +2913,17 @@ mod tests {
             &json!({
                 "action": "render_motion_gif",
                 "projectId": pid,
-                "motionId": "wave_hello",
+                "motionId": "heart_hands",
+                "ambientPreset": "moonlight",
                 "width": 128,
                 "height": 160,
-                "fps": 8,
+                "fps": 12,
                 "saveToGallery": false
             }),
         )
         .await
         .unwrap();
-        assert_eq!(motion_gif.data["motionIds"], json!(["wave_hello"]));
+        assert_eq!(motion_gif.data["motionIds"], json!(["heart_hands"]));
         assert!(motion_gif.data.get("gifBase64").is_none());
         assert!(std::path::Path::new(motion_gif.data["savedPath"].as_str().unwrap()).is_file());
 

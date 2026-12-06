@@ -2146,6 +2146,7 @@ impl VideoService {
         }
     }
 
+    #[allow(dead_code)]
     fn save_project(&self, project: &mut VideoProject) -> Result<(), VideoServiceError> {
         let db = self.db()?;
         save_project(&db, project)

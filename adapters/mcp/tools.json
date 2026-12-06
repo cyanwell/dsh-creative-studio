@@ -975,7 +975,7 @@
   },
   {
     "name": "studio_rig_project",
-    "description": "全链路驱动 SoulRig 纯 Rust 2D 角色绑定与实时动画工坊：创建 16 层规范二次元演示角色（create_demo）、导入标准 Adobe PSD 并自动生成 6+ 层拓扑 Deformer 树与多段链式物理摆锤（import_psd）、单图端云协同自动拆层并一键绑定成 16-31 层标准 PSD 与 SoulRig 模型（decompose_image，支持 industrial_v3 31 层工业拆件引擎、hybrid_cloud 盲区补全自动降级与 local_fast 纯本地零网络极速拆层，并支持热插拔指定任意云端 profileId / model）、列举/读取/删除绑定工程（list / get / delete）、按最新热加载插件与手工语义覆盖重跑自动绑定（auto_rig）、编辑图层语义/左右侧/显隐/透明度/排序/遮罩（update_layer）、更新绑定参数值（update_params）与物理刚度/阻尼/风力/重力（update_physics）、导出开放二进制容器 *.soulrig（export_soulrig）与标准分层 PSD（export_psd）、纯本地软光栅渲染循环物理动画 GIF 并收录作品图库（export_gif）、一键推送到视频工程主轨（push_to_video），以及零重启热加载与启停插件及运行自定义导出器插件（list_plugins / reload_plugins / toggle_plugin / run_exporter_plugin）。",
+    "description": "全链路驱动 SoulRig v4 纯 Rust 2D 角色绑定与实时动画工坊：创建 16 层规范二次元演示角色（create_demo）、导入标准 Adobe PSD 并自动生成 6+ 层拓扑 Deformer 树与多段链式物理摆锤（import_psd）、单图端云协同自动拆层并一键绑定成 16-80 层标准 PSD 与 SoulRig v4 模型（decompose_image，支持 industrial_v4 60-80 层球形关节与 6 套手势工业拆件引擎、industrial_v3 31 层工业拆件引擎、hybrid_cloud 盲区补全自动降级与 local_fast 纯本地零网络极速拆层，并支持热插拔指定任意云端 profileId / model）、列举/读取/删除绑定工程（list / get / delete）、按最新热加载插件与手工语义覆盖重跑自动绑定（auto_rig）、编辑图层语义/左右侧/显隐/透明度/排序/遮罩（update_layer）、更新绑定参数值（update_params，含 Soft-IK/手腕旋转/6 套手势槽）与物理刚度/阻尼/风力/重力（update_physics）、导出开放二进制容器 *.soulrig（export_soulrig）与标准分层 PSD（export_psd）、列举全部 13 套 SoulRig v4 内置 3D 动作（list_motions）、渲染高清 3D 动作与环境光特效 GIF（render_motion_gif，支持 ambientPreset 与多动作串烧）或循环预览动画 GIF（export_gif）、一键推送到视频工程主轨（push_to_video），以及零重启热加载与启停插件及运行自定义导出器插件（list_plugins / reload_plugins / toggle_plugin / run_exporter_plugin）。",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -1054,32 +1054,33 @@
         "mode": {
           "type": "string",
           "enum": [
+            "industrial_v4",
             "industrial_v3",
             "hybrid_cloud",
             "local_fast"
           ],
-          "description": "单图拆层模式（action=decompose_image 可选：industrial_v3 See-through + 云端多渠道 31 层工业拆件引擎，hybrid_cloud 端云协同盲区补全且无渠道时自动回退本地修复器，local_fast 纯本地零网络极速拆层；省略时读取已启用 decomposer 插件配置或默认 hybrid_cloud）。"
+          "description": "单图拆层模式（action=decompose_image 可选：industrial_v4 60-80 层球形关节与 6 套独立手势工业拆件引擎，industrial_v3 See-through + 云端多渠道 31 层工业拆件引擎，hybrid_cloud 端云协同盲区补全且无渠道时自动回退本地修复器，local_fast 纯本地零网络极速拆层；省略时读取已启用 decomposer 插件配置或默认 hybrid_cloud）。"
         },
         "profileId": {
           "type": "string",
           "maxLength": 128,
-          "description": "云端图像编辑渠道 id（action=decompose_image 且 mode=industrial_v3 / hybrid_cloud 时可选；省略时自动选取首个已配置密钥且支持编辑的渠道，优先 gpt-image-2.6-sunburst）。"
+          "description": "云端图像编辑渠道 id（action=decompose_image 且 mode=industrial_v4 / industrial_v3 / hybrid_cloud 时可选；省略时自动选取首个已配置密钥且支持编辑的渠道，优先 gpt-image-2.6-sunburst）。"
         },
         "model": {
           "type": "string",
           "maxLength": 256,
-          "description": "云端图像编辑模型名（action=decompose_image 且 mode=industrial_v3 / hybrid_cloud 时可选）。"
+          "description": "云端图像编辑模型名（action=decompose_image 且 mode=industrial_v4 / industrial_v3 / hybrid_cloud 时可选）。"
         },
         "targetMaxDim": {
           "type": "integer",
           "minimum": 256,
           "maximum": 2048,
-          "description": "标准化拆层画布最大单边像素尺寸（action=decompose_image 可选，256-2048，hybrid_cloud 默认 1024，industrial_v3 默认 1536）。"
+          "description": "标准化拆层画布最大单边像素尺寸（action=decompose_image 可选，256-2048，hybrid_cloud 默认 1024，industrial_v4 / industrial_v3 默认 1536）。"
         },
         "decomposerPluginId": {
           "type": "string",
           "maxLength": 128,
-          "description": "指定已启用的 decomposer 插件 id（action=decompose_image 可选，例如 seethrough-industrial-v3 或 soulrig-hybrid-decomposer）。"
+          "description": "指定已启用的 decomposer 插件 id（action=decompose_image 可选，例如 soulrig-industrial-v4、seethrough-industrial-v3 或 soulrig-hybrid-decomposer）。"
         },
         "overrides": {
           "type": "object",
@@ -1183,7 +1184,7 @@
         "motionId": {
           "type": "string",
           "maxLength": 64,
-          "description": "SoulRig v2 内置 3D 动作 ID（action=render_motion_gif 可选：free_idle / wave_hello / think_chin / happy_cheer / wink_playful / shy_fidget / surprised_recoil / bow_greet / butterfly_twirl / sleepy_yawn；可用 list_motions 查询）。"
+          "description": "SoulRig v4 内置 13 套 3D 动作 ID（action=render_motion_gif 可选：free_idle / wave_hello / think_chin / happy_cheer / wink_playful / shy_fidget / surprised_recoil / bow_greet / butterfly_twirl / sleepy_yawn / heart_hands / point_explain / gentle_stretch；可用 list_motions 查询）。"
         },
         "motionIds": {
           "type": "array",
@@ -1193,25 +1194,35 @@
             "type": "string",
             "maxLength": 64
           },
-          "description": "多条 3D 动作串联串烧列表（action=render_motion_gif 可选，1-6 条动作 ID，如 [\"wave_hello\", \"wink_playful\", \"shy_fidget\"]）。"
+          "description": "多条 3D 动作串联串烧列表（action=render_motion_gif 可选，1-6 条动作 ID，如 [\"wave_hello\", \"heart_hands\", \"point_explain\"]）。"
+        },
+        "ambientPreset": {
+          "type": "string",
+          "enum": [
+            "natural",
+            "moonlight",
+            "cyan_morning",
+            "obsidian_cool"
+          ],
+          "description": "SoulRig v4 环境光色乘与舞台光效预设（action=render_motion_gif 可选：natural 自然原色 / moonlight 星穹月夜 / cyan_morning 天青晨光 / obsidian_cool 玄曜冷光）。"
         },
         "width": {
           "type": "integer",
           "minimum": 64,
           "maximum": 1024,
-          "description": "导出宽度像素 64-1024（export_gif / push_to_video 可选，默认 320）。"
+          "description": "导出宽度像素 64-1024（export_gif / render_motion_gif / push_to_video 可选，高清动图推荐 384-768）。"
         },
         "height": {
           "type": "integer",
           "minimum": 64,
           "maximum": 1024,
-          "description": "导出高度像素 64-1024（export_gif / push_to_video 可选，默认 400）。"
+          "description": "导出高度像素 64-1024（export_gif / render_motion_gif / push_to_video 可选，高清动图推荐 512-768）。"
         },
         "fps": {
           "type": "integer",
           "minimum": 4,
           "maximum": 30,
-          "description": "导出帧率 4-30（export_gif / push_to_video 可选，默认 12）。"
+          "description": "导出帧率 4-30（export_gif / render_motion_gif / push_to_video 可选，高清流畅推荐 18-24）。"
         },
         "frames": {
           "type": "integer",

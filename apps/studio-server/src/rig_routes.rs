@@ -28,6 +28,7 @@ use studio_core::{
     video_service::{VideoProject, VideoService, VideoServiceError},
 };
 use studio_rig::autorig::{AutoRigOptions, LayerSemanticOverride, auto_rig_from_layers};
+use studio_rig::behavior::BehaviorEngine;
 use studio_rig::container::{read_soulrig_file, write_soulrig_bytes};
 use studio_rig::decompose::{
     AuxiliaryAlignReport, CloudInpaintSet, DecomposeMode, DecomposeOptions, MIN_CLOUD_ALIGN_NCC,
@@ -35,8 +36,12 @@ use studio_rig::decompose::{
     prepare_industrial_master_png, prepare_standardized_source,
 };
 use studio_rig::eval::RigRuntime;
-use studio_rig::ir::{BodySide, SemanticPart, SoulRigDocument};
-use studio_rig::motion::{MotionClip, builtin_motion_clips, find_builtin_motion};
+use studio_rig::ir::{
+    AmbientLightConfig, BodySide, PARAM_EYE_L_OPEN, PARAM_EYE_R_OPEN, SemanticPart,
+    SoulRigDocument,
+};
+use studio_rig::motion::{MotionClip, MotionPlayer, builtin_motion_clips, find_builtin_motion};
+use studio_rig::physics::PhysicsSolver;
 use studio_rig::plugins::{
     ExportPluginOutcome, PluginReloadReport, RigPluginHost, RigPluginKind, RigPluginManifest,
     ensure_builtin_sample_plugins, is_allowed_python_filename, is_valid_decomposer_cloud_slot,
@@ -47,8 +52,8 @@ use studio_rig::psd::{
     psd_key_from_blend_mode, read_psd, write_psd,
 };
 use studio_rig::raster::{
-    MotionPreset, PremulTexture, export_preview_gif, render_frame_png, render_motion_gif,
-    render_motion_reel_gif, sample_motion_preset_params,
+    CpuRasterizer, MotionPreset, PremulTexture, export_preview_gif, render_frame_png,
+    render_motion_gif, render_motion_reel_gif, sample_motion_preset_params,
 };
 use studio_rig::{RigError, import_psd_and_auto_rig};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -526,6 +531,14 @@ fn sanitize_cloud_warning_text(raw: &str) -> String {
 // ============================================================================
 
 fn semantic_part_to_str(part: SemanticPart) -> String {
+    if let SemanticPart::HandGestureSlot { side, slot_index } = part {
+        let side_slug = match side {
+            BodySide::Left => "left",
+            BodySide::Right => "right",
+            BodySide::Center => "center",
+        };
+        return format!("hand_gesture_slot_{side_slug}_{slot_index}");
+    }
     serde_json::to_value(part)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -534,24 +547,60 @@ fn semantic_part_to_str(part: SemanticPart) -> String {
 
 fn semantic_part_side(part: SemanticPart) -> &'static str {
     match part {
-        SemanticPart::HairSideLeft
+        SemanticPart::HairBackLeft
+        | SemanticPart::HairFrontLeft
+        | SemanticPart::HairSideLeft
+        | SemanticPart::HairSideInnerLeft
+        | SemanticPart::HairSideOuterLeft
         | SemanticPart::EarLeft
         | SemanticPart::EyebrowLeft
         | SemanticPart::EyeWhiteLeft
+        | SemanticPart::EyeScleraShadowLeft
         | SemanticPart::EyeIrisLeft
+        | SemanticPart::EyePupilLeft
         | SemanticPart::EyeHighlightLeft
         | SemanticPart::EyeLashLeft
+        | SemanticPart::EyeLashLowerLeft
+        | SemanticPart::EyelidSkinUpperLeft
+        | SemanticPart::EyelidSkinLowerLeft
+        | SemanticPart::EyelidCreaseLeft
+        | SemanticPart::ShoulderCapLeft
         | SemanticPart::ArmUpperLeft
-        | SemanticPart::ArmForearmLeft => "left",
-        SemanticPart::HairSideRight
+        | SemanticPart::ArmForearmLeft
+        | SemanticPart::SleeveCuffLeft
+        | SemanticPart::ArmWristLeft
+        | SemanticPart::HandLeft
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Left,
+            ..
+        } => "left",
+        SemanticPart::HairBackRight
+        | SemanticPart::HairFrontRight
+        | SemanticPart::HairSideRight
+        | SemanticPart::HairSideInnerRight
+        | SemanticPart::HairSideOuterRight
         | SemanticPart::EarRight
         | SemanticPart::EyebrowRight
         | SemanticPart::EyeWhiteRight
+        | SemanticPart::EyeScleraShadowRight
         | SemanticPart::EyeIrisRight
+        | SemanticPart::EyePupilRight
         | SemanticPart::EyeHighlightRight
         | SemanticPart::EyeLashRight
+        | SemanticPart::EyeLashLowerRight
+        | SemanticPart::EyelidSkinUpperRight
+        | SemanticPart::EyelidSkinLowerRight
+        | SemanticPart::EyelidCreaseRight
+        | SemanticPart::ShoulderCapRight
         | SemanticPart::ArmUpperRight
-        | SemanticPart::ArmForearmRight => "right",
+        | SemanticPart::ArmForearmRight
+        | SemanticPart::SleeveCuffRight
+        | SemanticPart::ArmWristRight
+        | SemanticPart::HandRight
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Right,
+            ..
+        } => "right",
         _ => "center",
     }
 }
@@ -570,21 +619,54 @@ fn parse_body_side(side: &str) -> Result<BodySide, RigServiceError> {
 
 fn parse_semantic_part(raw: &str) -> Result<SemanticPart, RigServiceError> {
     let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some(rest) = norm.strip_prefix("hand_gesture_slot_") {
+        let mut parts = rest.split('_');
+        if let (Some(side_tok), Some(slot_tok), None) = (parts.next(), parts.next(), parts.next()) {
+            if let Ok(slot_index) = slot_tok.parse::<u8>() {
+                if slot_index <= 5 {
+                    let side = parse_body_side(side_tok)?;
+                    return Ok(SemanticPart::HandGestureSlot { side, slot_index });
+                }
+            }
+        }
+    }
     serde_json::from_value::<SemanticPart>(serde_json::Value::String(norm)).map_err(|_| {
         RigServiceError::InvalidRequest(format!(
-            "不支持的图层语义 '{raw}'（请使用如 face / hair_front / hair_back / eye_white_left / eye_iris_left / mouth_interior / arm_upper_left / arm_forearm_left / skirt 等标准 snake_case 语义）"
+            "不支持的图层语义 '{raw}'（请使用如 face / hair_front / hair_back / eye_white_left / eye_iris_left / mouth_interior / arm_upper_left / arm_forearm_left / arm_wrist_left / hand_left / hand_gesture_slot_left_0 / skirt 等标准 snake_case 语义）"
         ))
     })
 }
 
 fn select_parent_deformer_for_semantic(sem: SemanticPart) -> &'static str {
     match sem {
-        SemanticPart::Body | SemanticPart::ArmUpper | SemanticPart::ArmForearm => "def_body_breath",
-        SemanticPart::Neck => "def_neck_follow",
-        SemanticPart::ArmUpperLeft => "deformer_arm_l_shoulder",
-        SemanticPart::ArmForearmLeft => "deformer_arm_l_elbow",
-        SemanticPart::ArmUpperRight => "deformer_arm_r_shoulder",
-        SemanticPart::ArmForearmRight => "deformer_arm_r_elbow",
+        SemanticPart::Body
+        | SemanticPart::ShoulderCap
+        | SemanticPart::ArmUpper
+        | SemanticPart::ArmForearm
+        | SemanticPart::SleeveCuff
+        | SemanticPart::ArmWrist
+        | SemanticPart::Hand
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Center,
+            ..
+        } => "def_body_breath",
+        SemanticPart::Neck | SemanticPart::NeckShadow => "def_neck_follow",
+        SemanticPart::ShoulderCapLeft | SemanticPart::ArmUpperLeft => "deformer_arm_l_shoulder",
+        SemanticPart::ArmForearmLeft | SemanticPart::SleeveCuffLeft => "deformer_arm_l_elbow",
+        SemanticPart::ArmWristLeft
+        | SemanticPart::HandLeft
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Left,
+            ..
+        } => "deformer_arm_l_wrist",
+        SemanticPart::ShoulderCapRight | SemanticPart::ArmUpperRight => "deformer_arm_r_shoulder",
+        SemanticPart::ArmForearmRight | SemanticPart::SleeveCuffRight => "deformer_arm_r_elbow",
+        SemanticPart::ArmWristRight
+        | SemanticPart::HandRight
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Right,
+            ..
+        } => "deformer_arm_r_wrist",
         SemanticPart::Skirt => "deformer_skirt_sway",
         SemanticPart::Face
         | SemanticPart::Ear
@@ -595,50 +677,160 @@ fn select_parent_deformer_for_semantic(sem: SemanticPart) -> &'static str {
         SemanticPart::EyeWhite
         | SemanticPart::EyeWhiteLeft
         | SemanticPart::EyeWhiteRight
+        | SemanticPart::EyeScleraShadow
+        | SemanticPart::EyeScleraShadowLeft
+        | SemanticPart::EyeScleraShadowRight
         | SemanticPart::EyeLash
         | SemanticPart::EyeLashLeft
-        | SemanticPart::EyeLashRight => "def_eyes_root",
+        | SemanticPart::EyeLashRight
+        | SemanticPart::EyeLashLower
+        | SemanticPart::EyeLashLowerLeft
+        | SemanticPart::EyeLashLowerRight
+        | SemanticPart::EyelidSkinUpper
+        | SemanticPart::EyelidSkinUpperLeft
+        | SemanticPart::EyelidSkinUpperRight
+        | SemanticPart::EyelidSkinLower
+        | SemanticPart::EyelidSkinLowerLeft
+        | SemanticPart::EyelidSkinLowerRight
+        | SemanticPart::EyelidCrease
+        | SemanticPart::EyelidCreaseLeft
+        | SemanticPart::EyelidCreaseRight => "def_eyes_root",
         SemanticPart::EyeIris
         | SemanticPart::EyeIrisLeft
         | SemanticPart::EyeIrisRight
+        | SemanticPart::EyePupil
+        | SemanticPart::EyePupilLeft
+        | SemanticPart::EyePupilRight
         | SemanticPart::EyeHighlight
         | SemanticPart::EyeHighlightLeft
         | SemanticPart::EyeHighlightRight => "def_eye_gaze",
         SemanticPart::MouthInterior
+        | SemanticPart::MouthUpperSkin
+        | SemanticPart::MouthLowerSkin
         | SemanticPart::Teeth
+        | SemanticPart::TeethUpper
+        | SemanticPart::TeethLower
         | SemanticPart::Tongue
         | SemanticPart::MouthLip => "def_mouth_group",
         SemanticPart::Eyebrow | SemanticPart::EyebrowLeft | SemanticPart::EyebrowRight => {
             "def_brows_group"
         }
-        SemanticPart::HairFront => "def_hair_front",
-        SemanticPart::HairSide | SemanticPart::HairSideLeft | SemanticPart::HairSideRight => {
-            "def_hair_side"
-        }
-        SemanticPart::HairBack => "def_hair_back",
-        SemanticPart::Accessory => "def_accessory",
+        SemanticPart::HairFront
+        | SemanticPart::HairFrontCenter
+        | SemanticPart::HairFrontLeft
+        | SemanticPart::HairFrontRight
+        | SemanticPart::Ahoge
+        | SemanticPart::HairShadow => "def_hair_front",
+        SemanticPart::HairSide
+        | SemanticPart::HairSideLeft
+        | SemanticPart::HairSideRight
+        | SemanticPart::HairSideInner
+        | SemanticPart::HairSideInnerLeft
+        | SemanticPart::HairSideInnerRight
+        | SemanticPart::HairSideOuter
+        | SemanticPart::HairSideOuterLeft
+        | SemanticPart::HairSideOuterRight => "def_hair_side",
+        SemanticPart::HairBack
+        | SemanticPart::HairBackLeft
+        | SemanticPart::HairBackCenter
+        | SemanticPart::HairBackRight => "def_hair_back",
+        SemanticPart::Accessory | SemanticPart::AccessoryChain => "def_accessory",
         SemanticPart::Unknown => "def_head_container",
     }
 }
 
 fn select_render_group_for_semantic(sem: SemanticPart) -> &'static str {
     match sem {
-        SemanticPart::HairBack => "rg_hair_back",
+        SemanticPart::HairBack
+        | SemanticPart::HairBackLeft
+        | SemanticPart::HairBackCenter
+        | SemanticPart::HairBackRight => "rg_hair_back",
         SemanticPart::Body
         | SemanticPart::Neck
+        | SemanticPart::NeckShadow
+        | SemanticPart::ShoulderCap
+        | SemanticPart::ShoulderCapLeft
+        | SemanticPart::ShoulderCapRight
         | SemanticPart::ArmUpper
         | SemanticPart::ArmUpperLeft
         | SemanticPart::ArmUpperRight
         | SemanticPart::ArmForearm
         | SemanticPart::ArmForearmLeft
         | SemanticPart::ArmForearmRight
+        | SemanticPart::SleeveCuff
+        | SemanticPart::SleeveCuffLeft
+        | SemanticPart::SleeveCuffRight
+        | SemanticPart::ArmWrist
+        | SemanticPart::ArmWristLeft
+        | SemanticPart::ArmWristRight
+        | SemanticPart::Hand
+        | SemanticPart::HandLeft
+        | SemanticPart::HandRight
+        | SemanticPart::HandGestureSlot { .. }
         | SemanticPart::Skirt => "rg_body",
         SemanticPart::HairFront
+        | SemanticPart::HairFrontCenter
+        | SemanticPart::HairFrontLeft
+        | SemanticPart::HairFrontRight
+        | SemanticPart::Ahoge
+        | SemanticPart::HairShadow
         | SemanticPart::HairSide
         | SemanticPart::HairSideLeft
         | SemanticPart::HairSideRight
-        | SemanticPart::Accessory => "rg_hair_front",
+        | SemanticPart::HairSideInner
+        | SemanticPart::HairSideInnerLeft
+        | SemanticPart::HairSideInnerRight
+        | SemanticPart::HairSideOuter
+        | SemanticPart::HairSideOuterLeft
+        | SemanticPart::HairSideOuterRight
+        | SemanticPart::Accessory
+        | SemanticPart::AccessoryChain => "rg_hair_front",
         _ => "rg_head",
+    }
+}
+
+pub(crate) fn parse_ambient_light_preset(
+    raw: Option<&str>,
+) -> Result<(AmbientLightConfig, &'static str), RigServiceError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((AmbientLightConfig::default(), "natural"));
+    };
+    let norm = s.to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "natural" | "default" | "none" => Ok((AmbientLightConfig::default(), "natural")),
+        "moonlight" | "starry_moon" | "starlight" => Ok((
+            AmbientLightConfig {
+                multiply: [0.88, 0.92, 1.06],
+                screen: [0.02, 0.04, 0.09],
+                bottom_fade_start: 0.86,
+                bottom_fade_end: 1.0,
+                rim_color: [0.58, 0.78, 1.0, 0.30],
+            },
+            "moonlight",
+        )),
+        "cyan_morning" | "morning" | "azure_morning" => Ok((
+            AmbientLightConfig {
+                multiply: [0.96, 1.02, 1.04],
+                screen: [0.04, 0.08, 0.07],
+                bottom_fade_start: 0.90,
+                bottom_fade_end: 1.0,
+                rim_color: [0.52, 0.90, 0.86, 0.24],
+            },
+            "cyan_morning",
+        )),
+        "obsidian_cool" | "obsidian" | "cool" => Ok((
+            AmbientLightConfig {
+                multiply: [0.82, 0.86, 0.96],
+                screen: [0.01, 0.03, 0.06],
+                bottom_fade_start: 0.84,
+                bottom_fade_end: 1.0,
+                rim_color: [0.46, 0.68, 0.98, 0.36],
+            },
+            "obsidian_cool",
+        )),
+        other => Err(RigServiceError::InvalidRequest(format!(
+            "不支持的环境光预设 '{other}'（允许 natural / moonlight / cyan_morning / obsidian_cool）"
+        ))),
     }
 }
 
@@ -1000,10 +1192,12 @@ pub struct RenderFrameRequest {
     pub params: Option<HashMap<String, f32>>,
     #[serde(default)]
     pub transparent: Option<bool>,
+    #[serde(default)]
+    pub ambient_preset: Option<String>,
 }
 
 const MAX_MOTION_REEL_CLIPS: usize = 6;
-const MAX_INLINE_MOTION_GIF_BYTES: usize = 2_500_000;
+const MAX_INLINE_MOTION_GIF_BYTES: usize = 8_000_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1061,6 +1255,8 @@ pub struct RenderMotionGifRequest {
     pub include_base64: Option<bool>,
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub ambient_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1585,7 +1781,7 @@ impl RigService {
     /// 短时持插件读锁，解析 preset 与 decomposer 插件配置并克隆轻量 `RigPluginHost` 快照，随后立即释放读锁（零锁争用）。
     fn snapshot_decompose_context(
         &self,
-        requested_mode: Option<DecomposeMode>,
+        requested_mode: Option<RequestedDecomposeMode>,
         preset_id: Option<&str>,
         decomposer_plugin_id: Option<&str>,
     ) -> Result<DecomposePluginSnapshot, RigServiceError> {
@@ -1598,7 +1794,7 @@ impl RigService {
         let explicit_plugin = decomposer_plugin_id
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let decomposer_manifest = match explicit_plugin {
+        let decomposer_loaded = match explicit_plugin {
             Some(raw_id) => {
                 let safe_id = validate_identifier(raw_id, "decomposerPluginId")
                     .map_err(RigServiceError::InvalidRequest)?;
@@ -1618,12 +1814,35 @@ impl RigService {
                         "decomposer 插件 '{safe_id}' 当前已禁用"
                     )));
                 }
-                Some(loaded.manifest.clone())
+                Some((loaded.manifest.clone(), loaded.plugin_dir.clone()))
             }
             None => {
                 let decomposers = host.list_decomposers();
-                let picked = if requested_mode == Some(DecomposeMode::IndustrialV3) {
-                    decomposers
+                let picked = match requested_mode {
+                    Some(RequestedDecomposeMode::IndustrialV4) => decomposers
+                        .iter()
+                        .find(|d| d.enabled && is_industrial_v4_plugin(&d.id, &d.config))
+                        .or_else(|| {
+                            decomposers
+                                .iter()
+                                .find(|d| d.enabled && d.id == "seethrough-industrial-v3")
+                        })
+                        .or_else(|| {
+                            decomposers.iter().find(|d| {
+                                d.enabled
+                                    && d.config
+                                        .get("industrial_engine")
+                                        .and_then(|v| v.as_str())
+                                        == Some("seethrough_cloud_v3")
+                            })
+                        })
+                        .or_else(|| {
+                            decomposers
+                                .iter()
+                                .find(|d| d.enabled && d.id == "soulrig-hybrid-decomposer")
+                        })
+                        .or_else(|| decomposers.iter().find(|d| d.enabled)),
+                    Some(RequestedDecomposeMode::IndustrialV3) => decomposers
                         .iter()
                         .find(|d| d.enabled && d.id == "seethrough-industrial-v3")
                         .or_else(|| {
@@ -1640,19 +1859,23 @@ impl RigService {
                                 .iter()
                                 .find(|d| d.enabled && d.id == "soulrig-hybrid-decomposer")
                         })
-                        .or_else(|| decomposers.iter().find(|d| d.enabled))
-                } else {
-                    decomposers
+                        .or_else(|| decomposers.iter().find(|d| d.enabled)),
+                    _ => decomposers
                         .iter()
                         .find(|d| d.enabled && d.id == "soulrig-hybrid-decomposer")
-                        .or_else(|| decomposers.iter().find(|d| d.enabled))
+                        .or_else(|| decomposers.iter().find(|d| d.enabled)),
                 };
-                picked.and_then(|d| host.get(&d.id).map(|loaded| loaded.manifest.clone()))
+                picked.and_then(|d| {
+                    host.get(&d.id)
+                        .map(|loaded| (loaded.manifest.clone(), loaded.plugin_dir.clone()))
+                })
             }
         };
 
         let mut selected_plugin_id: Option<String> = None;
-        let mut default_mode = DecomposeMode::HybridCloud;
+        let mut selected_plugin_dir: Option<PathBuf> = None;
+        let mut is_v4_plugin = false;
+        let mut default_mode = RequestedDecomposeMode::HybridCloud;
         let mut default_max_dim: u32 = 1024;
         let mut has_explicit_max_dim = false;
         let mut min_align_ncc: f32 = MIN_CLOUD_ALIGN_NCC;
@@ -1664,28 +1887,40 @@ impl RigService {
         let mut plate_prompt_overrides: HashMap<String, String> = HashMap::new();
         let mut python_executable: Option<String> = None;
         let mut decomposer_script: Option<String> = None;
+        let mut decomposer_script_v4: Option<String> = None;
         let mut sam_checkpoint: Option<String> = None;
 
-        if let Some(manifest) = decomposer_manifest {
-            let is_industrial_plugin = manifest.id == "seethrough-industrial-v3"
+        if let Some((manifest, plugin_dir)) = decomposer_loaded {
+            let v4_plug = is_industrial_v4_plugin(&manifest.id, &manifest.config);
+            let v3_plug = manifest.id == "seethrough-industrial-v3"
                 || manifest
                     .config
                     .get("industrial_engine")
                     .and_then(|v| v.as_str())
                     == Some("seethrough_cloud_v3");
+            is_v4_plugin = v4_plug;
             selected_plugin_id = Some(manifest.id.clone());
+            selected_plugin_dir = Some(plugin_dir);
 
             if let Some(m) = manifest.config.get("default_mode").and_then(|v| v.as_str()) {
                 match m {
-                    "industrial_v3" => default_mode = DecomposeMode::IndustrialV3,
-                    "hybrid_cloud" => default_mode = DecomposeMode::HybridCloud,
-                    "local_fast" => default_mode = DecomposeMode::LocalFast,
+                    "industrial_v4" => default_mode = RequestedDecomposeMode::IndustrialV4,
+                    "industrial_v3" => default_mode = RequestedDecomposeMode::IndustrialV3,
+                    "hybrid_cloud" => default_mode = RequestedDecomposeMode::HybridCloud,
+                    "local_fast" => default_mode = RequestedDecomposeMode::LocalFast,
                     _ => {}
                 }
             }
-            // 若显式选中工业 v3 插件（如 seethrough-industrial-v3）且请求未强制指定模式，自动启用 IndustrialV3
-            if is_industrial_plugin && (explicit_plugin.is_some() || requested_mode == Some(DecomposeMode::IndustrialV3)) {
-                default_mode = DecomposeMode::IndustrialV3;
+            if v4_plug
+                && (explicit_plugin.is_some()
+                    || requested_mode == Some(RequestedDecomposeMode::IndustrialV4))
+            {
+                default_mode = RequestedDecomposeMode::IndustrialV4;
+            } else if v3_plug
+                && (explicit_plugin.is_some()
+                    || requested_mode == Some(RequestedDecomposeMode::IndustrialV3))
+            {
+                default_mode = RequestedDecomposeMode::IndustrialV3;
             }
 
             if let Some(dim) = manifest
@@ -1741,6 +1976,13 @@ impl RigService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            decomposer_script_v4 = manifest
+                .config
+                .get("decomposer_script_v4")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             sam_checkpoint = manifest
                 .config
                 .get("sam_checkpoint")
@@ -1757,6 +1999,8 @@ impl RigService {
             host: host_snapshot,
             preset_id: verified_preset,
             decomposer_plugin_id: selected_plugin_id,
+            plugin_dir: selected_plugin_dir,
+            is_v4_plugin,
             default_mode,
             default_max_dim,
             has_explicit_max_dim,
@@ -1765,6 +2009,7 @@ impl RigService {
             plate_prompt_overrides,
             python_executable,
             decomposer_script,
+            decomposer_script_v4,
             sam_checkpoint,
         })
     }
@@ -2496,10 +2741,13 @@ impl RigService {
             clips.push(clip);
         }
 
+        let (ambient, _) = parse_ambient_light_preset(req.ambient_preset.as_deref())?;
         let total_duration_sec: f32 = clips.iter().map(|c| c.duration_sec).sum();
         let doc = self.load_document(&safe_pid)?;
         let render_fps = fps.clamp(5, 30) as u16;
-        let gif_bytes = if clips.len() == 1 {
+        let gif_bytes = if !ambient.is_neutral() {
+            render_motion_clips_gif_with_ambient(&doc, &clips, width, height, render_fps, ambient)?
+        } else if clips.len() == 1 {
             render_motion_gif(&doc, &clips[0], width, height, render_fps)?
         } else {
             render_motion_reel_gif(&doc, &clips, width, height, render_fps)?
@@ -2588,13 +2836,20 @@ impl RigService {
                 params.insert(k.clone(), clamped);
             }
         }
+        let (ambient, _) = parse_ambient_light_preset(req.ambient_preset.as_deref())?;
         let evaluated = RigRuntime::evaluate_with_params(&doc, &params, Vec::new());
         let bg = if req.transparent.unwrap_or(true) {
             None
         } else {
             Some([244u8, 246, 252, 255])
         };
-        Ok(render_frame_png(&doc, &evaluated, width, height, bg)?)
+        if ambient.is_neutral() {
+            Ok(render_frame_png(&doc, &evaluated, width, height, bg)?)
+        } else {
+            let raster = CpuRasterizer::from_document(&doc)?;
+            let rgba = raster.render_rgba_with_ambient(&doc, &evaluated, width, height, bg, ambient)?;
+            studio_core::encode_rgba_png(&rgba, width, height).map_err(RigServiceError::Internal)
+        }
     }
 
     pub fn render_motion_keyframe_png(
@@ -3054,12 +3309,215 @@ pub(crate) async fn import_psd_inner(
     .map_err(|err| map_rig_error(err, id))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedDecomposeMode {
+    IndustrialV4,
+    IndustrialV3,
+    HybridCloud,
+    LocalFast,
+}
+
+fn is_industrial_v4_plugin(id: &str, config: &serde_json::Value) -> bool {
+    let id_low = id.trim().to_ascii_lowercase();
+    if id_low == "soulrig-industrial-v4" || id_low == "seethrough-industrial-v4" {
+        return true;
+    }
+    if let Some(eng) = config.get("industrial_engine").and_then(|v| v.as_str()) {
+        if matches!(
+            eng.trim().to_ascii_lowercase().as_str(),
+            "soulrig_v4" | "seethrough_cloud_v4" | "industrial_v4"
+        ) {
+            return true;
+        }
+    }
+    if config
+        .get("default_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("industrial_v4"))
+    {
+        return true;
+    }
+    if config
+        .get("decomposer_script_v4")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    config
+        .get("decomposer_script")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("soulrig_v4_industrial_decomposer.py"))
+}
+
+fn step_motion_frame_for_gif(
+    doc: &SoulRigDocument,
+    player: &mut MotionPlayer,
+    behavior: &mut BehaviorEngine,
+    physics: &mut PhysicsSolver,
+    params: &mut HashMap<String, f32>,
+    dt: f32,
+) {
+    let drives_eye_l = player.drives_param(PARAM_EYE_L_OPEN);
+    let drives_eye_r = player.drives_param(PARAM_EYE_R_OPEN);
+    if !drives_eye_l {
+        params.insert(PARAM_EYE_L_OPEN.into(), 1.0);
+    }
+    if !drives_eye_r {
+        params.insert(PARAM_EYE_R_OPEN.into(), 1.0);
+    }
+
+    player.update(doc, params, dt);
+
+    let saved_eye_l = if drives_eye_l {
+        params.get(PARAM_EYE_L_OPEN).copied()
+    } else {
+        None
+    };
+    let saved_eye_r = if drives_eye_r {
+        params.get(PARAM_EYE_R_OPEN).copied()
+    } else {
+        None
+    };
+
+    behavior.update(doc, params, dt);
+
+    if let Some(v) = saved_eye_l {
+        params.insert(PARAM_EYE_L_OPEN.into(), v);
+    }
+    if let Some(v) = saved_eye_r {
+        params.insert(PARAM_EYE_R_OPEN.into(), v);
+    }
+
+    physics.step(doc, params, dt);
+}
+
+fn render_motion_clips_gif_with_ambient(
+    doc: &SoulRigDocument,
+    clips: &[MotionClip],
+    width: u32,
+    height: u32,
+    fps: u16,
+    ambient: AmbientLightConfig,
+) -> Result<Vec<u8>, RigServiceError> {
+    if clips.is_empty() {
+        return Err(RigServiceError::InvalidRequest(
+            "至少需要一条 MotionClip 用于渲染 GIF".to_owned(),
+        ));
+    }
+    let fps_clamped = fps.clamp(5, 30);
+    let delay_ms = (1000u32 / fps_clamped as u32).max(20);
+    let dt = 1.0 / fps_clamped as f32;
+
+    let raster = CpuRasterizer::from_document(doc)?;
+    let mut params = doc.default_param_map();
+    let mut physics = PhysicsSolver::from_document(doc);
+    let mut behavior_cfg = doc.behavior.clone();
+    behavior_cfg.gaze_follow_enabled = false;
+    let seed = if clips.len() == 1 {
+        0x50A1_2026_0001
+    } else {
+        0x50A1_2026_0002
+    };
+    let mut behavior = BehaviorEngine::new(behavior_cfg, seed);
+    let mut player = MotionPlayer::new();
+    let bg = Some([244u8, 246, 252, 255]);
+
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    if clips.len() == 1 {
+        let clip = &clips[0];
+        let dur = if clip.duration_sec.is_finite() {
+            clip.duration_sec.clamp(0.4, 15.0)
+        } else {
+            2.5
+        };
+        let frame_count = ((dur * fps_clamped as f32).round() as usize).clamp(4, 240);
+        if clip.looping {
+            physics.set_wind(0.12, 0.0);
+        }
+        let fade_in = if clip.looping { 0.0 } else { 0.12 };
+        player.play(clip.clone(), fade_in);
+        player.update(doc, &mut params, 0.0);
+        physics.stabilize(doc, &mut params);
+        if clip.looping {
+            let warmup_frames = (fps_clamped as usize / 2).clamp(4, 16);
+            for _ in 0..warmup_frames {
+                step_motion_frame_for_gif(
+                    doc,
+                    &mut player,
+                    &mut behavior,
+                    &mut physics,
+                    &mut params,
+                    dt,
+                );
+            }
+        }
+        frames.reserve(frame_count);
+        for f_idx in 0..frame_count {
+            if f_idx > 0 {
+                step_motion_frame_for_gif(
+                    doc,
+                    &mut player,
+                    &mut behavior,
+                    &mut physics,
+                    &mut params,
+                    dt,
+                );
+            }
+            let evaluated =
+                RigRuntime::evaluate_with_params(doc, &params, physics.debug_chains(doc));
+            let rgba =
+                raster.render_rgba_with_ambient(doc, &evaluated, width, height, bg, ambient)?;
+            frames.push(rgba);
+        }
+    } else {
+        physics.stabilize(doc, &mut params);
+        let max_total_frames = 480usize;
+        for (ci, clip) in clips.iter().enumerate() {
+            if frames.len() >= max_total_frames {
+                break;
+            }
+            let fade_in = if ci == 0 { 0.10 } else { 0.22 };
+            player.play(clip.clone(), fade_in);
+            let dur = if clip.duration_sec.is_finite() {
+                clip.duration_sec.clamp(0.4, 12.0)
+            } else {
+                2.5
+            };
+            let clip_frames = ((dur * fps_clamped as f32).round() as usize)
+                .clamp(4, 180)
+                .min(max_total_frames - frames.len());
+            for _ in 0..clip_frames {
+                step_motion_frame_for_gif(
+                    doc,
+                    &mut player,
+                    &mut behavior,
+                    &mut physics,
+                    &mut params,
+                    dt,
+                );
+                let evaluated =
+                    RigRuntime::evaluate_with_params(doc, &params, physics.debug_chains(doc));
+                let rgba =
+                    raster.render_rgba_with_ambient(doc, &evaluated, width, height, bg, ambient)?;
+                frames.push(rgba);
+            }
+        }
+    }
+
+    studio_core::encode_rgba_gif(&frames, width, height, delay_ms)
+        .map_err(RigServiceError::Internal)
+}
+
 struct DecomposePluginSnapshot {
     host: RigPluginHost,
     preset_id: Option<String>,
     #[allow(dead_code)]
     decomposer_plugin_id: Option<String>,
-    default_mode: DecomposeMode,
+    plugin_dir: Option<PathBuf>,
+    is_v4_plugin: bool,
+    default_mode: RequestedDecomposeMode,
     default_max_dim: u32,
     has_explicit_max_dim: bool,
     min_align_ncc: f32,
@@ -3067,6 +3525,7 @@ struct DecomposePluginSnapshot {
     plate_prompt_overrides: HashMap<String, String>,
     python_executable: Option<String>,
     decomposer_script: Option<String>,
+    decomposer_script_v4: Option<String>,
     sam_checkpoint: Option<String>,
 }
 
@@ -3094,14 +3553,15 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn parse_decompose_mode_str(raw: &str) -> Result<DecomposeMode, RigServiceError> {
+fn parse_decompose_mode_str(raw: &str) -> Result<RequestedDecomposeMode, RigServiceError> {
     let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
     match norm.as_str() {
-        "industrial_v3" | "industrial" | "v3" => Ok(DecomposeMode::IndustrialV3),
-        "hybrid_cloud" | "hybrid" => Ok(DecomposeMode::HybridCloud),
-        "local_fast" | "local" => Ok(DecomposeMode::LocalFast),
+        "industrial_v4" | "soulrig_v4" | "v4" => Ok(RequestedDecomposeMode::IndustrialV4),
+        "industrial_v3" | "industrial" | "v3" => Ok(RequestedDecomposeMode::IndustrialV3),
+        "hybrid_cloud" | "hybrid" => Ok(RequestedDecomposeMode::HybridCloud),
+        "local_fast" | "local" => Ok(RequestedDecomposeMode::LocalFast),
         other => Err(RigServiceError::InvalidRequest(format!(
-            "不支持的拆层模式 '{other}'（允许 industrial_v3 / hybrid_cloud / local_fast）"
+            "不支持的拆层模式 '{other}'（允许 industrial_v4 / industrial_v3 / hybrid_cloud / local_fast）"
         ))),
     }
 }
@@ -3206,7 +3666,7 @@ fn validate_python_executable(candidate: &str) -> Result<PathBuf, String> {
         ));
     }
 
-    Ok(resolved)
+    Ok(canon)
 }
 
 fn validate_regular_tool_file(
@@ -3242,11 +3702,58 @@ fn validate_regular_tool_file(
             return Err(format!("{label} 文件 '{trimmed}' 扩展名必须为 .{ext_req}"));
         }
     }
-    Ok(p.to_path_buf())
+    Ok(canon)
+}
+
+fn discover_v4_decomposer_script(
+    plugin_snap: &DecomposePluginSnapshot,
+    env_v3_script: Option<&str>,
+) -> Option<String> {
+    const V4_SCRIPT_NAME: &str = "soulrig_v4_industrial_decomposer.py";
+    let mut probe_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(pdir) = plugin_snap.plugin_dir.as_ref() {
+        probe_dirs.push(pdir.clone());
+        probe_dirs.push(pdir.join("scripts"));
+        if let Some(parent) = pdir.parent() {
+            probe_dirs.push(parent.to_path_buf());
+        }
+    }
+    for loaded in plugin_snap.host.list() {
+        if loaded.manifest.enabled {
+            probe_dirs.push(loaded.plugin_dir.clone());
+            probe_dirs.push(loaded.plugin_dir.join("scripts"));
+            if let Some(v3_s) = loaded
+                .manifest
+                .config
+                .get("decomposer_script")
+                .and_then(|v| v.as_str())
+            {
+                if let Some(parent) = Path::new(v3_s).parent() {
+                    probe_dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    probe_dirs.push(plugin_snap.host.plugins_dir().to_path_buf());
+    if let Some(v3_raw) = env_v3_script.or(plugin_snap.decomposer_script.as_deref()) {
+        if let Some(parent) = Path::new(v3_raw).parent() {
+            probe_dirs.push(parent.to_path_buf());
+        }
+    }
+    for dir in probe_dirs {
+        let cand = dir.join(V4_SCRIPT_NAME);
+        if let Ok(meta) = fs::symlink_metadata(&cand) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 fn resolve_seethrough_toolchain(
     plugin_snap: &DecomposePluginSnapshot,
+    is_v4: bool,
 ) -> Result<SeeThroughToolchain, String> {
     let env_nonempty = |key: &str| {
         std::env::var(key)
@@ -3268,13 +3775,36 @@ fn resolve_seethrough_toolchain(
         })?
     };
 
-    let script_raw = env_nonempty("SEETHROUGH_DECOMPOSER_SCRIPT")
-        .or_else(|| plugin_snap.decomposer_script.clone())
-        .ok_or_else(|| {
-            "未配置 See-through 拆件脚本路径（请设置 SEETHROUGH_DECOMPOSER_SCRIPT 或在插件 config.decomposer_script 中指定）"
-                .to_owned()
-        })?;
-    let script = validate_regular_tool_file(&script_raw, "See-through 拆件脚本", Some("py"))?;
+    let script_raw = if is_v4 {
+        let env_v3 = env_nonempty("SEETHROUGH_DECOMPOSER_SCRIPT");
+        env_nonempty("SOULRIG_V4_DECOMPOSER_SCRIPT")
+            .or_else(|| plugin_snap.decomposer_script_v4.clone())
+            .or_else(|| {
+                if plugin_snap.is_v4_plugin {
+                    plugin_snap.decomposer_script.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| discover_v4_decomposer_script(plugin_snap, env_v3.as_deref()))
+            .ok_or_else(|| {
+                "未配置 SoulRig v4 拆件脚本路径（soulrig_v4_industrial_decomposer.py，请设置 SOULRIG_V4_DECOMPOSER_SCRIPT 或在插件 config.decomposer_script_v4 中指定）"
+                    .to_owned()
+            })?
+    } else {
+        env_nonempty("SEETHROUGH_DECOMPOSER_SCRIPT")
+            .or_else(|| plugin_snap.decomposer_script.clone())
+            .ok_or_else(|| {
+                "未配置 See-through 拆件脚本路径（请设置 SEETHROUGH_DECOMPOSER_SCRIPT 或在插件 config.decomposer_script 中指定）"
+                    .to_owned()
+            })?
+    };
+    let script_label = if is_v4 {
+        "SoulRig v4 工业拆件脚本"
+    } else {
+        "See-through 拆件脚本"
+    };
+    let script = validate_regular_tool_file(&script_raw, script_label, Some("py"))?;
 
     let ckpt_raw = env_nonempty("SEETHROUGH_CHECKPOINT")
         .or_else(|| plugin_snap.sam_checkpoint.clone())
@@ -3417,7 +3947,10 @@ fn run_seethrough_industrial_decomposer(
     Ok(stdout_s.into_owned())
 }
 
-fn parse_industrial_manifest_aux_reports(out_layers_dir: &Path) -> Vec<AuxiliaryAlignReportDto> {
+fn parse_industrial_manifest_aux_reports(
+    out_layers_dir: &Path,
+    source_tag: &str,
+) -> Vec<AuxiliaryAlignReportDto> {
     let raw = match fs::read(out_layers_dir.join("layers_manifest.json")) {
         Ok(b) => b,
         Err(_) => return Vec::new(),
@@ -3446,7 +3979,7 @@ fn parse_industrial_manifest_aux_reports(out_layers_dir: &Path) -> Vec<Auxiliary
     vec![
         AuxiliaryAlignReportDto {
             slot: "hair_back_complete".to_owned(),
-            source: "industrial_v3_aligned".to_owned(),
+            source: source_tag.to_owned(),
             dx: f32_at(back_obj, "tx", 0.0),
             dy: f32_at(back_obj, "ty", 0.0),
             scale: f32_at(back_obj, "sx", 1.0),
@@ -3455,7 +3988,7 @@ fn parse_industrial_manifest_aux_reports(out_layers_dir: &Path) -> Vec<Auxiliary
         },
         AuxiliaryAlignReportDto {
             slot: "head_clean_base".to_owned(),
-            source: "industrial_v3_aligned".to_owned(),
+            source: source_tag.to_owned(),
             dx: 0.0,
             dy: 0.0,
             scale: 1.0,
@@ -3464,7 +3997,7 @@ fn parse_industrial_manifest_aux_reports(out_layers_dir: &Path) -> Vec<Auxiliary
         },
         AuxiliaryAlignReportDto {
             slot: "torso_armless_clean".to_owned(),
-            source: "industrial_v3_aligned".to_owned(),
+            source: source_tag.to_owned(),
             dx: 0.0,
             dy: 0.0,
             scale: 1.0,
@@ -3473,7 +4006,7 @@ fn parse_industrial_manifest_aux_reports(out_layers_dir: &Path) -> Vec<Auxiliary
         },
         AuxiliaryAlignReportDto {
             slot: "sclera_openmouth".to_owned(),
-            source: "industrial_v3_aligned".to_owned(),
+            source: source_tag.to_owned(),
             dx: 0.0,
             dy: 0.0,
             scale: 1.0,
@@ -3482,7 +4015,7 @@ fn parse_industrial_manifest_aux_reports(out_layers_dir: &Path) -> Vec<Auxiliary
         },
         AuxiliaryAlignReportDto {
             slot: "front_side_hair".to_owned(),
-            source: "industrial_v3_aligned".to_owned(),
+            source: source_tag.to_owned(),
             dx: f32_at(front_obj, "tx", 0.0),
             dy: f32_at(front_obj, "ty", 0.0),
             scale: f32_at(front_obj, "sx", 1.0),
@@ -3920,22 +4453,42 @@ pub(crate) async fn decompose_image_inner(
         )
         .map_err(|err| map_rig_error(err, id))?;
 
-    let mut mode = requested_mode.unwrap_or(plugin_snap.default_mode);
+    let mut req_mode = requested_mode.unwrap_or(plugin_snap.default_mode);
     let target_max_dim = match req.target_max_dim {
         Some(dim) => dim,
         None if plugin_snap.has_explicit_max_dim => plugin_snap.default_max_dim,
-        None if mode == DecomposeMode::IndustrialV3 => 1536,
+        None if matches!(
+            req_mode,
+            RequestedDecomposeMode::IndustrialV4 | RequestedDecomposeMode::IndustrialV3
+        ) =>
+        {
+            1536
+        }
         None => plugin_snap.default_max_dim,
     };
 
     let mut warnings: Vec<String> = Vec::new();
 
-    // 3B. SoulRig v3 工业 31 层管线（5 路遮挡完整底板 + 本机 See-through HQ-SAM 拆件 + 无损 PSD + AutoRig v3）
-    //     任一前置依赖（SAM 权重 / Python / 云端编辑渠道）缺失或执行失败时，记录清晰诊断并无缝降级为 hybrid_cloud！
-    if mode == DecomposeMode::IndustrialV3 {
+    // 3B. SoulRig 工业拆层管线（支持 v4 60-80 层 + 球形关节 + 6 套独立手势，与 v3 31 层并存）
+    //     任一前置依赖（脚本 / SAM 权重 / Python / 云端编辑渠道）缺失或执行失败时，记录清晰诊断并无缝降级为 hybrid_cloud！
+    if matches!(
+        req_mode,
+        RequestedDecomposeMode::IndustrialV4 | RequestedDecomposeMode::IndustrialV3
+    ) {
+        let is_v4 = req_mode == RequestedDecomposeMode::IndustrialV4;
+        let industrial_mode_slug = if is_v4 {
+            "industrial_v4"
+        } else {
+            "industrial_v3"
+        };
+        let industrial_source_tag = if is_v4 {
+            "industrial_v4_aligned"
+        } else {
+            "industrial_v3_aligned"
+        };
         let mut fallback_reason: Option<String> = None;
 
-        let toolchain_opt = match resolve_seethrough_toolchain(&plugin_snap) {
+        let toolchain_opt = match resolve_seethrough_toolchain(&plugin_snap, is_v4) {
             Ok(tc) => Some(tc),
             Err(reason) => {
                 fallback_reason = Some(reason);
@@ -3969,7 +4522,7 @@ pub(crate) async fn decompose_image_inner(
         };
 
         if let (Some(toolchain), Some(target)) = (toolchain_opt, target_opt) {
-            // Stage 1 (Industrial v3)：准备标准化白底主图 00_master.png（短持 heavy_slots，跨网络前立即释放）
+            // Stage 1 (Industrial)：准备标准化白底主图 00_master.png（短持 heavy_slots，跨网络前立即释放）
             let permit_ind_s1 = rig
                 .try_acquire_heavy_slot()
                 .map_err(|err| map_rig_error(err, id))?;
@@ -3996,7 +4549,7 @@ pub(crate) async fn decompose_image_inner(
                     "工业主图 PNG 体积超过单张参考图 16 MiB 限制".to_owned(),
                 );
             } else {
-                // Stage 2 (Industrial v3)：限流并发（最多 3 路并行）生成 5 张遮挡完整底板（支持插件 prompt 覆盖）
+                // Stage 2 (Industrial)：限流并发（最多 3 路并行）生成 5 张遮挡完整底板（支持插件 prompt 覆盖）
                 let plate_specs = build_industrial_v3_plate_prompts();
                 let source_arc = Arc::new(master_png.clone());
                 let plate_sem = Arc::new(Semaphore::new(INDUSTRIAL_V3_MAX_CONCURRENT_PLATES));
@@ -4048,8 +4601,8 @@ pub(crate) async fn decompose_image_inner(
                         plate_failures.join("；")
                     ));
                 } else {
-                    // Stage 3 (Industrial v3)：落盘隔离工作目录 -> 无 shell 直接 spawn See-through Python ->
-                    // pack_industrial_layers_dir_to_psd -> AutoRig v3 (industrial_dual_mouth: true) -> 持久化
+                    // Stage 3 (Industrial)：落盘隔离工作目录 -> 无 shell 直接 spawn 拆层 Python ->
+                    // pack_industrial_layers_dir_to_psd -> AutoRig v4 (industrial_dual_mouth: true) -> 持久化
                     let permit_ind_s3 = rig
                         .try_acquire_heavy_slot()
                         .map_err(|err| map_rig_error(err, id))?;
@@ -4093,11 +4646,13 @@ pub(crate) async fn decompose_image_inner(
                                 &out_layers_dir,
                             )?;
 
-                            let aux_reports =
-                                parse_industrial_manifest_aux_reports(&out_layers_dir);
+                            let aux_reports = parse_industrial_manifest_aux_reports(
+                                &out_layers_dir,
+                                industrial_source_tag,
+                            );
                             let (psd_doc, psd_bytes) =
                                 pack_industrial_layers_dir_to_psd(&out_layers_dir)
-                                    .map_err(|e| format!("工业 31 层打包标准 PSD 失败：{e}"))?;
+                                    .map_err(|e| format!("工业拆层打包标准 PSD 失败：{e}"))?;
 
                             let auto_opts = AutoRigOptions {
                                 project_name: project_name_ind,
@@ -4113,10 +4668,10 @@ pub(crate) async fn decompose_image_inner(
                                 &auto_opts,
                                 Some(&host_ind),
                             )
-                            .map_err(|e| format!("SoulRig v3 工业自动绑定失败：{e}"))?;
+                            .map_err(|e| format!("SoulRig 工业自动绑定失败：{e}"))?;
 
                             let report_dto = DecomposeReportDto {
-                                mode: "industrial_v3".to_owned(),
+                                mode: industrial_mode_slug.to_owned(),
                                 width: psd_doc.width.max(master_w),
                                 height: psd_doc.height.max(master_h),
                                 had_transparent_bg: orig_had_transparent_bg,
@@ -4136,7 +4691,7 @@ pub(crate) async fn decompose_image_inner(
                                     &psd_bytes,
                                     &report_dto,
                                 )
-                                .map_err(|e| format!("持久化工业 31 层绑定工程失败：{e}"))?;
+                                .map_err(|e| format!("持久化工业拆层绑定工程失败：{e}"))?;
 
                             Ok(DecomposeImageResponse {
                                 project: build_project_detail(&rig_doc),
@@ -4150,7 +4705,7 @@ pub(crate) async fn decompose_image_inner(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             id,
                             ApiErrorCode::InternalError,
-                            "工业 31 层拆件工作线程异常",
+                            "工业拆件工作线程异常",
                             false,
                         )
                     })?;
@@ -4168,11 +4723,24 @@ pub(crate) async fn decompose_image_inner(
         // 优雅降级为 hybrid_cloud，并附带清晰诊断 warning
         let reason_txt = fallback_reason
             .unwrap_or_else(|| "本地 See-through 工业拆件环境未就绪".to_owned());
-        warnings.push(format!(
-            "工业 31 层 v3 引擎已优雅降级为端云精拆（hybrid_cloud）：{reason_txt}"
-        ));
-        mode = DecomposeMode::HybridCloud;
+        if is_v4 {
+            warnings.push(format!(
+                "工业 60-80 层 v4 引擎已优雅降级为端云精拆（hybrid_cloud）：{reason_txt}"
+            ));
+        } else {
+            warnings.push(format!(
+                "工业 31 层 v3 引擎已优雅降级为端云精拆（hybrid_cloud）：{reason_txt}"
+            ));
+        }
+        req_mode = RequestedDecomposeMode::HybridCloud;
     }
+
+    let mode = match req_mode {
+        RequestedDecomposeMode::LocalFast => DecomposeMode::LocalFast,
+        RequestedDecomposeMode::HybridCloud
+        | RequestedDecomposeMode::IndustrialV3
+        | RequestedDecomposeMode::IndustrialV4 => DecomposeMode::HybridCloud,
+    };
 
     // 4. Stage 1：仅在重 CPU 标准化预处理期间持有 heavy_slots，返回后立即释放，避免跨 Stage 2 75s 网络 I/O 占锁
     let permit_stage1 = rig
@@ -6308,9 +6876,12 @@ mod tests {
             .unwrap();
 
         let listed = rig.list_motions();
-        assert_eq!(listed.motions.len(), 10);
+        assert_eq!(listed.motions.len(), 13);
         assert!(listed.motions.iter().any(|m| m.id == "wave_hello"));
         assert!(listed.motions.iter().any(|m| m.id == "butterfly_twirl"));
+        assert!(listed.motions.iter().any(|m| m.id == "heart_hands"));
+        assert!(listed.motions.iter().any(|m| m.id == "point_explain"));
+        assert!(listed.motions.iter().any(|m| m.id == "gentle_stretch"));
 
         // 1. 模拟 yanqing-sanctuary 同时传入 motion 与 motionId（不能触发 duplicate field 错误）
         let parsed: RenderMotionGifRequest = serde_json::from_value(serde_json::json!({
@@ -6756,7 +7327,7 @@ print("MOCK_INDUSTRIAL_V3_OK")
         let doc = rig.load_document(&outcome.project.id).unwrap();
         assert_eq!(
             doc.metadata.get("generator").and_then(|v| v.as_str()),
-            Some("studio-rig.autorig.v3")
+            Some("studio-rig.autorig.v4")
         );
         assert!(
             doc.deformers.iter().any(|d| d.id == "def_neck_follow"),
@@ -6847,6 +7418,311 @@ print("MOCK_INDUSTRIAL_V3_OK")
             "non-project dir must not be deleted"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn render_frame_and_motion_gif_support_v4_motions_and_ambient_presets() {
+        let dir = std::env::temp_dir().join(format!("soulrig_v4_ambient_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&dir);
+        let core = Arc::new(StudioCore::open_at(&dir).unwrap());
+        let rig = Arc::new(RigService::open_at(&dir).unwrap());
+        let demo = rig
+            .create_demo(CreateDemoRequest {
+                name: Some("SoulRig v4 环境光与动作测试".to_owned()),
+                preset_id: None,
+            })
+            .unwrap();
+
+        // 1. render-frame 支持全部 4 档环境光预设并产出合法 PNG
+        for preset in ["natural", "moonlight", "cyan_morning", "obsidian_cool"] {
+            let png = rig
+                .render_frame_png_bytes(
+                    &demo.id,
+                    &RenderFrameRequest {
+                        width: Some(128),
+                        height: Some(160),
+                        transparent: Some(true),
+                        ambient_preset: Some(preset.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("render-frame with ambientPreset={preset} failed: {e}"));
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+
+        let bad_frame = rig.render_frame_png_bytes(
+            &demo.id,
+            &RenderFrameRequest {
+                ambient_preset: Some("neon_invalid".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(bad_frame, Err(RigServiceError::InvalidRequest(_))));
+
+        // 2. render-motion-gif 支持新增 v4 动作 heart_hands / point_explain / gentle_stretch + ambientPreset + 24fps 高清规格
+        let (resp, gif_bytes) = render_motion_gif_inner(
+            rig.clone(),
+            core.clone(),
+            demo.id.clone(),
+            RenderMotionGifRequest {
+                motion_id: Some("heart_hands".to_owned()),
+                width: Some(192),
+                height: Some(256),
+                fps: Some(24),
+                ambient_preset: Some("moonlight".to_owned()),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("v4 heart_hands moonlight gif must succeed");
+        assert!(gif_bytes.starts_with(b"GIF89a"));
+        assert_eq!(resp.motion_ids, vec!["heart_hands".to_owned()]);
+        assert_eq!(resp.fps, 24);
+        assert!(resp.gif_base64.is_some());
+
+        let (reel_resp, reel_bytes) = render_motion_gif_inner(
+            rig.clone(),
+            core.clone(),
+            demo.id.clone(),
+            RenderMotionGifRequest {
+                motion_ids: Some(vec!["point_explain".into(), "gentle_stretch".into()]),
+                width: Some(128),
+                height: Some(160),
+                fps: Some(12),
+                ambient_preset: Some("cyan_morning".to_owned()),
+                include_base64: Some(false),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("v4 reel with ambientPreset must succeed");
+        assert!(reel_bytes.starts_with(b"GIF89a"));
+        assert_eq!(
+            reel_resp.motion_ids,
+            vec!["point_explain".to_owned(), "gentle_stretch".to_owned()]
+        );
+
+        drop(rig);
+        drop(core);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn industrial_v4_auto_discovers_v4_script_and_degrades_gracefully() {
+        let dir = std::env::temp_dir().join(format!("soulrig_v4_ind_{}", Uuid::new_v4()));
+        let plugin_dir = dir
+            .join("rigs")
+            .join("plugins")
+            .join("soulrig-industrial-v4");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let missing_ckpt = dir.join("missing_v4_ckpt.pt");
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "soulrig-industrial-v4",
+                "name": "SoulRig v4 工业 60-80 层拆件引擎",
+                "version": "4.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": {
+                    "industrial_engine": "soulrig_v4",
+                    "default_max_dim": 1536,
+                    "sam_checkpoint": missing_ckpt.to_string_lossy()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let rig = Arc::new(RigService::open_at(&dir).unwrap());
+        assert!(
+            rig.list_plugins()
+                .unwrap()
+                .plugins
+                .iter()
+                .any(|p| p.id == "soulrig-industrial-v4"),
+            "soulrig-industrial-v4 must pass studio-rig manifest validation and load cleanly"
+        );
+        let (demo_doc, _, _) = studio_rig::create_demo_rig("v4工业降级测试", None).unwrap();
+        let evaluated = RigRuntime::evaluate_with_params(
+            &demo_doc,
+            &demo_doc.default_param_map(),
+            Vec::new(),
+        );
+        let sample_png = render_frame_png(&demo_doc, &evaluated, 128, 128, None).unwrap();
+        let sample_b64 = crate::midi_routes::base64_encode(&sample_png);
+
+        // 1. 缺少 v4 脚本时优雅降级为 hybrid_cloud 并带 v4 诊断
+        let degraded = decompose_image_inner(
+            rig.clone(),
+            core.clone(),
+            DecomposeImageRequest {
+                name: Some("v4降级角色".to_owned()),
+                image_base64: Some(sample_b64.clone()),
+                mode: Some("industrial_v4".to_owned()),
+                target_max_dim: Some(512),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("missing v4 script must degrade gracefully");
+        assert_eq!(degraded.decompose_report.mode, "hybrid_cloud");
+        assert!(
+            degraded
+                .decompose_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("工业 60-80 层 v4") && w.contains("降级")),
+            "warnings: {:?}",
+            degraded.decompose_report.warnings
+        );
+
+        // 2. 在插件目录放置 soulrig_v4_industrial_decomposer.py，自动探测并端到端产出 industrial_v4
+        let Ok(python_exe) = std::env::var("SEETHROUGH_PYTHON")
+            .ok()
+            .and_then(|p| validate_python_executable(&p).ok())
+            .or_else(|| validate_python_executable("python").ok())
+            .or_else(|| validate_python_executable("python3").ok())
+            .ok_or(())
+        else {
+            drop(rig);
+            drop(core);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+
+        let fake_ckpt = dir.join("fake_v4_ckpt.pt");
+        fs::write(&fake_ckpt, b"ckpt").unwrap();
+        let auto_v4_script = plugin_dir.join("soulrig_v4_industrial_decomposer.py");
+        fs::write(
+            &auto_v4_script,
+            r#"import argparse, json, os, shutil
+ap = argparse.ArgumentParser()
+ap.add_argument("--plates-dir", required=True)
+ap.add_argument("--out-dir", required=True)
+ap.add_argument("--ckpt", required=True)
+args = ap.parse_args()
+layers_dir = os.path.join(args.out_dir, "layers")
+os.makedirs(layers_dir, exist_ok=True)
+master = os.path.join(args.plates_dir, "00_master.png")
+names = ["Hair_Back", "Body", "Neck", "Face", "Hand_L_Gesture_0", "Hand_L_Gesture_2", "Hair_Front"]
+entries = []
+for i, n in enumerate(names, start=1):
+    fn = f"{i:02d}_{n}.png"
+    shutil.copy2(master, os.path.join(layers_dir, fn))
+    entries.append({"index": i, "name": n, "file": fn, "left": 0, "top": 0, "width": 128, "height": 128, "clipping": False})
+with open(os.path.join(args.out_dir, "layers_manifest.json"), "w", encoding="utf-8") as f:
+    json.dump({"schema": "soulrig.industrial_layers.v4", "width": 128, "height": 128, "layers": entries}, f)
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "soulrig-industrial-v4",
+                "name": "SoulRig v4 工业 60-80 层拆件引擎",
+                "version": "4.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": {
+                    "industrial_engine": "soulrig_v4",
+                    "python_executable": python_exe.to_string_lossy(),
+                    "sam_checkpoint": fake_ckpt.to_string_lossy()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let reload = rig.reload_plugins().unwrap();
+        assert!(
+            reload.report.errors.is_empty(),
+            "reload errors: {:?}",
+            reload.report.errors
+        );
+
+        let reply_b64 = sample_b64.clone();
+        let mock_app = Router::new().route(
+            "/v1/images/edits",
+            post(move |_body: axum::body::Bytes| {
+                let b64 = reply_b64.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "data": [{ "b64_json": b64 }] })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let mock_cred = format!("{}{}", "sk-ind-v4-", "mock-key-88888");
+        core.upsert_profile(
+            "hot-swap-v4",
+            studio_api::ProfileUpsertRequest {
+                label: "HotSwap v4".into(),
+                provider: "openai-compat".into(),
+                base_url: format!("http://{addr}/v1"),
+                model: "gpt-image-2.6-sunburst".into(),
+                text_model: None,
+                models: serde_json::from_value(serde_json::json!({
+                    "gpt-image-2.6-sunburst": {
+                        "sizes": ["1024x1024"],
+                        "sizeTable": {},
+                        "supportsCustomSize": true,
+                        "qualities": [],
+                        "outputFormats": ["png"],
+                        "gifSupport": false,
+                        "editSupport": true,
+                        "extraBody": null
+                    }
+                }))
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        core.store_provider_credential("hot-swap-v4", &mock_cred).unwrap();
+
+        let v4_ok = decompose_image_inner(
+            rig.clone(),
+            core.clone(),
+            DecomposeImageRequest {
+                name: Some("工业v4实测角色".to_owned()),
+                image_base64: Some(sample_b64),
+                mode: Some("industrial_v4".to_owned()),
+                profile_id: Some("hot-swap-v4".to_owned()),
+                model: Some("gpt-image-2.6-sunburst".to_owned()),
+                target_max_dim: Some(512),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("industrial_v4 auto-discovery e2e must succeed");
+        assert_eq!(
+            v4_ok.decompose_report.mode,
+            "industrial_v4",
+            "unexpected fallback warnings: {:?}",
+            v4_ok.decompose_report.warnings
+        );
+        assert_eq!(v4_ok.decompose_report.layer_count, 7);
+
+        mock_server.abort();
+        drop(rig);
+        drop(core);
         let _ = fs::remove_dir_all(&dir);
     }
 }

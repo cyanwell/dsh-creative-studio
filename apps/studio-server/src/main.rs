@@ -847,7 +847,7 @@ struct DiscoverModelsRequest {
 }
 
 async fn discover_models(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<DiscoverModelsRequest>,
 ) -> Result<Json<SuccessEnvelope<serde_json::Value>>, HttpApiError> {

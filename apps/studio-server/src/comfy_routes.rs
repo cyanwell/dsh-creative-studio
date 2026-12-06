@@ -249,6 +249,7 @@ pub fn state_from_core(core: Arc<StudioCore>) -> ComfyRouteState {
 }
 
 /// Standalone authenticated subrouter for the locally configured ComfyUI service.
+#[allow(dead_code)]
 pub fn router(core: Arc<StudioCore>) -> Router {
     router_with_state(state_from_core(core))
 }

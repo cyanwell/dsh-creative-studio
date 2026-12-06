@@ -103,6 +103,7 @@ impl VideoRouteState {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub enum VideoRouteInitError {
     Io(io::Error),
     Json(serde_json::Error),
@@ -391,6 +392,7 @@ pub fn state_from_core(core: Arc<StudioCore>) -> Result<VideoRouteState, VideoRo
 }
 
 /// Video API routes. The returned router has its own state and Core bearer middleware.
+#[allow(dead_code)]
 pub fn router(core: Arc<StudioCore>) -> Result<Router, VideoRouteInitError> {
     Ok(router_with_state(state_from_core(core)?))
 }

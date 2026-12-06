@@ -28,15 +28,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use studio_rig::behavior::BehaviorEngine;
 use studio_rig::container::read_soulrig_bytes;
+use studio_rig::dynamics::GestureCrossfader;
 use studio_rig::eval::{EvaluatedFrame, RigRuntime};
 use studio_rig::gl_renderer::{DebugOverlayOptions, GlViewport, SoulRigGlRenderer};
+use studio_rig::ik::IkChainDef;
 use studio_rig::ir::{
-    PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z, PARAM_BODY_ANGLE_X, PARAM_BODY_ANGLE_Y,
-    PARAM_BODY_ANGLE_Z, PARAM_BREATH, PARAM_BROW_L_Y, PARAM_BROW_R_Y, PARAM_EYE_BALL_X,
-    PARAM_EYE_BALL_Y, PARAM_EYE_L_OPEN, PARAM_EYE_R_OPEN, PARAM_MOUTH_FORM, PARAM_MOUTH_OPEN_Y,
-    Point2, SemanticPart, SoulRigDocument,
+    AmbientLightConfig, BodySide, DeformerKind, PARAM_ANGLE_X, PARAM_ANGLE_Y,
+    PARAM_ANGLE_Z, PARAM_ARM_L_ELBOW, PARAM_ARM_L_IK_WEIGHT, PARAM_ARM_L_IK_X, PARAM_ARM_L_IK_Y,
+    PARAM_ARM_L_SHOULDER, PARAM_ARM_L_WRIST, PARAM_ARM_R_ELBOW, PARAM_ARM_R_IK_WEIGHT,
+    PARAM_ARM_R_IK_X, PARAM_ARM_R_IK_Y, PARAM_ARM_R_SHOULDER, PARAM_ARM_R_WRIST,
+    PARAM_BODY_ANGLE_X, PARAM_BODY_ANGLE_Y, PARAM_BODY_ANGLE_Z, PARAM_BREATH, PARAM_BROW_L_Y,
+    PARAM_BROW_R_Y, PARAM_EYE_BALL_X, PARAM_EYE_BALL_Y, PARAM_EYE_L_OPEN, PARAM_EYE_R_OPEN,
+    PARAM_HAND_L_GESTURE, PARAM_HAND_R_GESTURE, PARAM_MOUTH_FORM, PARAM_MOUTH_OPEN_Y, Point2,
+    SemanticPart, SoulRigDocument,
 };
-use studio_rig::motion::{MotionPlayer, builtin_motion_clips};
+use studio_rig::motion::{ChannelMask, MotionBlendMode, MotionClip, MotionPlayer, builtin_motion_clips};
 use studio_rig::physics::PhysicsSolver;
 use studio_rig::plugins::RigPluginKind;
 use studio_rig::raster::CpuRasterizer;
@@ -332,19 +338,62 @@ const ALL_SEMANTIC_PARTS: [SemanticPart; 40] = [
 fn semantic_part_label(part: SemanticPart) -> &'static str {
     match part {
         SemanticPart::HairBack => "后发",
+        SemanticPart::HairBackLeft => "左后发",
+        SemanticPart::HairBackCenter => "中后发",
+        SemanticPart::HairBackRight => "右后发",
         SemanticPart::HairSide => "侧发",
         SemanticPart::HairSideLeft => "左侧发",
         SemanticPart::HairSideRight => "右侧发",
+        SemanticPart::HairSideInner => "内侧发",
+        SemanticPart::HairSideInnerLeft => "左内侧发",
+        SemanticPart::HairSideInnerRight => "右内侧发",
+        SemanticPart::HairSideOuter => "外侧发",
+        SemanticPart::HairSideOuterLeft => "左外侧发",
+        SemanticPart::HairSideOuterRight => "右外侧发",
         SemanticPart::HairFront => "刘海/前发",
+        SemanticPart::HairFrontCenter => "中刘海",
+        SemanticPart::HairFrontLeft => "左刘海",
+        SemanticPart::HairFrontRight => "右刘海",
+        SemanticPart::Ahoge => "呆毛",
+        SemanticPart::HairShadow => "刘海阴影",
         SemanticPart::Accessory => "头饰/发饰",
+        SemanticPart::AccessoryChain => "配饰链条",
         SemanticPart::Body => "身体",
+        SemanticPart::ShoulderCap => "肩球盖",
+        SemanticPart::ShoulderCapLeft => "左肩球盖",
+        SemanticPart::ShoulderCapRight => "右肩球盖",
         SemanticPart::Neck => "脖颈",
+        SemanticPart::NeckShadow => "脖颈阴影",
         SemanticPart::ArmUpper => "上臂",
         SemanticPart::ArmUpperLeft => "左上臂",
         SemanticPart::ArmUpperRight => "右上臂",
         SemanticPart::ArmForearm => "前臂/手",
         SemanticPart::ArmForearmLeft => "左前臂/手",
         SemanticPart::ArmForearmRight => "右前臂/手",
+        SemanticPart::SleeveCuff => "袖口",
+        SemanticPart::SleeveCuffLeft => "左袖口",
+        SemanticPart::SleeveCuffRight => "右袖口",
+        SemanticPart::ArmWrist => "手腕",
+        SemanticPart::ArmWristLeft => "左手腕",
+        SemanticPart::ArmWristRight => "右手腕",
+        SemanticPart::Hand => "手掌",
+        SemanticPart::HandLeft => "左手掌",
+        SemanticPart::HandRight => "右手掌",
+        SemanticPart::HandGestureSlot { side, slot_index } => match (side, slot_index) {
+            (BodySide::Left, 0) => "左手·自然",
+            (BodySide::Left, 1) => "左手·挥手",
+            (BodySide::Left, 2) => "左手·比心",
+            (BodySide::Left, 3) => "左手·握拳",
+            (BodySide::Left, 4) => "左手·指点",
+            (BodySide::Left, 5) => "左手·托腮",
+            (BodySide::Right, 0) => "右手·自然",
+            (BodySide::Right, 1) => "右手·挥手",
+            (BodySide::Right, 2) => "右手·比心",
+            (BodySide::Right, 3) => "右手·握拳",
+            (BodySide::Right, 4) => "右手·指点",
+            (BodySide::Right, 5) => "右手·托腮",
+            _ => "手势切换槽",
+        },
         SemanticPart::Skirt => "裙摆/衣摆",
         SemanticPart::Ear => "耳朵",
         SemanticPart::EarLeft => "左耳",
@@ -356,19 +405,41 @@ fn semantic_part_label(part: SemanticPart) -> &'static str {
         SemanticPart::EyeWhite => "眼白",
         SemanticPart::EyeWhiteLeft => "左眼白",
         SemanticPart::EyeWhiteRight => "右眼白",
+        SemanticPart::EyeScleraShadow => "巩膜阴影",
+        SemanticPart::EyeScleraShadowLeft => "左巩膜阴影",
+        SemanticPart::EyeScleraShadowRight => "右巩膜阴影",
         SemanticPart::EyeIris => "瞳孔/虹膜",
         SemanticPart::EyeIrisLeft => "左瞳孔",
         SemanticPart::EyeIrisRight => "右瞳孔",
+        SemanticPart::EyePupil => "瞳心",
+        SemanticPart::EyePupilLeft => "左瞳心",
+        SemanticPart::EyePupilRight => "右瞳心",
         SemanticPart::EyeHighlight => "眼高光",
         SemanticPart::EyeHighlightLeft => "左眼高光",
         SemanticPart::EyeHighlightRight => "右眼高光",
         SemanticPart::EyeLash => "睫毛/眼线",
         SemanticPart::EyeLashLeft => "左睫毛",
         SemanticPart::EyeLashRight => "右睫毛",
+        SemanticPart::EyeLashLower => "下睫毛",
+        SemanticPart::EyeLashLowerLeft => "左下睫毛",
+        SemanticPart::EyeLashLowerRight => "右下睫毛",
+        SemanticPart::EyelidSkinUpper => "上眼睑",
+        SemanticPart::EyelidSkinUpperLeft => "左上眼睑",
+        SemanticPart::EyelidSkinUpperRight => "右上眼睑",
+        SemanticPart::EyelidSkinLower => "下眼睑",
+        SemanticPart::EyelidSkinLowerLeft => "左下眼睑",
+        SemanticPart::EyelidSkinLowerRight => "右下眼睑",
+        SemanticPart::EyelidCrease => "双眼皮褶",
+        SemanticPart::EyelidCreaseLeft => "左双眼皮褶",
+        SemanticPart::EyelidCreaseRight => "右双眼皮褶",
         SemanticPart::Nose => "鼻子",
         SemanticPart::Blush => "腮红",
         SemanticPart::MouthInterior => "口腔",
+        SemanticPart::MouthUpperSkin => "上唇皮肤",
+        SemanticPart::MouthLowerSkin => "下唇皮肤",
         SemanticPart::Teeth => "牙齿",
+        SemanticPart::TeethUpper => "上排牙",
+        SemanticPart::TeethLower => "下排牙",
         SemanticPart::Tongue => "舌头",
         SemanticPart::MouthLip => "嘴唇",
         SemanticPart::Unknown => "未分类",
@@ -376,6 +447,14 @@ fn semantic_part_label(part: SemanticPart) -> &'static str {
 }
 
 fn semantic_part_slug(part: SemanticPart) -> String {
+    if let SemanticPart::HandGestureSlot { side, slot_index } = part {
+        let s = match side {
+            BodySide::Left => "left",
+            BodySide::Right => "right",
+            BodySide::Center => "center",
+        };
+        return format!("hand_gesture_slot_{s}_{slot_index}");
+    }
     serde_json::to_value(part)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -384,64 +463,168 @@ fn semantic_part_slug(part: SemanticPart) -> String {
 
 fn semantic_part_side_code(part: SemanticPart) -> &'static str {
     match part {
-        SemanticPart::HairSideLeft
+        SemanticPart::HairBackLeft
+        | SemanticPart::HairSideLeft
+        | SemanticPart::HairSideInnerLeft
+        | SemanticPart::HairSideOuterLeft
+        | SemanticPart::HairFrontLeft
+        | SemanticPart::ShoulderCapLeft
+        | SemanticPart::ArmUpperLeft
+        | SemanticPart::ArmForearmLeft
+        | SemanticPart::SleeveCuffLeft
+        | SemanticPart::ArmWristLeft
+        | SemanticPart::HandLeft
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Left,
+            ..
+        }
         | SemanticPart::EarLeft
         | SemanticPart::EyebrowLeft
         | SemanticPart::EyeWhiteLeft
+        | SemanticPart::EyeScleraShadowLeft
         | SemanticPart::EyeIrisLeft
+        | SemanticPart::EyePupilLeft
         | SemanticPart::EyeHighlightLeft
         | SemanticPart::EyeLashLeft
-        | SemanticPart::ArmUpperLeft
-        | SemanticPart::ArmForearmLeft => "L",
-        SemanticPart::HairSideRight
+        | SemanticPart::EyeLashLowerLeft
+        | SemanticPart::EyelidSkinUpperLeft
+        | SemanticPart::EyelidSkinLowerLeft
+        | SemanticPart::EyelidCreaseLeft => "L",
+        SemanticPart::HairBackRight
+        | SemanticPart::HairSideRight
+        | SemanticPart::HairSideInnerRight
+        | SemanticPart::HairSideOuterRight
+        | SemanticPart::HairFrontRight
+        | SemanticPart::ShoulderCapRight
+        | SemanticPart::ArmUpperRight
+        | SemanticPart::ArmForearmRight
+        | SemanticPart::SleeveCuffRight
+        | SemanticPart::ArmWristRight
+        | SemanticPart::HandRight
+        | SemanticPart::HandGestureSlot {
+            side: BodySide::Right,
+            ..
+        }
         | SemanticPart::EarRight
         | SemanticPart::EyebrowRight
         | SemanticPart::EyeWhiteRight
+        | SemanticPart::EyeScleraShadowRight
         | SemanticPart::EyeIrisRight
+        | SemanticPart::EyePupilRight
         | SemanticPart::EyeHighlightRight
         | SemanticPart::EyeLashRight
-        | SemanticPart::ArmUpperRight
-        | SemanticPart::ArmForearmRight => "R",
+        | SemanticPart::EyeLashLowerRight
+        | SemanticPart::EyelidSkinUpperRight
+        | SemanticPart::EyelidSkinLowerRight
+        | SemanticPart::EyelidCreaseRight => "R",
         _ => "C",
     }
 }
 
 fn semantic_part_with_side(part: SemanticPart, side: &str) -> SemanticPart {
+    if let SemanticPart::HandGestureSlot { slot_index, .. } = part {
+        let body_side = match side {
+            "L" | "left" => BodySide::Left,
+            "R" | "right" => BodySide::Right,
+            _ => BodySide::Center,
+        };
+        return SemanticPart::HandGestureSlot {
+            side: body_side,
+            slot_index,
+        };
+    }
     let base = match part {
+        SemanticPart::HairBackLeft | SemanticPart::HairBackRight | SemanticPart::HairBackCenter => {
+            SemanticPart::HairBack
+        }
         SemanticPart::HairSideLeft | SemanticPart::HairSideRight => SemanticPart::HairSide,
+        SemanticPart::HairSideInnerLeft | SemanticPart::HairSideInnerRight => {
+            SemanticPart::HairSideInner
+        }
+        SemanticPart::HairSideOuterLeft | SemanticPart::HairSideOuterRight => {
+            SemanticPart::HairSideOuter
+        }
+        SemanticPart::ShoulderCapLeft | SemanticPart::ShoulderCapRight => {
+            SemanticPart::ShoulderCap
+        }
+        SemanticPart::SleeveCuffLeft | SemanticPart::SleeveCuffRight => SemanticPart::SleeveCuff,
+        SemanticPart::ArmWristLeft | SemanticPart::ArmWristRight => SemanticPart::ArmWrist,
+        SemanticPart::HandLeft | SemanticPart::HandRight => SemanticPart::Hand,
         SemanticPart::EarLeft | SemanticPart::EarRight => SemanticPart::Ear,
         SemanticPart::EyebrowLeft | SemanticPart::EyebrowRight => SemanticPart::Eyebrow,
         SemanticPart::EyeWhiteLeft | SemanticPart::EyeWhiteRight => SemanticPart::EyeWhite,
+        SemanticPart::EyeScleraShadowLeft | SemanticPart::EyeScleraShadowRight => {
+            SemanticPart::EyeScleraShadow
+        }
         SemanticPart::EyeIrisLeft | SemanticPart::EyeIrisRight => SemanticPart::EyeIris,
+        SemanticPart::EyePupilLeft | SemanticPart::EyePupilRight => SemanticPart::EyePupil,
         SemanticPart::EyeHighlightLeft | SemanticPart::EyeHighlightRight => {
             SemanticPart::EyeHighlight
         }
         SemanticPart::EyeLashLeft | SemanticPart::EyeLashRight => SemanticPart::EyeLash,
+        SemanticPart::EyeLashLowerLeft | SemanticPart::EyeLashLowerRight => {
+            SemanticPart::EyeLashLower
+        }
+        SemanticPart::EyelidSkinUpperLeft | SemanticPart::EyelidSkinUpperRight => {
+            SemanticPart::EyelidSkinUpper
+        }
+        SemanticPart::EyelidSkinLowerLeft | SemanticPart::EyelidSkinLowerRight => {
+            SemanticPart::EyelidSkinLower
+        }
+        SemanticPart::EyelidCreaseLeft | SemanticPart::EyelidCreaseRight => {
+            SemanticPart::EyelidCrease
+        }
         SemanticPart::ArmUpperLeft | SemanticPart::ArmUpperRight => SemanticPart::ArmUpper,
         SemanticPart::ArmForearmLeft | SemanticPart::ArmForearmRight => SemanticPart::ArmForearm,
         other => other,
     };
     match side {
         "L" | "left" => match base {
+            SemanticPart::HairBack => SemanticPart::HairBackLeft,
             SemanticPart::HairSide => SemanticPart::HairSideLeft,
+            SemanticPart::HairSideInner => SemanticPart::HairSideInnerLeft,
+            SemanticPart::HairSideOuter => SemanticPart::HairSideOuterLeft,
+            SemanticPart::ShoulderCap => SemanticPart::ShoulderCapLeft,
+            SemanticPart::SleeveCuff => SemanticPart::SleeveCuffLeft,
+            SemanticPart::ArmWrist => SemanticPart::ArmWristLeft,
+            SemanticPart::Hand => SemanticPart::HandLeft,
             SemanticPart::Ear => SemanticPart::EarLeft,
             SemanticPart::Eyebrow => SemanticPart::EyebrowLeft,
             SemanticPart::EyeWhite => SemanticPart::EyeWhiteLeft,
+            SemanticPart::EyeScleraShadow => SemanticPart::EyeScleraShadowLeft,
             SemanticPart::EyeIris => SemanticPart::EyeIrisLeft,
+            SemanticPart::EyePupil => SemanticPart::EyePupilLeft,
             SemanticPart::EyeHighlight => SemanticPart::EyeHighlightLeft,
             SemanticPart::EyeLash => SemanticPart::EyeLashLeft,
+            SemanticPart::EyeLashLower => SemanticPart::EyeLashLowerLeft,
+            SemanticPart::EyelidSkinUpper => SemanticPart::EyelidSkinUpperLeft,
+            SemanticPart::EyelidSkinLower => SemanticPart::EyelidSkinLowerLeft,
+            SemanticPart::EyelidCrease => SemanticPart::EyelidCreaseLeft,
             SemanticPart::ArmUpper => SemanticPart::ArmUpperLeft,
             SemanticPart::ArmForearm => SemanticPart::ArmForearmLeft,
             other => other,
         },
         "R" | "right" => match base {
+            SemanticPart::HairBack => SemanticPart::HairBackRight,
             SemanticPart::HairSide => SemanticPart::HairSideRight,
+            SemanticPart::HairSideInner => SemanticPart::HairSideInnerRight,
+            SemanticPart::HairSideOuter => SemanticPart::HairSideOuterRight,
+            SemanticPart::ShoulderCap => SemanticPart::ShoulderCapRight,
+            SemanticPart::SleeveCuff => SemanticPart::SleeveCuffRight,
+            SemanticPart::ArmWrist => SemanticPart::ArmWristRight,
+            SemanticPart::Hand => SemanticPart::HandRight,
             SemanticPart::Ear => SemanticPart::EarRight,
             SemanticPart::Eyebrow => SemanticPart::EyebrowRight,
             SemanticPart::EyeWhite => SemanticPart::EyeWhiteRight,
+            SemanticPart::EyeScleraShadow => SemanticPart::EyeScleraShadowRight,
             SemanticPart::EyeIris => SemanticPart::EyeIrisRight,
+            SemanticPart::EyePupil => SemanticPart::EyePupilRight,
             SemanticPart::EyeHighlight => SemanticPart::EyeHighlightRight,
             SemanticPart::EyeLash => SemanticPart::EyeLashRight,
+            SemanticPart::EyeLashLower => SemanticPart::EyeLashLowerRight,
+            SemanticPart::EyelidSkinUpper => SemanticPart::EyelidSkinUpperRight,
+            SemanticPart::EyelidSkinLower => SemanticPart::EyelidSkinLowerRight,
+            SemanticPart::EyelidCrease => SemanticPart::EyelidCreaseRight,
             SemanticPart::ArmUpper => SemanticPart::ArmUpperRight,
             SemanticPart::ArmForearm => SemanticPart::ArmForearmRight,
             other => other,
@@ -593,19 +776,135 @@ const GIF_MOTION_OPTIONS: [(&str, &str); 5] = [
     ("idle_breath", "静息呼吸"),
 ];
 
-/// 单图一键拆层运行模式：工业31层 v3 / 端云精拆 / 纯本地极速。
+/// SoulRig v4 实时环境光色乘与舞台光效预设。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AmbientLightPreset {
+    Natural,
+    Moonlight,
+    CyanMorning,
+    ObsidianCool,
+}
+
+impl AmbientLightPreset {
+    const ALL: [Self; 4] = [
+        Self::Natural,
+        Self::Moonlight,
+        Self::CyanMorning,
+        Self::ObsidianCool,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Natural => "自然原色",
+            Self::Moonlight => "星穹月夜",
+            Self::CyanMorning => "天青晨光",
+            Self::ObsidianCool => "玄曜冷光",
+        }
+    }
+
+    const fn swatch_color(self) -> Color32 {
+        match self {
+            Self::Natural => Color32::from_rgb(236, 238, 246),
+            Self::Moonlight => Color32::from_rgb(138, 168, 255),
+            Self::CyanMorning => Color32::from_rgb(122, 232, 218),
+            Self::ObsidianCool => Color32::from_rgb(176, 152, 248),
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Natural => Self::Moonlight,
+            Self::Moonlight => Self::CyanMorning,
+            Self::CyanMorning => Self::ObsidianCool,
+            Self::ObsidianCool => Self::Natural,
+        }
+    }
+
+    fn to_config(self) -> AmbientLightConfig {
+        match self {
+            Self::Natural => AmbientLightConfig::default(),
+            Self::Moonlight => AmbientLightConfig {
+                multiply: [0.84, 0.90, 1.06],
+                screen: [0.02, 0.04, 0.11],
+                bottom_fade_start: 0.90,
+                bottom_fade_end: 1.0,
+                rim_color: [0.52, 0.88, 0.92, 0.36],
+            },
+            Self::CyanMorning => AmbientLightConfig {
+                multiply: [0.95, 1.02, 1.03],
+                screen: [0.04, 0.08, 0.08],
+                bottom_fade_start: 0.92,
+                bottom_fade_end: 1.0,
+                rim_color: [0.56, 0.95, 0.90, 0.28],
+            },
+            Self::ObsidianCool => AmbientLightConfig {
+                multiply: [0.78, 0.84, 0.98],
+                screen: [0.04, 0.03, 0.10],
+                bottom_fade_start: 0.86,
+                bottom_fade_end: 1.0,
+                rim_color: [0.68, 0.56, 0.98, 0.42],
+            },
+        }
+    }
+}
+
+/// 舞台 2-Bone Soft-IK 拖拽手臂侧别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IkArmSide {
+    Left,
+    Right,
+}
+
+/// 手势快捷切换控制对象：双臂联动 / 仅左手 / 仅右手。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureHandScope {
+    Both,
+    Left,
+    Right,
+}
+
+impl GestureHandScope {
+    const ALL: [Self; 3] = [Self::Both, Self::Left, Self::Right];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Both => "联动",
+            Self::Left => "左手",
+            Self::Right => "右手",
+        }
+    }
+}
+
+/// SoulRig v4 6 套标准手势槽定义（严格对齐 80 层 PSD 与 `motion.rs` 0..=5 槽位）。
+const HAND_GESTURE_SLOTS: [(u8, &str, &str); 6] = [
+    (0, "自然", "自然放松手型（槽位 0）"),
+    (1, "挥手", "张开五指挥手打招呼（槽位 1）"),
+    (2, "比心", "指尖轻抵比心手势（槽位 2）"),
+    (3, "握拳", "轻握小拳活力姿态（槽位 3）"),
+    (4, "指点", "食指轻指解说姿态（槽位 4）"),
+    (5, "托腮", "轻托下巴思索姿态（槽位 5）"),
+];
+
+/// 单图一键拆层运行模式：工业v4 60-80层 / 工业31层 v3 / 端云精拆 / 纯本地极速。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecomposeModeChoice {
+    IndustrialV4,
     IndustrialV3,
     HybridCloud,
     LocalFast,
 }
 
 impl DecomposeModeChoice {
-    const ALL: [Self; 3] = [Self::IndustrialV3, Self::HybridCloud, Self::LocalFast];
+    const ALL: [Self; 4] = [
+        Self::IndustrialV4,
+        Self::IndustrialV3,
+        Self::HybridCloud,
+        Self::LocalFast,
+    ];
 
     const fn api_value(self) -> &'static str {
         match self {
+            Self::IndustrialV4 => "industrial_v4",
             Self::IndustrialV3 => "industrial_v3",
             Self::HybridCloud => "hybrid_cloud",
             Self::LocalFast => "local_fast",
@@ -614,14 +913,24 @@ impl DecomposeModeChoice {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::IndustrialV4 => "工业v4 60-80层",
             Self::IndustrialV3 => "工业31层 v3",
             Self::HybridCloud => "端云精拆",
             Self::LocalFast => "纯本地极速",
         }
     }
+
+    const fn chip_label(self) -> &'static str {
+        match self {
+            Self::IndustrialV4 => "工业v4",
+            Self::IndustrialV3 => "工业v3",
+            Self::HybridCloud => "端云",
+            Self::LocalFast => "本地",
+        }
+    }
 }
 
-/// 工业 31 层 v3 五路遮挡完整底板胶囊元数据：(slot, 短名, 完整说明)
+/// 工业 31 层 v3 / 60-80 层 v4 五路遮挡完整底板胶囊元数据：(slot, 短名, 完整说明)
 const INDUSTRIAL_V3_PLATES_META: [(&str, &str, &str); 5] = [
     ("hair_back_complete", "01 后发", "后发完整底板 (01_hair_back.png)"),
     ("head_clean_base", "02 净头", "秃顶无面头耳颈底板 (02_head_clean_base.png)"),
@@ -632,6 +941,7 @@ const INDUSTRIAL_V3_PLATES_META: [(&str, &str, &str); 5] = [
 
 fn decompose_mode_label(mode: &str) -> &str {
     match mode {
+        "industrial_v4" => "工业v4 60-80层",
         "industrial_v3" => "工业31层 v3",
         "hybrid_cloud" => "端云精拆",
         "local_fast" => "纯本地极速",
@@ -658,6 +968,7 @@ fn decompose_slot_label(slot: &str) -> &str {
 
 fn decompose_source_badge(source: &str) -> (&str, Color32) {
     match source {
+        "industrial_v4_aligned" | "soulrig_v4_sam" => ("v4 SAM+ECC", RIG_MINT),
         "industrial_v3_aligned" | "seethrough_sam_v3" => ("SAM+ECC配准", RIG_MINT),
         "cloud_aligned" => ("云端配准", RIG_MINT),
         "local_fallback" => ("本地补全", theme::ACCENT),
@@ -667,8 +978,54 @@ fn decompose_source_badge(source: &str) -> (&str, Color32) {
     }
 }
 
+fn is_industrial_v4_plugin(plugin: &RigPluginItemDto) -> bool {
+    if plugin.kind != RigPluginKind::Decomposer {
+        return false;
+    }
+    let id_low = plugin.id.trim().to_ascii_lowercase();
+    if id_low == "soulrig-industrial-v4" || id_low == "seethrough-industrial-v4" {
+        return true;
+    }
+    if plugin
+        .config
+        .get("industrial_engine")
+        .and_then(|v| v.as_str())
+        .is_some_and(|eng| {
+            matches!(
+                eng.trim().to_ascii_lowercase().as_str(),
+                "soulrig_v4" | "seethrough_cloud_v4" | "industrial_v4"
+            )
+        })
+    {
+        return true;
+    }
+    if plugin
+        .config
+        .get("default_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("industrial_v4"))
+    {
+        return true;
+    }
+    if plugin
+        .config
+        .get("decomposer_script_v4")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    plugin
+        .config
+        .get("decomposer_script")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("soulrig_v4_industrial_decomposer.py"))
+}
+
 fn is_industrial_v3_plugin(plugin: &RigPluginItemDto) -> bool {
     plugin.kind == RigPluginKind::Decomposer
+        && !is_industrial_v4_plugin(plugin)
         && (plugin.id == "seethrough-industrial-v3"
             || plugin
                 .config
@@ -969,6 +1326,19 @@ pub struct RigStudioState {
     expr_targets: HashMap<String, f32>,
     expr_lerping: bool,
 
+    // SoulRig v4：舞台 2-Bone Soft-IK 拖手、6 套手势 80ms 挤压拉伸过渡与环境光色乘
+    soft_ik_enabled: bool,
+    ik_auto_return: bool,
+    ik_dragging_arm: Option<IkArmSide>,
+    ik_returning_l: bool,
+    ik_returning_r: bool,
+    gesture_hand_scope: GestureHandScope,
+    gesture_target_l: u8,
+    gesture_target_r: u8,
+    gesture_l: GestureCrossfader,
+    gesture_r: GestureCrossfader,
+    ambient_preset: AmbientLightPreset,
+
     // 物理微调 UI 缓存与下一帧零拷贝待应用队列
     selected_physics_group: Option<String>,
     phys_wind: f32,
@@ -1061,6 +1431,17 @@ impl RigStudioState {
             active_expression: Some(QuickExpression::Neutral),
             expr_targets: HashMap::new(),
             expr_lerping: false,
+            soft_ik_enabled: false,
+            ik_auto_return: true,
+            ik_dragging_arm: None,
+            ik_returning_l: false,
+            ik_returning_r: false,
+            gesture_hand_scope: GestureHandScope::Both,
+            gesture_target_l: 0,
+            gesture_target_r: 0,
+            gesture_l: GestureCrossfader::new(0.0, 0.08),
+            gesture_r: GestureCrossfader::new(0.0, 0.08),
+            ambient_preset: AmbientLightPreset::Natural,
             selected_physics_group: None,
             phys_wind: 0.0,
             phys_gravity: 1.0,
@@ -1138,6 +1519,11 @@ impl RigStudioState {
         self.stage_interacting
             || self.wind_gust_timer > 0.01
             || self.expr_lerping
+            || self.ik_dragging_arm.is_some()
+            || self.ik_returning_l
+            || self.ik_returning_r
+            || self.gesture_l.is_transitioning()
+            || self.gesture_r.is_transitioning()
             || self.motion_player.active_clip().is_some_and(|c| !c.looping)
             || self.pending_physics_edit.is_some()
     }
@@ -1217,8 +1603,86 @@ impl RigStudioState {
         self.expr_lerping = false;
         self.expr_targets.clear();
         self.active_expression = Some(QuickExpression::Neutral);
+        self.ik_dragging_arm = None;
+        self.ik_returning_l = false;
+        self.ik_returning_r = false;
+        let gl = self
+            .base_params
+            .get(PARAM_HAND_L_GESTURE)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 5.0);
+        let gr = self
+            .base_params
+            .get(PARAM_HAND_R_GESTURE)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 5.0);
+        self.gesture_target_l = gl.round() as u8;
+        self.gesture_target_r = gr.round() as u8;
+        self.gesture_l = GestureCrossfader::new(gl, 0.08);
+        self.gesture_r = GestureCrossfader::new(gr, 0.08);
         self.motion_player.stop(0.0);
         self.active_doc = Some(Arc::new(doc));
+    }
+
+    fn set_ambient_preset(&mut self, preset: AmbientLightPreset) {
+        if self.ambient_preset != preset {
+            self.ambient_preset = preset;
+            self.cpu_preview_tex = None;
+        }
+    }
+
+    fn trigger_hand_gesture(&mut self, slot: u8) {
+        let clamped = slot.min(5);
+        match self.gesture_hand_scope {
+            GestureHandScope::Both => {
+                self.gesture_target_l = clamped;
+                self.gesture_target_r = clamped;
+                self.gesture_l.set_target_slot(clamped as f32);
+                self.gesture_r.set_target_slot(clamped as f32);
+                self.base_params
+                    .insert(PARAM_HAND_L_GESTURE.to_owned(), clamped as f32);
+                self.base_params
+                    .insert(PARAM_HAND_R_GESTURE.to_owned(), clamped as f32);
+            }
+            GestureHandScope::Left => {
+                self.gesture_target_l = clamped;
+                self.gesture_l.set_target_slot(clamped as f32);
+                self.base_params
+                    .insert(PARAM_HAND_L_GESTURE.to_owned(), clamped as f32);
+            }
+            GestureHandScope::Right => {
+                self.gesture_target_r = clamped;
+                self.gesture_r.set_target_slot(clamped as f32);
+                self.base_params
+                    .insert(PARAM_HAND_R_GESTURE.to_owned(), clamped as f32);
+            }
+        }
+    }
+
+    fn reset_arms_and_ik(&mut self) {
+        self.ik_dragging_arm = None;
+        self.ik_returning_l = true;
+        self.ik_returning_r = true;
+        self.base_params.insert(PARAM_ARM_L_WRIST.to_owned(), 0.0);
+        self.base_params.insert(PARAM_ARM_R_WRIST.to_owned(), 0.0);
+    }
+
+    /// 播放内置 3D 动作：开启「鼠标追视」时通过 5 层混合器的 `GESTURE_PRESERVE_GAZE` 通道遮罩放行眼珠追视，绝不吞噬鼠标追视！
+    fn play_motion_clip(&mut self, clip: MotionClip) {
+        self.expr_lerping = false;
+        self.ik_dragging_arm = None;
+        if self.gaze_follow_enabled {
+            self.motion_player.play_masked(
+                clip,
+                0.22,
+                ChannelMask::GESTURE_PRESERVE_GAZE,
+                MotionBlendMode::Overwrite,
+            );
+        } else {
+            self.motion_player.play(clip, 0.22);
+        }
     }
 
     fn sync_physics_sliders_from_doc(&mut self, doc: &SoulRigDocument) {
@@ -1361,12 +1825,21 @@ impl RigStudioState {
                     self.selected_decomposer_plugin_id.clear();
                 }
                 if !updated.enabled
-                    && is_industrial_v3_plugin(&updated)
                     && !self.decompose_mode_user_locked
-                    && self.decompose_mode == DecomposeModeChoice::IndustrialV3
-                    && !self.plugins.iter().any(|p| p.enabled && is_industrial_v3_plugin(p))
+                    && ((is_industrial_v4_plugin(&updated)
+                        && self.decompose_mode == DecomposeModeChoice::IndustrialV4
+                        && !self.plugins.iter().any(|p| p.enabled && is_industrial_v4_plugin(p)))
+                        || (is_industrial_v3_plugin(&updated)
+                            && self.decompose_mode == DecomposeModeChoice::IndustrialV3
+                            && !self.plugins.iter().any(|p| p.enabled && is_industrial_v3_plugin(p))))
                 {
-                    self.decompose_mode = DecomposeModeChoice::HybridCloud;
+                    if self.plugins.iter().any(|p| p.enabled && is_industrial_v4_plugin(p)) {
+                        self.decompose_mode = DecomposeModeChoice::IndustrialV4;
+                    } else if self.plugins.iter().any(|p| p.enabled && is_industrial_v3_plugin(p)) {
+                        self.decompose_mode = DecomposeModeChoice::IndustrialV3;
+                    } else {
+                        self.decompose_mode = DecomposeModeChoice::HybridCloud;
+                    }
                 }
                 self.set_banner(
                     BannerTone::Ok,
@@ -1665,7 +2138,20 @@ impl RigStudioState {
         {
             self.selected_decomposer_plugin_id.clear();
         }
-        if let Some(v3) = self
+        if let Some(v4) = self
+            .plugins
+            .iter()
+            .find(|p| p.enabled && is_industrial_v4_plugin(p))
+        {
+            if !self.decompose_mode_user_locked {
+                self.decompose_mode = DecomposeModeChoice::IndustrialV4;
+            }
+            if self.decompose_mode == DecomposeModeChoice::IndustrialV4
+                && self.selected_decomposer_plugin_id.is_empty()
+            {
+                self.selected_decomposer_plugin_id = v4.id.clone();
+            }
+        } else if let Some(v3) = self
             .plugins
             .iter()
             .find(|p| p.enabled && is_industrial_v3_plugin(p))
@@ -1679,7 +2165,10 @@ impl RigStudioState {
                 self.selected_decomposer_plugin_id = v3.id.clone();
             }
         } else if !self.decompose_mode_user_locked
-            && self.decompose_mode == DecomposeModeChoice::IndustrialV3
+            && matches!(
+                self.decompose_mode,
+                DecomposeModeChoice::IndustrialV4 | DecomposeModeChoice::IndustrialV3
+            )
         {
             self.decompose_mode = DecomposeModeChoice::HybridCloud;
         }
@@ -1688,21 +2177,50 @@ impl RigStudioState {
     fn select_decompose_mode(&mut self, mode: DecomposeModeChoice) {
         self.decompose_mode = mode;
         self.decompose_mode_user_locked = true;
-        if mode == DecomposeModeChoice::IndustrialV3 {
-            if let Some(v3) = self
-                .plugins
-                .iter()
-                .find(|p| p.enabled && is_industrial_v3_plugin(p))
-            {
-                self.selected_decomposer_plugin_id = v3.id.clone();
+        match mode {
+            DecomposeModeChoice::IndustrialV4 => {
+                if let Some(v4) = self
+                    .plugins
+                    .iter()
+                    .find(|p| p.enabled && is_industrial_v4_plugin(p))
+                {
+                    self.selected_decomposer_plugin_id = v4.id.clone();
+                } else if let Some(v3) = self
+                    .plugins
+                    .iter()
+                    .find(|p| p.enabled && is_industrial_v3_plugin(p))
+                {
+                    self.selected_decomposer_plugin_id = v3.id.clone();
+                }
             }
-        } else if !self.selected_decomposer_plugin_id.is_empty() {
-            let selected_is_v3 = self.selected_decomposer_plugin_id == "seethrough-industrial-v3"
-                || self.plugins.iter().any(|p| {
-                    p.id == self.selected_decomposer_plugin_id && is_industrial_v3_plugin(p)
-                });
-            if selected_is_v3 {
-                self.selected_decomposer_plugin_id.clear();
+            DecomposeModeChoice::IndustrialV3 => {
+                if let Some(v3) = self
+                    .plugins
+                    .iter()
+                    .find(|p| p.enabled && is_industrial_v3_plugin(p))
+                {
+                    self.selected_decomposer_plugin_id = v3.id.clone();
+                } else if !self.selected_decomposer_plugin_id.is_empty()
+                    && self.plugins.iter().any(|p| {
+                        p.id == self.selected_decomposer_plugin_id && is_industrial_v4_plugin(p)
+                    })
+                {
+                    self.selected_decomposer_plugin_id.clear();
+                }
+            }
+            DecomposeModeChoice::HybridCloud | DecomposeModeChoice::LocalFast => {
+                if !self.selected_decomposer_plugin_id.is_empty() {
+                    let selected_is_ind = self.selected_decomposer_plugin_id
+                        == "seethrough-industrial-v3"
+                        || self.selected_decomposer_plugin_id == "soulrig-industrial-v4"
+                        || self.plugins.iter().any(|p| {
+                            p.id == self.selected_decomposer_plugin_id
+                                && (is_industrial_v3_plugin(p) || is_industrial_v4_plugin(p))
+                        });
+                    if selected_is_ind {
+                        self.selected_decomposer_plugin_id.clear();
+                    }
+                }
             }
         }
     }
@@ -1717,6 +2235,15 @@ impl RigStudioState {
             self.plugins
                 .iter()
                 .find(|p| p.id == self.selected_decomposer_plugin_id && p.enabled)
+        } else if self.decompose_mode == DecomposeModeChoice::IndustrialV4 {
+            self.plugins
+                .iter()
+                .find(|p| p.enabled && is_industrial_v4_plugin(p))
+                .or_else(|| {
+                    self.plugins
+                        .iter()
+                        .find(|p| p.enabled && is_industrial_v3_plugin(p))
+                })
         } else if self.decompose_mode == DecomposeModeChoice::IndustrialV3 {
             self.plugins
                 .iter()
@@ -1733,7 +2260,9 @@ impl RigStudioState {
             return (dim as u32).clamp(256, 2048);
         }
         match self.decompose_mode {
-            DecomposeModeChoice::IndustrialV3 => INDUSTRIAL_V3_DEFAULT_TARGET_MAX_DIM,
+            DecomposeModeChoice::IndustrialV4 | DecomposeModeChoice::IndustrialV3 => {
+                INDUSTRIAL_V3_DEFAULT_TARGET_MAX_DIM
+            }
             DecomposeModeChoice::HybridCloud | DecomposeModeChoice::LocalFast => {
                 DEFAULT_DECOMPOSE_TARGET_MAX_DIM
             }
@@ -1747,16 +2276,21 @@ impl RigStudioState {
         audio_engine: &NativeAudioEngine,
         profiles: &[Profile],
     ) {
+        let has_enabled_v4 = self
+            .plugins
+            .iter()
+            .any(|p| p.enabled && is_industrial_v4_plugin(p));
         let allow_auto_industrial_v3 = !self.plugins_loaded
             || self
                 .plugins
                 .iter()
                 .any(|p| p.enabled && is_industrial_v3_plugin(p));
-        if !self.decompose_mode_user_locked
-            && allow_auto_industrial_v3
-            && profiles.iter().any(profile_supports_cloud_edit)
-        {
-            self.decompose_mode = DecomposeModeChoice::IndustrialV3;
+        if !self.decompose_mode_user_locked && profiles.iter().any(profile_supports_cloud_edit) {
+            if has_enabled_v4 {
+                self.decompose_mode = DecomposeModeChoice::IndustrialV4;
+            } else if allow_auto_industrial_v3 {
+                self.decompose_mode = DecomposeModeChoice::IndustrialV3;
+            }
         }
         self.apply_pending_physics_edit();
         self.handle_file_drop(ui.ctx(), origin);
@@ -1909,6 +2443,9 @@ impl RigStudioState {
             .to_owned();
         let mode = self.decompose_mode;
         let progress_msg = match mode {
+            DecomposeModeChoice::IndustrialV4 => {
+                format!("正在执行工业 v4 60-80 层拆件与自动绑定「{name}」（球形关节 + 6 套独立手势 + SAM），请稍候…")
+            }
             DecomposeModeChoice::IndustrialV3 => {
                 format!("正在执行工业 31 层 v3 拆件与自动绑定「{name}」（5 底板 + 本机 See-through SAM），请稍候…")
             }
@@ -2047,6 +2584,9 @@ impl RigStudioState {
             .filter(|p| p.kind == RigPluginKind::Decomposer)
             .cloned()
             .collect();
+        let has_v4_plugin_enabled = decomposer_plugins
+            .iter()
+            .any(|p| p.enabled && is_industrial_v4_plugin(p));
         let has_v3_plugin_enabled = decomposer_plugins
             .iter()
             .any(|p| p.enabled && is_industrial_v3_plugin(p));
@@ -2157,7 +2697,7 @@ impl RigStudioState {
                         trigger_refresh = true;
                     }
 
-                    // 三模式切换胶囊：工业31层 v3 | 端云精拆 | 纯本地极速
+                    // 四模式切换胶囊：工业v4 | 工业v3 | 端云 | 本地（保持紧凑宽度，1080x720 零溢出）
                     egui::Frame::new()
                         .fill(theme::GLASS_LO)
                         .corner_radius(CornerRadius::same(10))
@@ -2165,36 +2705,51 @@ impl RigStudioState {
                         .inner_margin(Margin::symmetric(3, 2))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().item_spacing.x = 2.0;
                                 for mode in DecomposeModeChoice::ALL {
                                     let active = self.decompose_mode == mode;
                                     let min_w = match mode {
-                                        DecomposeModeChoice::IndustrialV3 => 68.0,
-                                        DecomposeModeChoice::HybridCloud => 54.0,
-                                        DecomposeModeChoice::LocalFast => 62.0,
+                                        DecomposeModeChoice::IndustrialV4 => 46.0,
+                                        DecomposeModeChoice::IndustrialV3 => 46.0,
+                                        DecomposeModeChoice::HybridCloud => 38.0,
+                                        DecomposeModeChoice::LocalFast => 38.0,
                                     };
                                     let btn = egui::Button::new(
-                                        RichText::new(mode.label())
+                                        RichText::new(mode.chip_label())
                                             .size(theme::text::MICRO)
                                             .color(if active { theme::INK } else { theme::FAINT }),
                                     )
                                     .fill(if active {
-                                        if mode == DecomposeModeChoice::IndustrialV3 {
-                                            Color32::from_rgba_unmultiplied(44, 134, 138, 215)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(64, 118, 126, 200)
+                                        match mode {
+                                            DecomposeModeChoice::IndustrialV4 => {
+                                                Color32::from_rgba_unmultiplied(64, 108, 168, 225)
+                                            }
+                                            DecomposeModeChoice::IndustrialV3 => {
+                                                Color32::from_rgba_unmultiplied(44, 134, 138, 215)
+                                            }
+                                            _ => Color32::from_rgba_unmultiplied(64, 118, 126, 200),
                                         }
                                     } else {
                                         Color32::TRANSPARENT
                                     })
                                     .stroke(if active {
-                                        Stroke::new(1.0_f32, RIG_MINT)
+                                        Stroke::new(
+                                            1.0_f32,
+                                            if mode == DecomposeModeChoice::IndustrialV4 {
+                                                theme::LAVENDER
+                                            } else {
+                                                RIG_MINT
+                                            },
+                                        )
                                     } else {
                                         Stroke::NONE
                                     })
                                     .corner_radius(CornerRadius::same(7))
                                     .min_size(vec2(min_w, 22.0));
                                     let resp = ui.add(btn).on_hover_text(match mode {
+                                        DecomposeModeChoice::IndustrialV4 => {
+                                            "工业v4 60-80层：动态调用 soulrig_v4_industrial_decomposer.py 产线，输出 60-80 层商业级 PSD + 球形关节 + 6 套独立手势槽"
+                                        }
                                         DecomposeModeChoice::IndustrialV3 => {
                                             "工业31层 v3：任意云端生图渠道生成 5 路遮挡完整底板 + 本机 See-through HQ-SAM 19部位像素分割 -> 标准 31 层 Cubism PSD 与统一球面转头绑定"
                                         }
@@ -2351,10 +2906,14 @@ impl RigStudioState {
                             });
                     });
 
-                    // 3. 拆层器插件下拉（decomposerPluginId + seethrough-industrial-v3 徽章）
+                    // 3. 拆层器插件下拉（支持 soulrig-industrial-v4 / seethrough-industrial-v3 / hybrid）
                     ui.label(RichText::new("拆层插件").size(10.5).color(theme::DIM));
                     let plugin_sel_text = if self.selected_decomposer_plugin_id.is_empty() {
-                        if self.decompose_mode == DecomposeModeChoice::IndustrialV3
+                        if self.decompose_mode == DecomposeModeChoice::IndustrialV4
+                            && has_v4_plugin_enabled
+                        {
+                            "自动 (soulrig-v4)".to_owned()
+                        } else if self.decompose_mode == DecomposeModeChoice::IndustrialV3
                             && has_v3_plugin_enabled
                         {
                             "自动 (seethrough-v3)".to_owned()
@@ -2364,14 +2923,19 @@ impl RigStudioState {
                     } else {
                         truncate_chars(&self.selected_decomposer_plugin_id, 20)
                     };
-                    let selected_is_v3 = self.selected_decomposer_plugin_id
-                        == "seethrough-industrial-v3"
-                        || (self.selected_decomposer_plugin_id.is_empty()
-                            && self.decompose_mode == DecomposeModeChoice::IndustrialV3
-                            && has_v3_plugin_enabled)
-                        || decomposer_plugins
-                            .iter()
-                            .any(|p| p.id == self.selected_decomposer_plugin_id && is_industrial_v3_plugin(p));
+                    let selected_is_v4 = self.decompose_mode == DecomposeModeChoice::IndustrialV4
+                        || decomposer_plugins.iter().any(|p| {
+                            p.id == self.selected_decomposer_plugin_id && is_industrial_v4_plugin(p)
+                        });
+                    let selected_is_v3 = !selected_is_v4
+                        && (self.selected_decomposer_plugin_id == "seethrough-industrial-v3"
+                            || (self.selected_decomposer_plugin_id.is_empty()
+                                && self.decompose_mode == DecomposeModeChoice::IndustrialV3
+                                && has_v3_plugin_enabled)
+                            || decomposer_plugins.iter().any(|p| {
+                                p.id == self.selected_decomposer_plugin_id
+                                    && is_industrial_v3_plugin(p)
+                            }));
 
                     ui.add_enabled_ui(can_decompose, |ui| {
                         egui::ComboBox::from_id_salt("rig_decomposer_plugin_combo")
@@ -2393,7 +2957,9 @@ impl RigStudioState {
                                 }
                                 for plg in &decomposer_plugins {
                                     let status = if plg.enabled { "" } else { " [已禁用]" };
-                                    let tag = if is_industrial_v3_plugin(plg) {
+                                    let tag = if is_industrial_v4_plugin(plg) {
+                                        " [v4 60-80层]"
+                                    } else if is_industrial_v3_plugin(plg) {
                                         " [v3 31层]"
                                     } else {
                                         ""
@@ -2409,7 +2975,10 @@ impl RigStudioState {
                                         .clicked()
                                     {
                                         self.selected_decomposer_plugin_id = plg.id.clone();
-                                        if is_industrial_v3_plugin(plg) {
+                                        if is_industrial_v4_plugin(plg) {
+                                            self.decompose_mode = DecomposeModeChoice::IndustrialV4;
+                                            self.decompose_mode_user_locked = true;
+                                        } else if is_industrial_v3_plugin(plg) {
                                             self.decompose_mode = DecomposeModeChoice::IndustrialV3;
                                             self.decompose_mode_user_locked = true;
                                         }
@@ -2418,7 +2987,9 @@ impl RigStudioState {
                             });
                     });
 
-                    if selected_is_v3 {
+                    if selected_is_v4 {
+                        draw_tiny_tag(ui, "v4 60-80层", theme::LAVENDER);
+                    } else if selected_is_v3 {
                         draw_tiny_tag(ui, "v3 31层", RIG_MINT);
                     }
                 });
@@ -2566,8 +3137,15 @@ impl RigStudioState {
                                 &mut toggle_report_expand,
                             );
                             ui.add_space(6.0);
-                        } else if self.decompose_mode == DecomposeModeChoice::IndustrialV3 {
-                            draw_industrial_v3_ready_plates_card(ui, self.decompose_in_flight);
+                        } else if matches!(
+                            self.decompose_mode,
+                            DecomposeModeChoice::IndustrialV4 | DecomposeModeChoice::IndustrialV3
+                        ) {
+                            draw_industrial_v3_ready_plates_card(
+                                ui,
+                                self.decompose_in_flight,
+                                self.decompose_mode == DecomposeModeChoice::IndustrialV4,
+                            );
                             ui.add_space(6.0);
                         }
 
@@ -2883,20 +3461,22 @@ impl RigStudioState {
         let item_gap = ui.spacing().item_spacing.y;
         let bottom_bar_reserve = 78.0 + 8.0 + item_gap;
 
-        // 1. 舞台上方轻量调试开关条 + 快捷 3D 动作胶囊（先绘制获取折行后真实高度，绝不压出底栏口型条）
+        // 1. 舞台上方轻量调试开关条 + 快捷 3D 动作与环境光胶囊（先绘制获取折行后真实高度，绝不压出底栏口型条）
         let mut stage_pick_motion_id: Option<String> = None;
         let mut stage_stop_motion = false;
+        let mut stage_pick_ambient: Option<AmbientLightPreset> = None;
+        let mut stage_reset_ik = false;
         let stage_active_motion_id = self.motion_player.active_clip_id().map(str::to_owned);
         let stage_motion_playing = self.motion_player.is_playing();
-        let show_stage_motion_strip = height >= 420.0 && self.active_doc.is_some();
+        let show_stage_extended_strips = height >= 480.0 && self.active_doc.is_some();
 
         theme::glass_card()
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width((width - 20.0).max(260.0));
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    if toggle_chip(ui, "自动呼吸/眨眼", self.auto_idle_enabled) {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                    if toggle_chip(ui, "呼吸/眨眼", self.auto_idle_enabled) {
                         self.auto_idle_enabled = !self.auto_idle_enabled;
                         self.behavior.config.blink_enabled = self.auto_idle_enabled;
                         self.behavior.config.breath_enabled = self.auto_idle_enabled;
@@ -2905,18 +3485,27 @@ impl RigStudioState {
                         self.gaze_follow_enabled = !self.gaze_follow_enabled;
                         self.behavior.config.gaze_follow_enabled = self.gaze_follow_enabled;
                     }
+                    if toggle_chip(ui, "自由拖手 (Soft-IK)", self.soft_ik_enabled) {
+                        self.soft_ik_enabled = !self.soft_ik_enabled;
+                        if !self.soft_ik_enabled {
+                            self.ik_dragging_arm = None;
+                        }
+                    }
+                    if self.soft_ik_enabled && ui.small_button("归位").clicked() {
+                        stage_reset_ik = true;
+                    }
                     if toggle_chip(ui, "线框", self.debug_overlay.show_wireframe) {
                         self.debug_overlay.show_wireframe = !self.debug_overlay.show_wireframe;
                     }
-                    if toggle_chip(ui, "Deformer 格网", self.debug_overlay.show_deformers) {
+                    if toggle_chip(ui, "Deformer", self.debug_overlay.show_deformers) {
                         self.debug_overlay.show_deformers = !self.debug_overlay.show_deformers;
                     }
                     if toggle_chip(ui, "物理摆锤", self.debug_overlay.show_physics) {
                         self.debug_overlay.show_physics = !self.debug_overlay.show_physics;
                     }
                     let bg_label = match self.stage_backdrop {
-                        StageBackdrop::MoonNight => "月光曜石底",
-                        StageBackdrop::Checkerboard => "透明棋盘格",
+                        StageBackdrop::MoonNight => "月光底",
+                        StageBackdrop::Checkerboard => "棋盘格",
                     };
                     if toggle_chip(
                         ui,
@@ -2928,8 +3517,18 @@ impl RigStudioState {
                             StageBackdrop::Checkerboard => StageBackdrop::MoonNight,
                         };
                     }
+                    if !show_stage_extended_strips
+                        && draw_ambient_swatch_chip(
+                            ui,
+                            self.ambient_preset.label(),
+                            self.ambient_preset.swatch_color(),
+                            self.ambient_preset != AmbientLightPreset::Natural,
+                        )
+                    {
+                        stage_pick_ambient = Some(self.ambient_preset.next());
+                    }
                     if ui
-                        .small_button(format!("重置视角 ({:.0}%)", self.stage_zoom * 100.0))
+                        .small_button(format!("重置 ({:.0}%)", self.stage_zoom * 100.0))
                         .clicked()
                     {
                         self.stage_zoom = 0.96;
@@ -2937,22 +3536,42 @@ impl RigStudioState {
                     }
                 });
 
-                if show_stage_motion_strip {
+                if show_stage_extended_strips {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
                         ui.label(
-                            RichText::new("快捷3D动作")
+                            RichText::new("环境光")
+                                .size(10.0)
+                                .strong()
+                                .color(theme::LAVENDER),
+                        );
+                        for preset in AmbientLightPreset::ALL {
+                            let active = self.ambient_preset == preset;
+                            if draw_ambient_swatch_chip(
+                                ui,
+                                preset.label(),
+                                preset.swatch_color(),
+                                active,
+                            ) {
+                                stage_pick_ambient = Some(preset);
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("快捷动作")
                                 .size(10.0)
                                 .strong()
                                 .color(RIG_MINT),
                         );
-                        const STAGE_QUICK_MOTIONS: [(&str, &str); 6] = [
+                        const STAGE_QUICK_MOTIONS: [(&str, &str); 8] = [
                             ("free_idle", "呼吸待机"),
                             ("wave_hello", "挥手问好"),
+                            ("heart_hands", "双手比心"),
+                            ("point_explain", "优雅指点"),
+                            ("gentle_stretch", "舒展伸懒腰"),
                             ("wink_playful", "俏皮眨眼"),
                             ("think_chin", "托腮思索"),
-                            ("happy_cheer", "开心欢呼"),
                             ("butterfly_twirl", "蝶影轻旋"),
                         ];
                         for (mid, label) in STAGE_QUICK_MOTIONS {
@@ -2968,13 +3587,18 @@ impl RigStudioState {
                 }
             });
 
+        if stage_reset_ik {
+            self.reset_arms_and_ik();
+        }
+        if let Some(preset) = stage_pick_ambient {
+            self.set_ambient_preset(preset);
+        }
         if stage_stop_motion {
             self.motion_player.stop(0.22);
         }
         if let Some(mid) = stage_pick_motion_id {
             if let Some(clip) = studio_rig::motion::find_builtin_motion(&mid) {
-                self.expr_lerping = false;
-                self.motion_player.play(clip, 0.22);
+                self.play_motion_clip(clip);
             }
         }
 
@@ -2991,8 +3615,91 @@ impl RigStudioState {
         // 绘制舞台底色
         paint_stage_backdrop(&painter, stage_rect, self.stage_backdrop);
 
-        // 处理交互：追视、单击眨眼、滚轮缩放、中键/右键拖拽平移
+        // 处理交互：Soft-IK 拖手标靶、追视、单击眨眼、滚轮缩放、中键/右键拖拽平移
         let mut interacting_now = false;
+        let mut consumed_primary_for_ik = false;
+        if self.soft_ik_enabled {
+            if let Some(doc_arc) = self.active_doc.as_ref().map(Arc::clone) {
+                let chains = resolve_arm_ik_chains(&doc_arc);
+                let pointer_pos = ui.ctx().pointer_latest_pos();
+                let primary_pressed = ui.ctx().input(|i| i.pointer.primary_pressed());
+                let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+
+                if primary_pressed && self.ik_dragging_arm.is_none() {
+                    if let Some(ppos) = pointer_pos {
+                        if stage_rect.contains(ppos) {
+                            let mut best: Option<(IkArmSide, f32)> = None;
+                            for chain in &chains {
+                                let (_, _, wrist_c) = compute_ik_handle_canvas_points(
+                                    chain,
+                                    &self.runtime.params,
+                                );
+                                let w_screen = canvas_to_stage(
+                                    wrist_c,
+                                    &doc_arc,
+                                    stage_rect,
+                                    self.stage_pan,
+                                    self.stage_zoom,
+                                );
+                                let dist = w_screen.distance(ppos);
+                                if dist <= 26.0 && best.is_none_or(|(_, d)| dist < d) {
+                                    best = Some((
+                                        if chain.is_char_left {
+                                            IkArmSide::Left
+                                        } else {
+                                            IkArmSide::Right
+                                        },
+                                        dist,
+                                    ));
+                                }
+                            }
+                            if let Some((side, _)) = best {
+                                self.ik_dragging_arm = Some(side);
+                                match side {
+                                    IkArmSide::Left => self.ik_returning_l = false,
+                                    IkArmSide::Right => self.ik_returning_r = false,
+                                }
+                                consumed_primary_for_ik = true;
+                                interacting_now = true;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(drag_side) = self.ik_dragging_arm {
+                    if primary_down {
+                        if let Some(ppos) = pointer_pos {
+                            let is_left = drag_side == IkArmSide::Left;
+                            if let Some(chain) = chains.iter().find(|c| c.is_char_left == is_left) {
+                                let cpos = stage_to_canvas(
+                                    ppos,
+                                    &doc_arc,
+                                    stage_rect,
+                                    self.stage_pan,
+                                    self.stage_zoom,
+                                );
+                                let (nx, ny) = canvas_point_to_ik_normalized(chain, cpos);
+                                self.apply_soft_ik_target(drag_side, nx, ny, 1.0);
+                            }
+                        }
+                        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        consumed_primary_for_ik = true;
+                        interacting_now = true;
+                    } else {
+                        self.ik_dragging_arm = None;
+                        if self.ik_auto_return {
+                            match drag_side {
+                                IkArmSide::Left => self.ik_returning_l = true,
+                                IkArmSide::Right => self.ik_returning_r = true,
+                            }
+                        }
+                        consumed_primary_for_ik = true;
+                        interacting_now = true;
+                    }
+                }
+            }
+        }
+
         if let Some(pointer) = ui.ctx().pointer_hover_pos() {
             if stage_rect.contains(pointer) {
                 if self.gaze_follow_enabled {
@@ -3014,7 +3721,7 @@ impl RigStudioState {
                 self.behavior.set_look_target(0.0, 0.0);
             }
         }
-        if stage_resp.clicked_by(egui::PointerButton::Primary) {
+        if !consumed_primary_for_ik && stage_resp.clicked_by(egui::PointerButton::Primary) {
             self.behavior.trigger_blink();
             interacting_now = true;
         }
@@ -3032,6 +3739,7 @@ impl RigStudioState {
         // 求值当前帧并提交 OpenGL 渲染（或回退 CPU 软光栅）
         let mut empty_demo_clicked = false;
         let mut empty_decompose_clicked = false;
+        let ambient_cfg = self.ambient_preset.to_config();
         if let Some(evaluated) = self.step_and_evaluate(ui.ctx(), audio_engine) {
             let gl_err_snapshot = self.gl_init_error.lock().ok().and_then(|e| e.clone());
             if self.has_gl && gl_err_snapshot.is_none() {
@@ -3079,8 +3787,15 @@ impl RigStudioState {
                                         pan[0] * info.pixels_per_point,
                                         pan[1] * info.pixels_per_point,
                                     ];
-                                    if let Err(err) = renderer.render(
-                                        gl, &doc_arc, &eval_arc, gl_vp, pan_px, zoom, debug_opts,
+                                    if let Err(err) = renderer.render_with_ambient(
+                                        gl,
+                                        &doc_arc,
+                                        &eval_arc,
+                                        gl_vp,
+                                        pan_px,
+                                        zoom,
+                                        debug_opts,
+                                        ambient_cfg,
                                     ) {
                                         if let Ok(mut e) = init_err_arc.lock() {
                                             *e = Some(format!(
@@ -3096,7 +3811,7 @@ impl RigStudioState {
                 }
             } else {
                 // 无 GL 上下文或 GL 初始化失败：优雅回退到 CPU 软光栅纹理预览，绝不 panic
-                self.paint_cpu_fallback(ui.ctx(), &painter, stage_rect, &evaluated);
+                self.paint_cpu_fallback(ui.ctx(), &painter, stage_rect, &evaluated, ambient_cfg);
                 if let Some(err_msg) = gl_err_snapshot {
                     painter.text(
                         pos2(stage_rect.left() + 12.0, stage_rect.top() + 12.0),
@@ -3108,10 +3823,32 @@ impl RigStudioState {
                 }
             }
 
-            // 舞台左上角 Moonlight Obsidian 玻璃胶囊信息标
+            // 开启「自由拖手 (Soft-IK)」时，在舞台上纯矢量绘制左右手腕半透明靶心与柔光骨架连线
+            if self.soft_ik_enabled {
+                if let Some(doc_ref) = self.active_doc.as_ref() {
+                    let chains = resolve_arm_ik_chains(doc_ref);
+                    paint_soft_ik_handles(
+                        &painter,
+                        doc_ref,
+                        &chains,
+                        &self.runtime.params,
+                        stage_rect,
+                        self.stage_pan,
+                        self.stage_zoom,
+                        self.ik_dragging_arm,
+                        ui.ctx().pointer_hover_pos(),
+                    );
+                }
+            }
+
+            // 舞台左上角 Moonlight Obsidian 玻璃胶囊信息标（兼容 SoulRig v4 / v3）
             if let Some(doc) = self.active_doc.as_ref() {
-                let is_v3 = doc.metadata.get("generator").and_then(|v| v.as_str())
-                    == Some("studio-rig.autorig.v3");
+                let gen_str = doc.metadata.get("generator").and_then(|v| v.as_str());
+                let version_tag = match gen_str {
+                    Some("studio-rig.autorig.v4") => Some(("SoulRig v4", theme::LAVENDER)),
+                    Some("studio-rig.autorig.v3") => Some(("SoulRig v3", RIG_MINT)),
+                    _ => None,
+                };
                 let layers_n = doc.layers.len().max(doc.meshes.len());
                 let badge_text = format!(
                     "{} · {}x{} · {} 层{}",
@@ -3119,12 +3856,15 @@ impl RigStudioState {
                     doc.canvas.width,
                     doc.canvas.height,
                     layers_n,
-                    if is_v3 { " · SoulRig v3" } else { "" }
+                    version_tag
+                        .map(|(t, _)| format!(" · {t}"))
+                        .unwrap_or_default()
                 );
+                let badge_accent = version_tag.map(|(_, c)| c).unwrap_or(theme::INK);
                 let galley = painter.layout_no_wrap(
                     badge_text,
                     FontId::proportional(10.5),
-                    if is_v3 { RIG_MINT } else { theme::INK },
+                    badge_accent,
                 );
                 let pill_rect = Rect::from_min_size(
                     pos2(stage_rect.left() + 12.0, stage_rect.top() + 10.0),
@@ -3140,7 +3880,12 @@ impl RigStudioState {
                     CornerRadius::same(11),
                     Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(132, 224, 214, if is_v3 { 115 } else { 58 }),
+                        Color32::from_rgba_unmultiplied(
+                            badge_accent.r(),
+                            badge_accent.g(),
+                            badge_accent.b(),
+                            if version_tag.is_some() { 120 } else { 58 },
+                        ),
                     ),
                     StrokeKind::Inside,
                 );
@@ -3152,10 +3897,15 @@ impl RigStudioState {
             }
 
             // 舞台左下角交互提示角标
+            let stage_hint = if self.soft_ik_enabled {
+                "拖动 L/R 手腕靶心自由牵引双臂 · 移动鼠标追视 · 滚轮缩放 · 右键平移"
+            } else {
+                "移动鼠标追视 · 左键眨眼 · 滚轮缩放 · 右键/中键拖拽平移"
+            };
             painter.text(
                 pos2(stage_rect.left() + 12.0, stage_rect.bottom() - 10.0),
                 Align2::LEFT_BOTTOM,
-                "移动鼠标追视 · 左键眨眼 · 滚轮缩放 · 右键/中键拖拽平移",
+                stage_hint,
                 FontId::proportional(10.5),
                 Color32::from_rgba_unmultiplied(214, 210, 240, 155),
             );
@@ -3596,6 +4346,55 @@ impl RigStudioState {
             }
         }
 
+        // 1b. SoulRig v4：Soft-IK 松手/归位平滑收敛，以及 6 套手势 80ms 挤压拉伸推进
+        let ik_decay = 1.0 - (-10.0 * dt).exp();
+        if self.ik_returning_l {
+            let w = self
+                .base_params
+                .get(PARAM_ARM_L_IK_WEIGHT)
+                .copied()
+                .unwrap_or(0.0);
+            let x = self.base_params.get(PARAM_ARM_L_IK_X).copied().unwrap_or(0.0);
+            let y = self.base_params.get(PARAM_ARM_L_IK_Y).copied().unwrap_or(0.0);
+            let nw = w * (1.0 - ik_decay);
+            let nx = x * (1.0 - ik_decay);
+            let ny = y * (1.0 - ik_decay);
+            if nw.abs() < 0.005 && nx.abs() < 0.005 && ny.abs() < 0.005 {
+                self.base_params.insert(PARAM_ARM_L_IK_WEIGHT.to_owned(), 0.0);
+                self.base_params.insert(PARAM_ARM_L_IK_X.to_owned(), 0.0);
+                self.base_params.insert(PARAM_ARM_L_IK_Y.to_owned(), 0.0);
+                self.ik_returning_l = false;
+            } else {
+                self.base_params.insert(PARAM_ARM_L_IK_WEIGHT.to_owned(), nw);
+                self.base_params.insert(PARAM_ARM_L_IK_X.to_owned(), nx);
+                self.base_params.insert(PARAM_ARM_L_IK_Y.to_owned(), ny);
+            }
+        }
+        if self.ik_returning_r {
+            let w = self
+                .base_params
+                .get(PARAM_ARM_R_IK_WEIGHT)
+                .copied()
+                .unwrap_or(0.0);
+            let x = self.base_params.get(PARAM_ARM_R_IK_X).copied().unwrap_or(0.0);
+            let y = self.base_params.get(PARAM_ARM_R_IK_Y).copied().unwrap_or(0.0);
+            let nw = w * (1.0 - ik_decay);
+            let nx = x * (1.0 - ik_decay);
+            let ny = y * (1.0 - ik_decay);
+            if nw.abs() < 0.005 && nx.abs() < 0.005 && ny.abs() < 0.005 {
+                self.base_params.insert(PARAM_ARM_R_IK_WEIGHT.to_owned(), 0.0);
+                self.base_params.insert(PARAM_ARM_R_IK_X.to_owned(), 0.0);
+                self.base_params.insert(PARAM_ARM_R_IK_Y.to_owned(), 0.0);
+                self.ik_returning_r = false;
+            } else {
+                self.base_params.insert(PARAM_ARM_R_IK_WEIGHT.to_owned(), nw);
+                self.base_params.insert(PARAM_ARM_R_IK_X.to_owned(), nx);
+                self.base_params.insert(PARAM_ARM_R_IK_Y.to_owned(), ny);
+            }
+        }
+        let (gest_val_l, _squash_l, twist_l) = self.gesture_l.update(dt);
+        let (gest_val_r, _squash_r, twist_r) = self.gesture_r.update(dt);
+
         // 2. 更新语音口型 RMS 包络
         let mut session_finished = false;
         if let Some(sess) = &self.lip_sync {
@@ -3627,7 +4426,7 @@ impl RigStudioState {
         };
         self.physics.set_wind(gust_wind, 0.0);
 
-        // 4. 在临时参数帧中先叠加自然行为（眨眼/呼吸/鼠标追视/语音口型），再叠加 3D 动作时间轴（仅在真声播报时保护口型），最后驱动物理摆锤
+        // 4. 在临时参数帧中先叠加自然行为（眨眼/呼吸/鼠标追视/语音口型），再叠加 3D 动作时间轴（5 层混合器保护鼠标追视 & 真声播报保护口型），最后驱动手势过渡与物理摆锤
         let mut frame_params = self.base_params.clone();
         self.behavior.config.blink_enabled = self.auto_idle_enabled;
         self.behavior.config.breath_enabled = self.auto_idle_enabled;
@@ -3638,9 +4437,72 @@ impl RigStudioState {
         } else {
             None
         };
+        let saved_gaze = if self.gaze_follow_enabled {
+            Some((
+                frame_params.get(PARAM_EYE_BALL_X).copied(),
+                frame_params.get(PARAM_EYE_BALL_Y).copied(),
+            ))
+        } else {
+            None
+        };
+        let motion_drives_gl = self.motion_player.is_playing()
+            && self.motion_player.drives_param(PARAM_HAND_L_GESTURE);
+        let motion_drives_gr = self.motion_player.is_playing()
+            && self.motion_player.drives_param(PARAM_HAND_R_GESTURE);
         self.motion_player.update(&doc, &mut frame_params, dt);
         if let Some(m) = saved_lip_mouth {
             frame_params.insert(PARAM_MOUTH_OPEN_Y.to_owned(), m);
+        }
+        if let Some((gx, gy)) = saved_gaze {
+            if let Some(x) = gx {
+                frame_params.insert(PARAM_EYE_BALL_X.to_owned(), x);
+            }
+            if let Some(y) = gy {
+                frame_params.insert(PARAM_EYE_BALL_Y.to_owned(), y);
+            }
+        }
+        if !motion_drives_gl {
+            frame_params.insert(PARAM_HAND_L_GESTURE.to_owned(), gest_val_l);
+            if twist_l.abs() > 1e-4 {
+                let cur_wl = frame_params
+                    .get(PARAM_ARM_L_WRIST)
+                    .copied()
+                    .unwrap_or(0.0);
+                let next_wl = doc
+                    .parameter_def(PARAM_ARM_L_WRIST)
+                    .map(|p| p.clamp(cur_wl + twist_l))
+                    .unwrap_or((cur_wl + twist_l).clamp(-60.0, 60.0));
+                frame_params.insert(PARAM_ARM_L_WRIST.to_owned(), next_wl);
+            }
+        }
+        if !motion_drives_gr {
+            frame_params.insert(PARAM_HAND_R_GESTURE.to_owned(), gest_val_r);
+            if twist_r.abs() > 1e-4 {
+                let cur_wr = frame_params
+                    .get(PARAM_ARM_R_WRIST)
+                    .copied()
+                    .unwrap_or(0.0);
+                let next_wr = doc
+                    .parameter_def(PARAM_ARM_R_WRIST)
+                    .map(|p| p.clamp(cur_wr + twist_r))
+                    .unwrap_or((cur_wr + twist_r).clamp(-60.0, 60.0));
+                frame_params.insert(PARAM_ARM_R_WRIST.to_owned(), next_wr);
+            }
+        }
+        // Soft-IK 主动拖拽/归位时覆盖当前帧的 IK 通道，确保手腕标靶拖拽即时响应
+        if self.ik_dragging_arm == Some(IkArmSide::Left) || self.ik_returning_l {
+            for pid in [PARAM_ARM_L_IK_X, PARAM_ARM_L_IK_Y, PARAM_ARM_L_IK_WEIGHT] {
+                if let Some(&v) = self.base_params.get(pid) {
+                    frame_params.insert(pid.to_owned(), v);
+                }
+            }
+        }
+        if self.ik_dragging_arm == Some(IkArmSide::Right) || self.ik_returning_r {
+            for pid in [PARAM_ARM_R_IK_X, PARAM_ARM_R_IK_Y, PARAM_ARM_R_IK_WEIGHT] {
+                if let Some(&v) = self.base_params.get(pid) {
+                    frame_params.insert(pid.to_owned(), v);
+                }
+            }
         }
         self.physics.step(&doc, &mut frame_params, dt);
 
@@ -3661,6 +4523,7 @@ impl RigStudioState {
         painter: &egui::Painter,
         stage_rect: Rect,
         evaluated: &EvaluatedFrame,
+        ambient: AmbientLightConfig,
     ) {
         let Some(doc) = self.active_doc.as_ref() else {
             return;
@@ -3690,7 +4553,9 @@ impl RigStudioState {
             if let Some(raster) = self.cpu_rasterizer.as_ref() {
                 let rw = 360u32;
                 let rh = 440u32;
-                if let Ok(rgba) = raster.render_rgba(doc, evaluated, rw, rh, None) {
+                if let Ok(rgba) =
+                    raster.render_rgba_with_ambient(doc, evaluated, rw, rh, None, ambient)
+                {
                     let img = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
                     match self.cpu_preview_tex.as_mut() {
                         Some(tex) => tex.set(img, TextureOptions::LINEAR),
@@ -3725,7 +4590,27 @@ impl RigStudioState {
         }
     }
 
-    // ────────────────────────── 右栏：表情 + 参数 + 物理 + 导出 ──────────────────────────
+    fn apply_soft_ik_target(&mut self, side: IkArmSide, nx: f32, ny: f32, weight: f32) {
+        let cx = nx.clamp(-1.0, 1.0);
+        let cy = ny.clamp(-1.0, 1.0);
+        let cw = weight.clamp(0.0, 1.0);
+        match side {
+            IkArmSide::Left => {
+                self.base_params.insert(PARAM_ARM_L_IK_X.to_owned(), cx);
+                self.base_params.insert(PARAM_ARM_L_IK_Y.to_owned(), cy);
+                self.base_params
+                    .insert(PARAM_ARM_L_IK_WEIGHT.to_owned(), cw);
+            }
+            IkArmSide::Right => {
+                self.base_params.insert(PARAM_ARM_R_IK_X.to_owned(), cx);
+                self.base_params.insert(PARAM_ARM_R_IK_Y.to_owned(), cy);
+                self.base_params
+                    .insert(PARAM_ARM_R_IK_WEIGHT.to_owned(), cw);
+            }
+        }
+    }
+
+    // ────────────────────────── 右栏：自由手臂/手势 + 动作 + 表情 + 参数 + 物理 + 导出 ──────────────────────────
 
     fn draw_right_column(&mut self, ui: &mut egui::Ui, origin: &str, width: f32, height: f32) {
         egui::ScrollArea::vertical()
@@ -3735,6 +4620,8 @@ impl RigStudioState {
             .max_height(height)
             .show(ui, |ui| {
                 ui.set_width((width - 14.0).max(180.0));
+                self.draw_arms_and_gesture_card(ui);
+                ui.add_space(10.0);
                 self.draw_motions_card(ui);
                 ui.add_space(10.0);
                 self.draw_expressions_card(ui);
@@ -3747,8 +4634,164 @@ impl RigStudioState {
             });
     }
 
+    fn draw_arms_and_gesture_card(&mut self, ui: &mut egui::Ui) {
+        let mut pick_gesture_slot: Option<u8> = None;
+        let mut trigger_reset_ik = false;
+        let mut pick_ambient: Option<AmbientLightPreset> = None;
+
+        theme::glass_card()
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("自由手臂与手势 (v4)")
+                                .size(theme::text::SUBTITLE)
+                                .strong()
+                                .color(theme::INK),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("归位").clicked() {
+                            trigger_reset_ik = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                // 1. Soft-IK 舞台拖手开关 + 松手自动归位
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    if toggle_chip(ui, "自由拖手 (Soft-IK)", self.soft_ik_enabled) {
+                        self.soft_ik_enabled = !self.soft_ik_enabled;
+                        if !self.soft_ik_enabled {
+                            self.ik_dragging_arm = None;
+                        }
+                    }
+                    ui.checkbox(&mut self.ik_auto_return, "松手归位")
+                        .on_hover_text("勾选后松开鼠标靶心平滑复位；取消勾选可悬停摆 Pose");
+                });
+                if self.soft_ik_enabled {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("在舞台上直接拖拽 L / R 手腕靶心即可实时牵引双臂屈肘跟随。")
+                                .size(10.0)
+                                .color(RIG_MINT),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add_space(6.0);
+                // 2. 6 套手势快捷切换条（左手 / 右手独立或联动，采用自动折行防窄屏溢出）
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                    ui.label(
+                        RichText::new("手势 (80ms)")
+                            .size(10.5)
+                            .color(theme::DIM),
+                    );
+                    for scope in GestureHandScope::ALL {
+                        let active = self.gesture_hand_scope == scope;
+                        if toggle_chip(ui, scope.label(), active) {
+                            self.gesture_hand_scope = scope;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                    for (slot, label, tip) in HAND_GESTURE_SLOTS {
+                        let sel = match self.gesture_hand_scope {
+                            GestureHandScope::Both => {
+                                self.gesture_target_l == slot && self.gesture_target_r == slot
+                            }
+                            GestureHandScope::Left => self.gesture_target_l == slot,
+                            GestureHandScope::Right => self.gesture_target_r == slot,
+                        };
+                        if theme::pill_button(ui, label, sel, vec2(46.0, 24.0))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            pick_gesture_slot = Some(slot);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                // 3. 左右手腕旋转滑块（ParamArmLWrist / ParamArmRWrist）
+                for (pid, label) in [
+                    (PARAM_ARM_L_WRIST, "左腕旋转"),
+                    (PARAM_ARM_R_WRIST, "右腕旋转"),
+                ] {
+                    let (min, max, def) = self
+                        .active_doc
+                        .as_ref()
+                        .and_then(|d| d.parameter_def(pid))
+                        .map(|p| (p.min, p.max, p.default))
+                        .unwrap_or((-60.0, 60.0, 0.0));
+                    let val = self.base_params.entry(pid.to_owned()).or_insert(def);
+                    ui.horizontal(|ui| {
+                        let row_w = ui.available_width();
+                        let slider_total_w = (row_w * 0.56).clamp(100.0, 142.0);
+                        ui.spacing_mut().slider_width = (slider_total_w - 48.0).max(52.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size(theme::text::MICRO)
+                                    .color(theme::DIM),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(pid);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let slider = egui::Slider::new(val, min..=max)
+                                .fixed_decimals(1)
+                                .suffix("°")
+                                .show_value(true);
+                            let _ = ui.add_sized(vec2(slider_total_w, 18.0), slider);
+                        });
+                    });
+                }
+
+                ui.add_space(6.0);
+                // 4. 环境光色乘与舞台光效预览（4 档直驱 AmbientLightConfig）
+                ui.label(
+                    RichText::new("舞台环境光色乘")
+                        .size(10.5)
+                        .color(theme::DIM),
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for preset in AmbientLightPreset::ALL {
+                        if draw_ambient_swatch_chip(
+                            ui,
+                            preset.label(),
+                            preset.swatch_color(),
+                            self.ambient_preset == preset,
+                        ) {
+                            pick_ambient = Some(preset);
+                        }
+                    }
+                });
+            });
+
+        if trigger_reset_ik {
+            self.reset_arms_and_ik();
+        }
+        if let Some(slot) = pick_gesture_slot {
+            self.trigger_hand_gesture(slot);
+        }
+        if let Some(preset) = pick_ambient {
+            self.set_ambient_preset(preset);
+        }
+    }
+
     fn draw_motions_card(&mut self, ui: &mut egui::Ui) {
         let clips = builtin_motion_clips();
+        let total_clips = clips.len();
         let mut pick_clip_idx: Option<usize> = None;
         let mut stop_clicked = false;
         let active_id = self.motion_player.active_clip_id().map(str::to_owned);
@@ -3760,7 +4803,7 @@ impl RigStudioState {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("3D 自由动作编舞")
+                        RichText::new(format!("3D 自由动作编舞 ({total_clips})"))
                             .size(theme::text::SUBTITLE)
                             .strong()
                             .color(theme::INK),
@@ -3799,8 +4842,7 @@ impl RigStudioState {
         }
         if let Some(idx) = pick_clip_idx {
             if let Some(clip) = clips.into_iter().nth(idx) {
-                self.expr_lerping = false;
-                self.motion_player.play(clip, 0.22);
+                self.play_motion_clip(clip);
             }
         }
     }
@@ -5110,8 +6152,19 @@ pub fn parse_decompose_result(
 // 月光液态玻璃绘制小助手（零 emoji、零豆腐方块）
 // ============================================================================
 
-fn draw_industrial_v3_ready_plates_card(ui: &mut egui::Ui, in_flight: bool) {
-    let accent = if in_flight { theme::WARN } else { RIG_MINT };
+fn draw_industrial_v3_ready_plates_card(ui: &mut egui::Ui, in_flight: bool, is_v4: bool) {
+    let accent = if in_flight {
+        theme::WARN
+    } else if is_v4 {
+        theme::LAVENDER
+    } else {
+        RIG_MINT
+    };
+    let title = if is_v4 {
+        "SoulRig v4 · 60-80层球形关节与手势产线"
+    } else {
+        "SoulRig v3 · 5 底板工业产线"
+    };
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(15, 24, 44, 152))
         .corner_radius(CornerRadius::same(8))
@@ -5123,7 +6176,7 @@ fn draw_industrial_v3_ready_plates_card(ui: &mut egui::Ui, in_flight: bool) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("SoulRig v3 · 5 底板工业产线")
+                    RichText::new(title)
                         .size(theme::text::MICRO)
                         .strong()
                         .color(accent),
@@ -5234,8 +6287,9 @@ fn draw_decompose_report_box(
                 }
             });
 
-            // 工业 31 层 v3 5 底板紧凑状态胶囊条（无论收起/展开都一目了然）
+            // 工业 v3/v4 5 底板紧凑状态胶囊条（无论收起/展开都一目了然）
             let has_v3_plates = report.mode == "industrial_v3"
+                || report.mode == "industrial_v4"
                 || report.aux_reports.iter().any(|a| {
                     INDUSTRIAL_V3_PLATES_META
                         .iter()
@@ -5486,6 +6540,395 @@ fn paint_stage_backdrop(painter: &egui::Painter, rect: Rect, kind: StageBackdrop
             }
         }
     }
+}
+
+fn resolve_arm_ik_chains(doc: &SoulRigDocument) -> Vec<IkChainDef> {
+    if !doc.ik_chains.is_empty() {
+        return doc.ik_chains.clone();
+    }
+    let find_rot_origin = |id: &str| -> Option<Point2> {
+        doc.deformers.iter().find_map(|d| {
+            if d.id == id {
+                if let DeformerKind::Rotation { rest_origin, .. } = d.kind {
+                    return Some(rest_origin);
+                }
+            }
+            None
+        })
+    };
+
+    let mut chains = Vec::new();
+    for (is_left, sh_id, el_id, wr_id, tx_p, ty_p, w_p, sh_p, el_p) in [
+        (
+            true,
+            "deformer_arm_l_shoulder",
+            "deformer_arm_l_elbow",
+            "deformer_arm_l_wrist",
+            PARAM_ARM_L_IK_X,
+            PARAM_ARM_L_IK_Y,
+            PARAM_ARM_L_IK_WEIGHT,
+            PARAM_ARM_L_SHOULDER,
+            PARAM_ARM_L_ELBOW,
+        ),
+        (
+            false,
+            "deformer_arm_r_shoulder",
+            "deformer_arm_r_elbow",
+            "deformer_arm_r_wrist",
+            PARAM_ARM_R_IK_X,
+            PARAM_ARM_R_IK_Y,
+            PARAM_ARM_R_IK_WEIGHT,
+            PARAM_ARM_R_SHOULDER,
+            PARAM_ARM_R_ELBOW,
+        ),
+    ] {
+        if let (Some(sh), Some(el)) = (find_rot_origin(sh_id), find_rot_origin(el_id)) {
+            let wrist = find_rot_origin(wr_id).unwrap_or_else(|| {
+                let dx = el[0] - sh[0];
+                let dy = el[1] - sh[1];
+                [el[0] + dx * 0.92, el[1] + dy * 0.92]
+            });
+            let l1 = (el[0] - sh[0]).hypot(el[1] - sh[1]).max(10.0);
+            let l2 = (wrist[0] - el[0]).hypot(wrist[1] - el[1]).max(10.0);
+            chains.push(IkChainDef {
+                id: if is_left { "ik_arm_l".into() } else { "ik_arm_r".into() },
+                name: if is_left {
+                    "Left Arm Soft-IK".into()
+                } else {
+                    "Right Arm Soft-IK".into()
+                },
+                is_char_left: is_left,
+                shoulder_deformer_id: sh_id.into(),
+                elbow_deformer_id: el_id.into(),
+                rest_shoulder: sh,
+                rest_elbow: el,
+                rest_wrist: wrist,
+                pole_sign: if is_left { 1.0 } else { -1.0 },
+                soft_ratio: 0.92,
+                target_x_param: tx_p.into(),
+                target_y_param: ty_p.into(),
+                weight_param: w_p.into(),
+                shoulder_param: sh_p.into(),
+                elbow_param: el_p.into(),
+                workspace_radius: (l1 + l2) * 0.96,
+            });
+        }
+    }
+
+    if chains.is_empty() {
+        // 兜底参考双臂工作空间（供旧版 16 层演示工程也能直观预览 Soft-IK 靶心拖拽）
+        let cw = doc.canvas.width.max(1) as f32;
+        let ch = doc.canvas.height.max(1) as f32;
+        for (is_left, sx_ratio, ex_ratio, wx_ratio, tx_p, ty_p, w_p, sh_p, el_p) in [
+            (
+                true,
+                0.62_f32,
+                0.68_f32,
+                0.71_f32,
+                PARAM_ARM_L_IK_X,
+                PARAM_ARM_L_IK_Y,
+                PARAM_ARM_L_IK_WEIGHT,
+                PARAM_ARM_L_SHOULDER,
+                PARAM_ARM_L_ELBOW,
+            ),
+            (
+                false,
+                0.38_f32,
+                0.32_f32,
+                0.29_f32,
+                PARAM_ARM_R_IK_X,
+                PARAM_ARM_R_IK_Y,
+                PARAM_ARM_R_IK_WEIGHT,
+                PARAM_ARM_R_SHOULDER,
+                PARAM_ARM_R_ELBOW,
+            ),
+        ] {
+            let sh = [cw * sx_ratio, ch * 0.56];
+            let el = [cw * ex_ratio, ch * 0.70];
+            let wr = [cw * wx_ratio, ch * 0.83];
+            let l1 = (el[0] - sh[0]).hypot(el[1] - sh[1]).max(10.0);
+            let l2 = (wr[0] - el[0]).hypot(wr[1] - el[1]).max(10.0);
+            chains.push(IkChainDef {
+                id: if is_left { "ik_arm_l".into() } else { "ik_arm_r".into() },
+                name: if is_left {
+                    "Left Arm Soft-IK".into()
+                } else {
+                    "Right Arm Soft-IK".into()
+                },
+                is_char_left: is_left,
+                shoulder_deformer_id: if is_left {
+                    "deformer_arm_l_shoulder".into()
+                } else {
+                    "deformer_arm_r_shoulder".into()
+                },
+                elbow_deformer_id: if is_left {
+                    "deformer_arm_l_elbow".into()
+                } else {
+                    "deformer_arm_r_elbow".into()
+                },
+                rest_shoulder: sh,
+                rest_elbow: el,
+                rest_wrist: wr,
+                pole_sign: if is_left { 1.0 } else { -1.0 },
+                soft_ratio: 0.92,
+                target_x_param: tx_p.into(),
+                target_y_param: ty_p.into(),
+                weight_param: w_p.into(),
+                shoulder_param: sh_p.into(),
+                elbow_param: el_p.into(),
+                workspace_radius: (l1 + l2) * 0.96,
+            });
+        }
+    }
+    chains
+}
+
+fn ik_chain_reach(chain: &IkChainDef) -> f32 {
+    if chain.workspace_radius > 1.0 {
+        chain.workspace_radius
+    } else {
+        let l1 = (chain.rest_elbow[0] - chain.rest_shoulder[0])
+            .hypot(chain.rest_elbow[1] - chain.rest_shoulder[1])
+            .max(10.0);
+        let l2 = (chain.rest_wrist[0] - chain.rest_elbow[0])
+            .hypot(chain.rest_wrist[1] - chain.rest_elbow[1])
+            .max(10.0);
+        (l1 + l2) * 0.96
+    }
+}
+
+fn canvas_to_stage(
+    p: Point2,
+    doc: &SoulRigDocument,
+    stage_rect: Rect,
+    pan: Point2,
+    zoom: f32,
+) -> egui::Pos2 {
+    let cw = doc.canvas.width.max(1) as f32;
+    let ch = doc.canvas.height.max(1) as f32;
+    let scale = (stage_rect.width() / cw).min(stage_rect.height() / ch) * zoom.clamp(0.25, 4.0);
+    let center = stage_rect.center() + vec2(pan[0], pan[1]);
+    pos2(
+        center.x + (p[0] - cw * 0.5) * scale,
+        center.y + (p[1] - ch * 0.5) * scale,
+    )
+}
+
+fn stage_to_canvas(
+    pos: egui::Pos2,
+    doc: &SoulRigDocument,
+    stage_rect: Rect,
+    pan: Point2,
+    zoom: f32,
+) -> Point2 {
+    let cw = doc.canvas.width.max(1) as f32;
+    let ch = doc.canvas.height.max(1) as f32;
+    let scale =
+        ((stage_rect.width() / cw).min(stage_rect.height() / ch) * zoom.clamp(0.25, 4.0)).max(1e-4);
+    let center = stage_rect.center() + vec2(pan[0], pan[1]);
+    [
+        (pos.x - center.x) / scale + cw * 0.5,
+        (pos.y - center.y) / scale + ch * 0.5,
+    ]
+}
+
+fn canvas_point_to_ik_normalized(chain: &IkChainDef, canvas_pos: Point2) -> (f32, f32) {
+    let reach = ik_chain_reach(chain).max(1.0);
+    let nx = ((canvas_pos[0] - chain.rest_shoulder[0]) / reach).clamp(-1.0, 1.0);
+    let ny = ((chain.rest_shoulder[1] - canvas_pos[1]) / reach).clamp(-1.0, 1.0);
+    (nx, ny)
+}
+
+fn rotate_2d(v: Point2, rad: f32) -> Point2 {
+    let (s, c) = rad.sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
+}
+
+fn compute_ik_handle_canvas_points(
+    chain: &IkChainDef,
+    params: &HashMap<String, f32>,
+) -> (Point2, Point2, Point2) {
+    let sh = chain.rest_shoulder;
+    let w = params
+        .get(&chain.weight_param)
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let fk_sh_deg = params.get(&chain.shoulder_param).copied().unwrap_or(0.0);
+    let fk_el_deg = params.get(&chain.elbow_param).copied().unwrap_or(0.0);
+    let (sh_deg, el_deg) = if w > 1e-3 {
+        let nx = params
+            .get(&chain.target_x_param)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0);
+        let ny = params
+            .get(&chain.target_y_param)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0);
+        let (ik_sh, ik_el, _) = chain.solve_to_param_degrees(nx, ny);
+        (
+            fk_sh_deg + (ik_sh - fk_sh_deg) * w,
+            fk_el_deg + (ik_el - fk_el_deg) * w,
+        )
+    } else {
+        (fk_sh_deg, fk_el_deg)
+    };
+    let sign = if chain.is_char_left { -1.0_f32 } else { 1.0_f32 };
+    let sh_rad = (sh_deg * sign).to_radians();
+    let el_rad = ((sh_deg + el_deg) * sign).to_radians();
+    let v1 = [
+        chain.rest_elbow[0] - sh[0],
+        chain.rest_elbow[1] - sh[1],
+    ];
+    let v2 = [
+        chain.rest_wrist[0] - chain.rest_elbow[0],
+        chain.rest_wrist[1] - chain.rest_elbow[1],
+    ];
+    let r1 = rotate_2d(v1, sh_rad);
+    let r2 = rotate_2d(v2, el_rad);
+    let elbow = [sh[0] + r1[0], sh[1] + r1[1]];
+    let wrist = [elbow[0] + r2[0], elbow[1] + r2[1]];
+    (sh, elbow, wrist)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_soft_ik_handles(
+    painter: &egui::Painter,
+    doc: &SoulRigDocument,
+    chains: &[IkChainDef],
+    params: &HashMap<String, f32>,
+    stage_rect: Rect,
+    pan: Point2,
+    zoom: f32,
+    dragging: Option<IkArmSide>,
+    hover_pos: Option<egui::Pos2>,
+) {
+    for chain in chains {
+        let side = if chain.is_char_left {
+            IkArmSide::Left
+        } else {
+            IkArmSide::Right
+        };
+        let (sh_c, el_c, wr_c) = compute_ik_handle_canvas_points(chain, params);
+        let sh_p = canvas_to_stage(sh_c, doc, stage_rect, pan, zoom);
+        let el_p = canvas_to_stage(el_c, doc, stage_rect, pan, zoom);
+        let wr_p = canvas_to_stage(wr_c, doc, stage_rect, pan, zoom);
+
+        let base_col = if chain.is_char_left {
+            RIG_MINT
+        } else {
+            theme::LAVENDER
+        };
+        let is_drag = dragging == Some(side);
+        let is_hover = hover_pos.is_some_and(|p| p.distance(wr_p) <= 26.0);
+        let line_alpha = if is_drag { 195 } else { 115 };
+        let bone_stroke = Stroke::new(
+            if is_drag { 2.2_f32 } else { 1.5_f32 },
+            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), line_alpha),
+        );
+        painter.line_segment([sh_p, el_p], bone_stroke);
+        painter.line_segment([el_p, wr_p], bone_stroke);
+        painter.circle_filled(
+            sh_p,
+            3.5,
+            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 155),
+        );
+        painter.circle_filled(
+            el_p,
+            4.2,
+            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 185),
+        );
+
+        let outer_r = if is_drag {
+            18.0
+        } else if is_hover {
+            16.5
+        } else {
+            14.5
+        };
+        let inner_r = if is_drag { 9.5 } else { 8.0 };
+        painter.circle_filled(
+            wr_p,
+            outer_r,
+            Color32::from_rgba_unmultiplied(
+                base_col.r(),
+                base_col.g(),
+                base_col.b(),
+                if is_drag { 62 } else if is_hover { 44 } else { 28 },
+            ),
+        );
+        painter.circle_stroke(
+            wr_p,
+            outer_r,
+            Stroke::new(
+                if is_drag { 2.0_f32 } else { 1.4_f32 },
+                Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 220),
+            ),
+        );
+        painter.circle_stroke(
+            wr_p,
+            inner_r,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(245, 248, 255, 175),
+            ),
+        );
+        let cross_st = Stroke::new(
+            1.2_f32,
+            Color32::from_rgba_unmultiplied(245, 248, 255, 200),
+        );
+        let g = 4.0;
+        let tip = outer_r + 3.0;
+        painter.line_segment([pos2(wr_p.x - tip, wr_p.y), pos2(wr_p.x - g, wr_p.y)], cross_st);
+        painter.line_segment([pos2(wr_p.x + g, wr_p.y), pos2(wr_p.x + tip, wr_p.y)], cross_st);
+        painter.line_segment([pos2(wr_p.x, wr_p.y - tip), pos2(wr_p.x, wr_p.y - g)], cross_st);
+        painter.line_segment([pos2(wr_p.x, wr_p.y + g), pos2(wr_p.x, wr_p.y + tip)], cross_st);
+        painter.text(
+            pos2(wr_p.x, wr_p.y - outer_r - 5.0),
+            Align2::CENTER_BOTTOM,
+            if chain.is_char_left { "L" } else { "R" },
+            FontId::proportional(10.0),
+            base_col,
+        );
+    }
+}
+
+fn draw_ambient_swatch_chip(ui: &mut egui::Ui, label: &str, swatch: Color32, active: bool) -> bool {
+    let font = FontId::proportional(theme::text::MICRO);
+    let text_col = if active { theme::INK } else { theme::DIM };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_col);
+    let chip_w = (galley.size().x + 24.0).ceil();
+    let chip_h = 22.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, chip_h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(54, 72, 118, 205)
+        } else if resp.hovered() {
+            Color32::from_rgba_unmultiplied(40, 50, 82, 170)
+        } else {
+            theme::GLASS_LO
+        };
+        let stroke = if active {
+            Stroke::new(1.0_f32, swatch)
+        } else {
+            Stroke::new(1.0_f32, theme::EDGE)
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(8), fill);
+        p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+        let dot_center = pos2(rect.left() + 9.0, rect.center().y);
+        p.circle_filled(dot_center, 3.2, swatch);
+        p.galley(
+            pos2(rect.left() + 16.5, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_col,
+        );
+    }
+    resp.clicked()
 }
 
 fn toggle_chip(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
@@ -6918,6 +8361,7 @@ mod tests {
         });
 
         for (mode, expanded) in [
+            (DecomposeModeChoice::IndustrialV4, true),
             (DecomposeModeChoice::IndustrialV3, true),
             (DecomposeModeChoice::HybridCloud, true),
             (DecomposeModeChoice::LocalFast, false),
@@ -6925,6 +8369,7 @@ mod tests {
             state.decompose_mode = mode;
             state.decompose_mode_user_locked = true;
             state.decompose_report_expanded = expanded;
+            state.soft_ik_enabled = mode == DecomposeModeChoice::IndustrialV4;
             let mut used_bottom = 0.0_f32;
             let out = ctx.run(raw_input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -7193,5 +8638,143 @@ mod tests {
         state.select_decompose_profile_auto();
         assert!(state.selected_profile_id.is_empty());
         assert!(state.decompose_model.is_empty());
+    }
+
+    #[test]
+    fn soulrig_v4_soft_ik_gestures_gaze_preserve_ambient_and_industrial_v4_controls() {
+        let creds: Arc<dyn CredentialProvider> = Arc::new(DummyCreds);
+        let mut state = RigStudioState::new(false, creds);
+        let audio = NativeAudioEngine::new();
+        let ctx = egui::Context::default();
+        let (doc, _, _) = studio_rig::create_demo_rig("SoulRig v4 联调测试", None).unwrap();
+        state.install_document(doc);
+
+        // 1. 13 套动作含 heart_hands / point_explain / gentle_stretch，且播动作时不吞噬鼠标追视
+        let clips = builtin_motion_clips();
+        assert_eq!(clips.len(), 13);
+        let heart = clips
+            .iter()
+            .find(|c| c.id == "heart_hands")
+            .expect("v4 heart_hands clip")
+            .clone();
+        assert!(clips.iter().any(|c| c.id == "point_explain"));
+        assert!(clips.iter().any(|c| c.id == "gentle_stretch"));
+
+        state.gaze_follow_enabled = true;
+        state.behavior.set_look_target(0.85, -0.45);
+        state.play_motion_clip(heart);
+
+        let mut sim_t = 0.0_f64;
+        for _ in 0..25 {
+            sim_t += 1.0 / 60.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(sim_t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = state.step_and_evaluate(ctx, &audio);
+                },
+            );
+        }
+        let gaze_x = state
+            .runtime
+            .params
+            .get(PARAM_EYE_BALL_X)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            gaze_x > 0.35,
+            "playing v4 motion must NOT swallow mouse gaze tracking, got ParamEyeBallX={gaze_x}"
+        );
+
+        // 2. Soft-IK 拖手写参 + 归位平滑收敛
+        state.motion_player.stop(0.0);
+        state.soft_ik_enabled = true;
+        state.apply_soft_ik_target(IkArmSide::Left, 0.55, 0.45, 1.0);
+        assert!((state.base_params[PARAM_ARM_L_IK_WEIGHT] - 1.0).abs() < 1e-4);
+        state.reset_arms_and_ik();
+        assert!(state.ik_returning_l && state.ik_returning_r);
+        for _ in 0..90 {
+            sim_t += 1.0 / 60.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(sim_t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = state.step_and_evaluate(ctx, &audio);
+                },
+            );
+            if !state.ik_returning_l && !state.ik_returning_r {
+                break;
+            }
+        }
+        assert!(!state.ik_returning_l && !state.ik_returning_r);
+        assert!(state.base_params[PARAM_ARM_L_IK_WEIGHT].abs() < 1e-4);
+
+        // 3. 6 套手势 80ms 挤压拉伸过渡（左/右独立与联动）
+        state.gesture_hand_scope = GestureHandScope::Left;
+        state.trigger_hand_gesture(2); // 比心
+        assert!(state.gesture_l.is_transitioning());
+        assert_eq!(state.gesture_target_l, 2);
+        assert_eq!(state.gesture_target_r, 0);
+        for _ in 0..15 {
+            sim_t += 1.0 / 60.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(sim_t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = state.step_and_evaluate(ctx, &audio);
+                },
+            );
+        }
+        assert!(!state.gesture_l.is_transitioning());
+        let gl_final = state
+            .runtime
+            .params
+            .get(PARAM_HAND_L_GESTURE)
+            .copied()
+            .unwrap_or(0.0);
+        assert!((gl_final - 2.0).abs() < 1e-3, "got {gl_final}");
+
+        // 4. 4 档环境光色乘配置非中性验证
+        assert!(AmbientLightPreset::Natural.to_config().is_neutral());
+        for p in [
+            AmbientLightPreset::Moonlight,
+            AmbientLightPreset::CyanMorning,
+            AmbientLightPreset::ObsidianCool,
+        ] {
+            assert!(!p.to_config().is_neutral());
+        }
+        state.set_ambient_preset(AmbientLightPreset::Moonlight);
+        assert_eq!(state.ambient_preset, AmbientLightPreset::Moonlight);
+
+        // 5. industrial_v4 插件自动识别（指向 soulrig_v4_industrial_decomposer.py，无硬编码私密路径）
+        let v4_plugin = RigPluginItemDto {
+            id: "soulrig-industrial-v4".to_owned(),
+            name: "SoulRig v4 60-80层工业拆层引擎".to_owned(),
+            version: "4.0.0".to_owned(),
+            kind: RigPluginKind::Decomposer,
+            enabled: true,
+            description: "60-80层 + 球形关节 + 6套手势".to_owned(),
+            config: json!({
+                "industrial_engine": "soulrig_v4",
+                "decomposer_script": "scripts/soulrig_v4_industrial_decomposer.py",
+                "default_max_dim": 1536
+            }),
+            has_command: false,
+        };
+        assert!(is_industrial_v4_plugin(&v4_plugin));
+        assert!(!is_industrial_v3_plugin(&v4_plugin));
+        state.handle_rig_reply(
+            "http://127.0.0.1:47321",
+            BgReply::PluginsLoaded(Ok(("plugins".to_owned(), vec![v4_plugin]))),
+        );
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::IndustrialV4);
+        assert_eq!(state.selected_decomposer_plugin_id, "soulrig-industrial-v4");
+        assert_eq!(state.decompose_mode.api_value(), "industrial_v4");
     }
 }
