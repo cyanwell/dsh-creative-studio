@@ -1,6 +1,6 @@
 [package]
 name = "studio-rig"
-version = "4.3.0"
+version = "4.3.1"
 edition = "2024"
 license = "MIT"
 description = "SoulRig: pure Rust Clean-room 2D character rigging, PSD, mesh, physics, raster & OpenGL core engine"

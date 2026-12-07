@@ -91,6 +91,11 @@ pub struct CanvasUpdateAck {
     pub selection_count: u64,
 }
 
+/// 恒定时间字节切片比较（包装 `subtle::ConstantTimeEq`，供 Core 与 Server 令牌校验复用）。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    bool::from(a.ct_eq(b))
+}
+
 impl StudioCore {
     /// 接收一份画布推送。
     ///
@@ -407,6 +412,7 @@ fn ordered_model_options(
     }
     ordered
 }
+
 impl StudioCore {
     pub fn open_default() -> Result<Self, CoreError> {
         let data_dir = resolve_data_dir()?;

@@ -1,6 +1,6 @@
 [package]
 name = "prompt-workbench"
-version = "4.3.0"
+version = "4.3.1"
 edition = "2021"
 license = "MIT"
 description = "Pure Rust prompt catalog, parser, importer, and compiler for dsh-creative-studio"

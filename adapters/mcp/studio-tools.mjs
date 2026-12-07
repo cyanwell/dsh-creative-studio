@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto'
 
 export const DEFAULT_ORIGIN = 'http://127.0.0.1:47321'
 export const SERVER_NAME = 'creative-studio'
-export const SERVER_VERSION = '0.3.0'
+export const SERVER_VERSION = '4.3.1'
 
 const JSON_LIMIT = 4 * 1024 * 1024
 const MIDI_RENDER_JSON_LIMIT = 32 * 1024 * 1024
@@ -95,7 +95,11 @@ export function sniffImage(bytes) {
 export const TOOLS = JSON.parse(readFileSync(new URL('./tools.json', import.meta.url), 'utf8'))
 
 export function createStudioClient(options = {}) {
-  const origin = options.origin || resolveOrigin(options.env)
+  const env = options.env || process.env
+  const origin = options.origin || resolveOrigin(env)
+  const agentToken = typeof options.agentToken === 'string'
+    ? options.agentToken.trim()
+    : (typeof env?.STUDIO_AGENT_TOKEN === 'string' ? env.STUDIO_AGENT_TOKEN.trim() : '')
   const fetchImpl = options.fetchImpl || globalThis.fetch
   const timeoutMs = options.timeoutMs || 45000
   const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
@@ -108,7 +112,9 @@ export function createStudioClient(options = {}) {
       throw new StudioIssue('invalid_request', '路由不在 agent 通道内：' + url.pathname)
     }
     // ★ 不设 Origin 头：Core 的 agent 通道见到 Origin 就当浏览器拒掉。
+    // 若用户通过 STUDIO_AGENT_TOKEN 启用了写操作分级鉴权，自动附带 X-Studio-Agent-Token。
     const headers = { Accept: accept, 'X-Request-Id': randomUUID() }
+    if (agentToken) headers['X-Studio-Agent-Token'] = agentToken
     let payload
     if (form) payload = form
     else if (body !== undefined) {

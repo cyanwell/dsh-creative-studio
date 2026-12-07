@@ -1056,6 +1056,12 @@ impl DecomposeModeChoice {
             Self::LocalFast => "本地",
         }
     }
+
+    /// 是否会产生云端图像上传与外部 API 调用费用。
+    /// `LocalFast` 为纯本地免费模式，绝不上传原图。
+    const fn uses_cloud(self) -> bool {
+        !matches!(self, Self::LocalFast)
+    }
 }
 
 /// 工业 31 层 v3 / 60-80 层 v4 五路遮挡完整底板胶囊元数据：(slot, 短名, 完整说明)
@@ -1501,6 +1507,30 @@ enum BannerTone {
     Err,
 }
 
+/// 待用户显式确认的云端图像上传 / API 计费操作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingCloudAction {
+    DecomposeImage {
+        origin: String,
+        path: PathBuf,
+        mode: DecomposeModeChoice,
+        target_max_dim: u32,
+        profile_id: Option<String>,
+        model: Option<String>,
+        plugin_id: Option<String>,
+    },
+    AvLoopSubmitI2v {
+        origin: String,
+        profile_id: String,
+        model: Option<String>,
+        prompt: String,
+        frame_job_id: String,
+        frame_asset_id: String,
+        duration_seconds: u32,
+        fps: u32,
+    },
+}
+
 pub struct RigStudioState {
     has_gl: bool,
     bg_tx: mpsc::Sender<BgRequest>,
@@ -1589,12 +1619,18 @@ pub struct RigStudioState {
     decompose_mode: DecomposeModeChoice,
     decompose_mode_user_locked: bool,
     plugins_loaded: bool,
+    available_industrial_plugin_hint: Option<String>,
     selected_profile_id: String,
     decompose_model: String,
     selected_decomposer_plugin_id: String,
     last_decompose_report: Option<DecomposeReportDto>,
     decompose_report_expanded: bool,
     recent_decompose_warn_project: Option<(String, usize)>,
+
+    // 云端图像上传与 API 费用确认弹窗状态
+    pending_cloud_action: Option<PendingCloudAction>,
+    cloud_upload_session_approved: bool,
+    cloud_consent_remember_checked: bool,
 
     // v4.3 三大工位状态：工位 ① 精品微动 / 工位 ② 透明循环视频舞台 / 工位 ③ PSD 80层初稿拆分台
     pub workstation: RigWorkstation,
@@ -1688,15 +1724,19 @@ impl RigStudioState {
             lip_level_display: 0.0,
             gif_motion_idx: 0,
             last_export_summary: String::new(),
-            decompose_mode: DecomposeModeChoice::HybridCloud,
+            decompose_mode: DecomposeModeChoice::LocalFast,
             decompose_mode_user_locked: false,
             plugins_loaded: false,
+            available_industrial_plugin_hint: None,
             selected_profile_id: String::new(),
             decompose_model: String::new(),
             selected_decomposer_plugin_id: String::new(),
             last_decompose_report: None,
             decompose_report_expanded: true,
             recent_decompose_warn_project: None,
+            pending_cloud_action: None,
+            cloud_upload_session_approved: false,
+            cloud_consent_remember_checked: false,
             workstation: RigWorkstation::MicroMotion,
             last_microrig_receipt: None,
             avloop_frame_job_id: String::new(),
@@ -2063,14 +2103,10 @@ impl RigStudioState {
                             && self.decompose_mode == DecomposeModeChoice::IndustrialV3
                             && !self.plugins.iter().any(|p| p.enabled && is_industrial_v3_plugin(p))))
                 {
-                    if self.plugins.iter().any(|p| p.enabled && is_industrial_v4_plugin(p)) {
-                        self.decompose_mode = DecomposeModeChoice::IndustrialV4;
-                    } else if self.plugins.iter().any(|p| p.enabled && is_industrial_v3_plugin(p)) {
-                        self.decompose_mode = DecomposeModeChoice::IndustrialV3;
-                    } else {
-                        self.decompose_mode = DecomposeModeChoice::HybridCloud;
-                    }
+                    // 禁用工业云端插件后安全回退至纯本地免费模式，绝不静默切换至其它云端模式
+                    self.decompose_mode = DecomposeModeChoice::LocalFast;
                 }
+                self.sync_default_industrial_v3_from_plugins();
                 self.set_banner(
                     BannerTone::Ok,
                     format!(
@@ -2491,39 +2527,46 @@ impl RigStudioState {
         {
             self.selected_decomposer_plugin_id.clear();
         }
-        if let Some(v4) = self
+        let enabled_v4 = self
             .plugins
             .iter()
             .find(|p| p.enabled && is_industrial_v4_plugin(p))
-        {
-            if !self.decompose_mode_user_locked {
-                self.decompose_mode = DecomposeModeChoice::IndustrialV4;
-            }
-            if self.decompose_mode == DecomposeModeChoice::IndustrialV4
-                && self.selected_decomposer_plugin_id.is_empty()
-            {
-                self.selected_decomposer_plugin_id = v4.id.clone();
-            }
-        } else if let Some(v3) = self
+            .map(|p| (p.id.clone(), p.name.clone()));
+        let enabled_v3 = self
             .plugins
             .iter()
             .find(|p| p.enabled && is_industrial_v3_plugin(p))
-        {
-            if !self.decompose_mode_user_locked {
-                self.decompose_mode = DecomposeModeChoice::IndustrialV3;
+            .map(|p| (p.id.clone(), p.name.clone()));
+
+        // 仅记录已启用的高级拆层插件可用状态供提示，绝不在用户未主动切换前静默升级为云端模式。
+        self.available_industrial_plugin_hint = match (&enabled_v4, &enabled_v3) {
+            (Some((_, name)), _) => Some(name.clone()),
+            (None, Some((_, name))) => Some(name.clone()),
+            (None, None) => None,
+        };
+
+        // 仅当用户当前已处于对应工业拆层模式时自动补全其插件 ID；
+        // 若所选工业插件均已失效且未锁定，安全回退至纯本地免费的 LocalFast。
+        match self.decompose_mode {
+            DecomposeModeChoice::IndustrialV4 => {
+                if let Some((v4_id, _)) = enabled_v4 {
+                    if self.selected_decomposer_plugin_id.is_empty() {
+                        self.selected_decomposer_plugin_id = v4_id;
+                    }
+                } else if !self.decompose_mode_user_locked {
+                    self.decompose_mode = DecomposeModeChoice::LocalFast;
+                }
             }
-            if self.decompose_mode == DecomposeModeChoice::IndustrialV3
-                && self.selected_decomposer_plugin_id.is_empty()
-            {
-                self.selected_decomposer_plugin_id = v3.id.clone();
+            DecomposeModeChoice::IndustrialV3 => {
+                if let Some((v3_id, _)) = enabled_v3 {
+                    if self.selected_decomposer_plugin_id.is_empty() {
+                        self.selected_decomposer_plugin_id = v3_id;
+                    }
+                } else if !self.decompose_mode_user_locked {
+                    self.decompose_mode = DecomposeModeChoice::LocalFast;
+                }
             }
-        } else if !self.decompose_mode_user_locked
-            && matches!(
-                self.decompose_mode,
-                DecomposeModeChoice::IndustrialV4 | DecomposeModeChoice::IndustrialV3
-            )
-        {
-            self.decompose_mode = DecomposeModeChoice::HybridCloud;
+            DecomposeModeChoice::LocalFast | DecomposeModeChoice::HybridCloud => {}
         }
     }
 
@@ -2629,22 +2672,6 @@ impl RigStudioState {
         audio_engine: &NativeAudioEngine,
         profiles: &[Profile],
     ) {
-        let has_enabled_v4 = self
-            .plugins
-            .iter()
-            .any(|p| p.enabled && is_industrial_v4_plugin(p));
-        let allow_auto_industrial_v3 = !self.plugins_loaded
-            || self
-                .plugins
-                .iter()
-                .any(|p| p.enabled && is_industrial_v3_plugin(p));
-        if !self.decompose_mode_user_locked && profiles.iter().any(profile_supports_cloud_edit) {
-            if has_enabled_v4 {
-                self.decompose_mode = DecomposeModeChoice::IndustrialV4;
-            } else if allow_auto_industrial_v3 {
-                self.decompose_mode = DecomposeModeChoice::IndustrialV3;
-            }
-        }
         self.apply_pending_physics_edit();
         self.handle_file_drop(ui.ctx(), origin);
         self.draw_toolbar(ui, origin, profiles);
@@ -2692,6 +2719,8 @@ impl RigStudioState {
                 },
             );
         });
+
+        self.draw_cloud_consent_dialog(ui.ctx());
     }
 
     fn handle_file_drop(&mut self, ctx: &egui::Context, origin: &str) {
@@ -2790,36 +2819,7 @@ impl RigStudioState {
             );
             return;
         }
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("单图拆层角色")
-            .to_owned();
         let mode = self.decompose_mode;
-        let progress_msg = match mode {
-            DecomposeModeChoice::IndustrialV4 => {
-                format!("正在执行工业 v4 60-80 层拆件与自动绑定「{name}」（球形关节 + 6 套独立手势 + SAM），请稍候…")
-            }
-            DecomposeModeChoice::IndustrialV3 => {
-                format!("正在执行工业 31 层 v3 拆件与自动绑定「{name}」（5 底板 + 本机 See-through SAM），请稍候…")
-            }
-            DecomposeModeChoice::HybridCloud => {
-                format!("正在端云拆层与自动绑定「{name}」，请稍候…")
-            }
-            DecomposeModeChoice::LocalFast => {
-                format!("正在纯本地极速拆层与自动绑定「{name}」，请稍候…")
-            }
-        };
-        self.decompose_in_flight = true;
-        self.set_banner(BannerTone::Info, progress_msg);
-
-        let reply_tx = self.reply_tx.clone();
-        let credentials = Arc::clone(&self.credential_provider);
-        let origin_owned = origin.to_owned();
-        let path_owned = path.to_path_buf();
-        let mode_owned = mode.api_value().to_owned();
         let target_max_dim = self.resolve_decompose_target_max_dim();
         let profile_id_opt = {
             let trimmed = self.selected_profile_id.trim();
@@ -2845,6 +2845,93 @@ impl RigStudioState {
                 Some(trimmed.to_owned())
             }
         };
+
+        // 云端拆层模式（HybridCloud / IndustrialV3 / IndustrialV4）在未获本会话同意前必须弹出明确确认框，
+        // 绝不静默上传本地图像或触发第三方云端 API 计费。
+        if mode.uses_cloud() && !self.cloud_upload_session_approved {
+            self.pending_cloud_action = Some(PendingCloudAction::DecomposeImage {
+                origin: origin.to_owned(),
+                path: path.to_path_buf(),
+                mode,
+                target_max_dim,
+                profile_id: profile_id_opt,
+                model: model_opt,
+                plugin_id: plugin_id_opt,
+            });
+            self.cloud_consent_remember_checked = false;
+            self.set_banner(
+                BannerTone::Warn,
+                format!(
+                    "「{}」模式会将原图上传至已配置云端渠道并可能产生 API 费用，请在弹窗中确认后继续。",
+                    mode.label()
+                ),
+            );
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            return;
+        }
+
+        self.execute_decompose_image_now(
+            ctx,
+            origin,
+            path,
+            mode,
+            target_max_dim,
+            profile_id_opt,
+            model_opt,
+            plugin_id_opt,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_decompose_image_now(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        origin: &str,
+        path: &Path,
+        mode: DecomposeModeChoice,
+        target_max_dim: u32,
+        profile_id_opt: Option<String>,
+        model_opt: Option<String>,
+        plugin_id_opt: Option<String>,
+    ) {
+        if self.decompose_in_flight {
+            self.set_banner(
+                BannerTone::Warn,
+                "当前正在拆层，请等待本次完成后再发起新任务。",
+            );
+            return;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("单图拆层角色")
+            .to_owned();
+        let progress_msg = match mode {
+            DecomposeModeChoice::IndustrialV4 => {
+                format!("正在执行工业 v4 60-80 层拆件与自动绑定「{name}」（球形关节 + 6 套独立手势 + SAM），请稍候…")
+            }
+            DecomposeModeChoice::IndustrialV3 => {
+                format!("正在执行工业 31 层 v3 拆件与自动绑定「{name}」（5 底板 + 本机 See-through SAM），请稍候…")
+            }
+            DecomposeModeChoice::HybridCloud => {
+                format!("正在端云拆层与自动绑定「{name}」，请稍候…")
+            }
+            DecomposeModeChoice::LocalFast => {
+                format!("正在纯本地极速拆层与自动绑定「{name}」，请稍候…")
+            }
+        };
+        self.decompose_in_flight = true;
+        self.set_banner(BannerTone::Info, progress_msg);
+
+        let reply_tx = self.reply_tx.clone();
+        let credentials = Arc::clone(&self.credential_provider);
+        let origin_owned = origin.to_owned();
+        let path_owned = path.to_path_buf();
+        let mode_owned = mode.api_value().to_owned();
         let repaint_ctx = ctx.cloned();
 
         match thread::Builder::new()
@@ -2878,6 +2965,285 @@ impl RigStudioState {
                     format!("启动单图拆层后台线程失败：{err}"),
                 );
             }
+        }
+    }
+
+    fn request_avloop_i2v(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        origin: &str,
+        profiles: &[Profile],
+    ) {
+        let pid = if self.selected_profile_id.trim().is_empty() {
+            profiles
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| "default".to_owned())
+        } else {
+            self.selected_profile_id.trim().to_owned()
+        };
+        let model_opt = {
+            let m = self.decompose_model.trim();
+            (!m.is_empty()).then(|| m.to_owned())
+        };
+        let prompt = self.avloop_loop_prompt.clone();
+        let frame_job_id = self.avloop_frame_job_id.trim().to_owned();
+        let frame_asset_id = self.avloop_frame_asset_id.trim().to_owned();
+        let duration_seconds = self.avloop_duration_secs.max(3);
+        let fps = self.avloop_fps;
+
+        if !self.cloud_upload_session_approved {
+            self.pending_cloud_action = Some(PendingCloudAction::AvLoopSubmitI2v {
+                origin: origin.to_owned(),
+                profile_id: pid,
+                model: model_opt,
+                prompt,
+                frame_job_id,
+                frame_asset_id,
+                duration_seconds,
+                fps,
+            });
+            self.cloud_consent_remember_checked = false;
+            self.set_banner(
+                BannerTone::Warn,
+                "首尾帧锁死 I2V 将把锚点图像发送至已配置云端视频渠道并可能产生 API 费用，请在弹窗中确认后继续。",
+            );
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            return;
+        }
+
+        self.execute_avloop_i2v_now(
+            origin.to_owned(),
+            pid,
+            model_opt,
+            prompt,
+            frame_job_id,
+            frame_asset_id,
+            duration_seconds,
+            fps,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_avloop_i2v_now(
+        &mut self,
+        origin: String,
+        profile_id: String,
+        model: Option<String>,
+        prompt: String,
+        frame_job_id: String,
+        frame_asset_id: String,
+        duration_seconds: u32,
+        fps: u32,
+    ) {
+        self.set_banner(
+            BannerTone::Info,
+            "正在提交首尾帧锁死 (first_frame = last_frame) 循环视频 I2V 任务…",
+        );
+        self.send_bg(BgRequest::AvLoopSubmitI2v {
+            origin,
+            profile_id,
+            model,
+            prompt,
+            frame_job_id,
+            frame_asset_id,
+            duration_seconds,
+            fps,
+        });
+    }
+
+    fn confirm_pending_cloud_action(&mut self, ctx: Option<&egui::Context>) -> bool {
+        let Some(action) = self.pending_cloud_action.take() else {
+            return false;
+        };
+        if self.cloud_consent_remember_checked {
+            self.cloud_upload_session_approved = true;
+        }
+        self.cloud_consent_remember_checked = false;
+        match action {
+            PendingCloudAction::DecomposeImage {
+                origin,
+                path,
+                mode,
+                target_max_dim,
+                profile_id,
+                model,
+                plugin_id,
+            } => {
+                self.execute_decompose_image_now(
+                    ctx,
+                    &origin,
+                    &path,
+                    mode,
+                    target_max_dim,
+                    profile_id,
+                    model,
+                    plugin_id,
+                );
+            }
+            PendingCloudAction::AvLoopSubmitI2v {
+                origin,
+                profile_id,
+                model,
+                prompt,
+                frame_job_id,
+                frame_asset_id,
+                duration_seconds,
+                fps,
+            } => {
+                self.execute_avloop_i2v_now(
+                    origin,
+                    profile_id,
+                    model,
+                    prompt,
+                    frame_job_id,
+                    frame_asset_id,
+                    duration_seconds,
+                    fps,
+                );
+            }
+        }
+        true
+    }
+
+    fn cancel_pending_cloud_action(&mut self) {
+        self.pending_cloud_action = None;
+        self.cloud_consent_remember_checked = false;
+        self.set_banner(
+            BannerTone::Info,
+            "已取消云端上传操作，未发送任何图像数据或 API 计费请求。",
+        );
+    }
+
+    fn draw_cloud_consent_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_cloud_action.clone() else {
+            return;
+        };
+        let mut action_confirm = false;
+        let mut action_cancel = false;
+
+        let (op_title, target_desc, channel_desc) = match &pending {
+            PendingCloudAction::DecomposeImage {
+                path,
+                mode,
+                profile_id,
+                model,
+                plugin_id,
+                ..
+            } => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("所选图片");
+                let ch = profile_id
+                    .as_deref()
+                    .unwrap_or("自动首选（已配置支持图像编辑的云端渠道）");
+                let mdl = model.as_deref().unwrap_or("渠道默认编辑模型");
+                let plg = plugin_id
+                    .as_deref()
+                    .map(|p| format!(" · 插件 {p}"))
+                    .unwrap_or_default();
+                (
+                    format!("单图云端拆层（{}）", mode.label()),
+                    format!("待上传图像：{file_name}"),
+                    format!("目标渠道：{ch} · 模型：{mdl}{plg}"),
+                )
+            }
+            PendingCloudAction::AvLoopSubmitI2v {
+                profile_id,
+                model,
+                frame_job_id,
+                frame_asset_id,
+                duration_seconds,
+                fps,
+                ..
+            } => {
+                let mdl = model.as_deref().unwrap_or("渠道默认视频模型");
+                (
+                    "工位 ② 首尾帧锁死云端图生视频 (I2V)".to_owned(),
+                    format!("图库锚点：{frame_job_id} / {frame_asset_id}（{duration_seconds}s @ {fps}fps）"),
+                    format!("目标渠道：{profile_id} · 模型：{mdl}"),
+                )
+            }
+        };
+
+        egui::Window::new("云端图像上传与 API 费用确认")
+            .id(egui::Id::new("rig_cloud_upload_consent_modal"))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(448.0)
+            .min_width(448.0)
+            .max_width(448.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(18, 22, 38, 248))
+                    .stroke(Stroke::new(1.4_f32, theme::WARN))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(format!("即将执行：{op_title}"))
+                        .size(13.5)
+                        .strong()
+                        .color(theme::WARN),
+                );
+                ui.label(
+                    RichText::new(
+                        "该操作会将您的图像发送至已配置的第三方云端渠道进行处理，并可能按对应服务商费率产生 API 调用费用。未点击「确认并继续」前不会上传任何数据。",
+                    )
+                    .size(11.5)
+                    .color(theme::INK),
+                );
+
+                egui::Frame::new()
+                    .fill(theme::GLASS_LO)
+                    .stroke(Stroke::new(1.0_f32, theme::EDGE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&target_desc).size(11.0).color(theme::INK));
+                        ui.label(RichText::new(&channel_desc).size(10.5).color(theme::DIM));
+                    });
+
+                ui.label(
+                    RichText::new(
+                        "提示：如需 100% 纯本地免费且不上传原图，请点击「取消」并选择「本地 (LocalFast)」模式或使用工位 ① 精品微动立绘。",
+                    )
+                    .size(10.5)
+                    .color(theme::FAINT),
+                );
+
+                ui.checkbox(
+                    &mut self.cloud_consent_remember_checked,
+                    RichText::new("本次会话不再提醒（关闭桌面端后自动重置）")
+                        .size(11.0)
+                        .color(theme::DIM),
+                );
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::primary_button(ui, "确认并继续", true, vec2(116.0, 28.0)).clicked()
+                        {
+                            action_confirm = true;
+                        }
+                        if theme::pill_button(ui, "取消", false, vec2(84.0, 28.0)).clicked() {
+                            action_cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if action_confirm {
+            self.confirm_pending_cloud_action(Some(ctx));
+        } else if action_cancel {
+            self.cancel_pending_cloud_action();
         }
     }
 
@@ -3529,6 +3895,15 @@ impl RigStudioState {
                             }
 
                             let cloud_active = self.decompose_mode != DecomposeModeChoice::LocalFast;
+                            if !cloud_active {
+                                let hint_text = match &self.available_industrial_plugin_hint {
+                                    Some(name) => {
+                                        format!("纯本地免费 · 检测到可用高级插件「{name}」，可按需手动切换")
+                                    }
+                                    None => "纯本地免费 · 默认不上传原图".to_owned(),
+                                };
+                                draw_tiny_tag(ui, &hint_text, RIG_MINT);
+                            }
                             ui.label(
                                 RichText::new("渠道")
                                     .size(10.5)
@@ -3731,32 +4106,7 @@ impl RigStudioState {
             });
         }
         if trigger_avloop_i2v {
-            let pid = if self.selected_profile_id.trim().is_empty() {
-                profiles
-                    .first()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| "default".to_owned())
-            } else {
-                self.selected_profile_id.trim().to_owned()
-            };
-            let model_opt = {
-                let m = self.decompose_model.trim();
-                (!m.is_empty()).then(|| m.to_owned())
-            };
-            self.set_banner(
-                BannerTone::Info,
-                "正在提交首尾帧锁死 (first_frame = last_frame) 循环视频 I2V 任务…",
-            );
-            self.send_bg(BgRequest::AvLoopSubmitI2v {
-                origin: origin.to_owned(),
-                profile_id: pid,
-                model: model_opt,
-                prompt: self.avloop_loop_prompt.clone(),
-                frame_job_id: self.avloop_frame_job_id.trim().to_owned(),
-                frame_asset_id: self.avloop_frame_asset_id.trim().to_owned(),
-                duration_seconds: self.avloop_duration_secs.max(3),
-                fps: self.avloop_fps,
-            });
+            self.request_avloop_i2v(Some(ui.ctx()), origin, profiles);
         }
         if trigger_avloop_pack_rig && !self.selected_project_id.is_empty() {
             let rig_name = self
@@ -8949,6 +9299,14 @@ mod tests {
                 state.handle_file_drop(ctx, &mock_origin);
             },
         );
+        // A1：云端模式在未确认前必须先进入确认弹窗拦截，绝不静默发请求
+        assert!(
+            state.pending_cloud_action.is_some(),
+            "HybridCloud drop must trigger cloud consent dialog before uploading"
+        );
+        assert!(!state.decompose_in_flight);
+        assert!(state.confirm_pending_cloud_action(Some(&ctx)));
+        assert!(state.pending_cloud_action.is_none());
         assert!(state.decompose_in_flight);
         assert!(state.banner_text.contains("正在端云拆层与自动绑定"));
         assert!(rx.try_recv().is_err());
@@ -9441,7 +9799,8 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<BgRequest>();
         state.bg_tx = tx;
 
-        // 1. 收到启用的 seethrough-industrial-v3 插件后自动默认选中 IndustrialV3 与插件 ID
+        // 1. 收到启用的 seethrough-industrial-v3 插件后仅记录提示，绝不静默切离纯本地 LocalFast；
+        //    用户主动切换到 IndustrialV3 时才自动绑定插件 ID 与默认分辨率 1536。
         state.handle_rig_reply(
             "http://127.0.0.1:47321",
             BgReply::PluginsLoaded(Ok((
@@ -9461,6 +9820,9 @@ mod tests {
                 }],
             ))),
         );
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::LocalFast);
+        assert!(state.available_industrial_plugin_hint.is_some());
+        state.select_decompose_mode(DecomposeModeChoice::IndustrialV3);
         assert_eq!(state.decompose_mode, DecomposeModeChoice::IndustrialV3);
         assert_eq!(state.selected_decomposer_plugin_id, "seethrough-industrial-v3");
         assert_eq!(state.resolve_decompose_target_max_dim(), 1536);
@@ -9518,6 +9880,12 @@ mod tests {
 
         let ctx = egui::Context::default();
         state.submit_decompose_image(Some(&ctx), &mock_origin, &png_path);
+        assert!(
+            state.pending_cloud_action.is_some(),
+            "IndustrialV3 submit must await cloud consent confirmation"
+        );
+        assert!(!state.decompose_in_flight);
+        assert!(state.confirm_pending_cloud_action(Some(&ctx)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while state.decompose_in_flight && Instant::now() < deadline {
             state.poll(&mock_origin, &audio);
@@ -9631,6 +9999,9 @@ mod tests {
             "http://127.0.0.1:47321",
             BgReply::PluginsLoaded(Ok(("D:/studio/rig-plugins".to_owned(), vec![v3_plugin.clone()]))),
         );
+        // 加载插件不得静默切离 LocalFast；显式选择 IndustrialV3 后才关联插件并启用 1536
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::LocalFast);
+        state.select_decompose_mode(DecomposeModeChoice::IndustrialV3);
         assert_eq!(state.decompose_mode, DecomposeModeChoice::IndustrialV3);
         assert_eq!(state.selected_decomposer_plugin_id, "seethrough-industrial-v3");
         assert_eq!(state.resolve_decompose_target_max_dim(), 1536);
@@ -9641,7 +10012,7 @@ mod tests {
         assert!(state.selected_decomposer_plugin_id.is_empty());
         assert_eq!(state.resolve_decompose_target_max_dim(), 1024);
 
-        // 切回 IndustrialV3 重新自动绑定 v3 插件，再通过 PluginToggled 禁用之 -> 必须清空选中插件 ID
+        // 切回 IndustrialV3 重新自动绑定 v3 插件，再通过 PluginToggled 禁用之 -> 必须清空选中插件 ID 并回退 LocalFast
         state.select_decompose_mode(DecomposeModeChoice::IndustrialV3);
         assert_eq!(state.selected_decomposer_plugin_id, "seethrough-industrial-v3");
         let mut disabled_v3 = v3_plugin;
@@ -9655,9 +10026,9 @@ mod tests {
             state.selected_decomposer_plugin_id.is_empty(),
             "disabling selected decomposer plugin must clear selected_decomposer_plugin_id"
         );
-        assert_eq!(state.decompose_mode, DecomposeModeChoice::HybridCloud);
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::LocalFast);
 
-        // 显式禁用 v3 插件后，即使存在支持云端编辑的 profile，draw() 也不应把模式强行切回 IndustrialV3
+        // 显式禁用 v3 插件后，即使存在支持云端编辑的 profile，draw() 也不应把模式强行切回云端模式
         let ctx = egui::Context::default();
         let profiles = vec![sync_profile];
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -9667,8 +10038,8 @@ mod tests {
         });
         assert_eq!(
             state.decompose_mode,
-            DecomposeModeChoice::HybridCloud,
-            "draw() must not force IndustrialV3 when v3 plugin is disabled"
+            DecomposeModeChoice::LocalFast,
+            "draw() must not force cloud decompose mode when user has not opted in"
         );
 
         // 切回“自动首选”渠道应同时清空 decompose_model
@@ -9812,9 +10183,180 @@ mod tests {
             "http://127.0.0.1:47321",
             BgReply::PluginsLoaded(Ok(("plugins".to_owned(), vec![v4_plugin]))),
         );
+        // 加载 v4 插件仅记录提示，绝不静默升级默认拆层模式；用户主动切换后才绑定 v4 插件
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::LocalFast);
+        assert!(state.available_industrial_plugin_hint.is_some());
+        state.select_decompose_mode(DecomposeModeChoice::IndustrialV4);
         assert_eq!(state.decompose_mode, DecomposeModeChoice::IndustrialV4);
         assert_eq!(state.selected_decomposer_plugin_id, "soulrig-industrial-v4");
         assert_eq!(state.decompose_mode.api_value(), "industrial_v4");
+    }
+
+    #[test]
+    fn a1_default_decompose_mode_is_local_fast_and_never_silently_upgrades_to_cloud() {
+        use crate::api::ModelCapabilities;
+
+        let creds: Arc<dyn CredentialProvider> = Arc::new(DummyCreds);
+        let mut state = RigStudioState::new(false, creds);
+        let audio = NativeAudioEngine::new();
+        let (tx, _rx) = mpsc::channel::<BgRequest>();
+        state.bg_tx = tx;
+
+        // 1. 新建 RigStudioState 默认拆层模式必须为纯本地免费的 LocalFast
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::LocalFast);
+        assert!(!state.decompose_mode.uses_cloud());
+        assert!(!state.cloud_upload_session_approved);
+        assert!(state.pending_cloud_action.is_none());
+
+        // 2. 加载已启用的 v4 与 v3 工业插件 + 支持云端编辑的 profile 并跑一帧 draw()，
+        //    仍必须保持 LocalFast，绝不静默切到任何云端模式
+        let v4_plugin = RigPluginItemDto {
+            id: "soulrig-industrial-v4".to_owned(),
+            name: "SoulRig v4 工业拆层引擎".to_owned(),
+            version: "4.0.0".to_owned(),
+            kind: RigPluginKind::Decomposer,
+            enabled: true,
+            description: "v4".to_owned(),
+            config: json!({ "industrial_engine": "soulrig_v4", "default_max_dim": 1536 }),
+            has_command: false,
+        };
+        state.handle_rig_reply(
+            "http://127.0.0.1:47321",
+            BgReply::PluginsLoaded(Ok(("plugins".to_owned(), vec![v4_plugin]))),
+        );
+        assert_eq!(state.decompose_mode, DecomposeModeChoice::LocalFast);
+        assert_eq!(
+            state.available_industrial_plugin_hint.as_deref(),
+            Some("SoulRig v4 工业拆层引擎")
+        );
+
+        let mut cloud_profile = Profile {
+            id: "cloud-edit".to_owned(),
+            label: "Cloud Edit".to_owned(),
+            provider: "openai-compat".to_owned(),
+            model: "gpt-image-edit".to_owned(),
+            credential_configured: Some(true),
+            ..Default::default()
+        };
+        cloud_profile.models.insert(
+            "gpt-image-edit".to_owned(),
+            ModelCapabilities {
+                edit_support: true,
+                edit_format: Some("openaiMultipart".to_owned()),
+                ..Default::default()
+            },
+        );
+        let cloud_profiles = vec![cloud_profile];
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                state.draw(ui, "http://127.0.0.1:47321", &audio, &cloud_profiles);
+            });
+        });
+        assert_eq!(
+            state.decompose_mode,
+            DecomposeModeChoice::LocalFast,
+            "draw() must never silently upgrade LocalFast to cloud decompose modes"
+        );
+    }
+
+    #[test]
+    fn a1_cloud_consent_dialog_blocks_until_confirmed_supports_cancel_and_session_remember() {
+        let dir = std::env::temp_dir().join(format!(
+            "soulrig_a1_consent_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_png = dir.join("sample.png");
+        std::fs::write(&fake_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+        let creds: Arc<dyn CredentialProvider> = Arc::new(DummyCreds);
+        let mut state = RigStudioState::new(false, creds);
+        let audio = NativeAudioEngine::new();
+        let (tx, rx) = mpsc::channel::<BgRequest>();
+        state.bg_tx = tx;
+        let ctx = egui::Context::default();
+
+        // 1. 触发三种云端拆层模式时均必须被确认弹窗拦截，不启动拆层、不发送请求；取消后清空待提交状态
+        for cloud_mode in [
+            DecomposeModeChoice::HybridCloud,
+            DecomposeModeChoice::IndustrialV3,
+            DecomposeModeChoice::IndustrialV4,
+        ] {
+            state.select_decompose_mode(cloud_mode);
+            state.submit_decompose_image(Some(&ctx), "http://127.0.0.1:47321", &fake_png);
+            assert!(
+                matches!(
+                    state.pending_cloud_action,
+                    Some(PendingCloudAction::DecomposeImage { mode, .. }) if mode == cloud_mode
+                ),
+                "mode {cloud_mode:?} must be held in pending_cloud_action before confirmation"
+            );
+            assert!(!state.decompose_in_flight);
+            assert!(rx.try_recv().is_err());
+
+            // 渲染弹窗一帧确保 UI 无 panic
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                state.draw_cloud_consent_dialog(ctx);
+            });
+
+            // 取消必须彻底清空待提交状态且不发任何请求
+            state.cancel_pending_cloud_action();
+            assert!(state.pending_cloud_action.is_none());
+            assert!(!state.decompose_in_flight);
+            assert!(!state.cloud_upload_session_approved);
+            assert!(rx.try_recv().is_err());
+        }
+
+        // 2. 工位 ② 云端 I2V 提交同样受确认弹窗拦截：取消清空，确认后才入队 BgRequest::AvLoopSubmitI2v
+        state.avloop_frame_job_id = "job-001".to_owned();
+        state.avloop_frame_asset_id = "asset-001".to_owned();
+        state.request_avloop_i2v(Some(&ctx), "http://127.0.0.1:47321", &[]);
+        assert!(matches!(
+            state.pending_cloud_action,
+            Some(PendingCloudAction::AvLoopSubmitI2v { .. })
+        ));
+        assert!(rx.try_recv().is_err());
+
+        state.cancel_pending_cloud_action();
+        assert!(state.pending_cloud_action.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // 再次发起并勾选「本次会话不再提醒」后确认放行
+        state.request_avloop_i2v(Some(&ctx), "http://127.0.0.1:47321", &[]);
+        assert!(state.pending_cloud_action.is_some());
+        state.cloud_consent_remember_checked = true;
+        assert!(state.confirm_pending_cloud_action(Some(&ctx)));
+        assert!(state.pending_cloud_action.is_none());
+        assert!(state.cloud_upload_session_approved);
+        assert!(matches!(
+            rx.try_recv().expect("confirmed I2V must enqueue BgRequest"),
+            BgRequest::AvLoopSubmitI2v { .. }
+        ));
+
+        // 3. 已勾选本次会话不再提醒后，同会话再次发起云端 I2V 直接放行不再弹窗
+        state.request_avloop_i2v(Some(&ctx), "http://127.0.0.1:47321", &[]);
+        assert!(state.pending_cloud_action.is_none());
+        assert!(matches!(
+            rx.try_recv().expect("session-approved I2V must enqueue directly"),
+            BgRequest::AvLoopSubmitI2v { .. }
+        ));
+
+        // 4. 复位会话授权后，纯本地 LocalFast 绝不弹窗，直接进入本地拆层线程
+        state.cloud_upload_session_approved = false;
+        state.select_decompose_mode(DecomposeModeChoice::LocalFast);
+        let missing_png = dir.join("missing_local.png");
+        state.submit_decompose_image(Some(&ctx), "http://127.0.0.1:47321", &missing_png);
+        assert!(state.pending_cloud_action.is_none());
+        assert!(state.decompose_in_flight);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.decompose_in_flight && Instant::now() < deadline {
+            state.poll("http://127.0.0.1:47321", &audio);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.decompose_in_flight);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

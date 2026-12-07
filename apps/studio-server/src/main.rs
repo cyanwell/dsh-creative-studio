@@ -209,19 +209,163 @@ async fn authorize_admin(
     authorize_with(request, next, &state.core, true).await
 }
 
-/// 本机 Agent 通道：不要求配对令牌，但也**不是**无条件的。
+/// `/api/v1/agent/*` 与 `/mcp` 的本机分级鉴权策略。
 ///
-/// 设计理由：Core 只监听 127.0.0.1，宿主插件和 studio 是同一台机器上的
-/// 两个进程在通信，让 Agent 去拿桌面端的配对令牌既麻烦又没意义 —— 令牌本来防的就不是本机程序。
-///
-/// 但它防的是**浏览器**：任何网页都能往 127.0.0.1:47331 发 POST，而且浏览器真的会发出去。
-/// 所以这里加两道：
-///   1. 带 `Origin` 头的请求一律拒绝 —— 浏览器跨站必带 Origin，本机的 reqwest/curl/fetch 不带；
-///   2. 对端必须是回环地址 —— 双保险，防止将来有人把监听改成 0.0.0.0。
-///
-/// 这两条合起来的效果：本机程序畅通，浏览器进不来。
-async fn authorize_agent(request: Request<Body>, next: Next) -> Response {
+/// 诚实安全模型（本机回环 + 跨站阻断 + 可选写操作令牌，不夸大为“零信任”）：
+/// 1. 全部方法（含只读 `GET`/`HEAD`）：
+///    - 强制校验真实 `ConnectInfo<SocketAddr>` 对端为回环地址（缺失时 fail-closed 返回 403，绝不静默放行）；
+///    - 拒绝带 `Origin` 头的浏览器请求（401）及 `Sec-Fetch-Site: cross-site`（403）；
+///    - `Host` 头仅允许 `127.0.0.1` / `localhost` / `[::1]`（防 DNS rebinding，401）。
+/// 2. 写/删/计费/外部插件执行方法（`POST`/`PUT`/`DELETE`/`PATCH`，含 `POST /mcp`）：
+///    - 当配置了 `STUDIO_AGENT_TOKEN` 环境变量，或数据目录存在非空 `agent-token` 文件时，
+///      必须通过 `Authorization: Bearer <token>` 或 `X-Studio-Agent-Token: <token>` 提供匹配令牌（恒定时间比较），否则返回 401；
+///    - 未配置令牌时仅依赖强回环 + 防跨站浏览器边界（向后兼容本机无令牌客户端），并在响应头 `X-Studio-Agent-Auth` 中诚实宣告当前策略。
+#[derive(Clone, Debug)]
+struct AgentAuthPolicy {
+    write_token: Option<Arc<String>>,
+    token_source: &'static str,
+}
+
+impl AgentAuthPolicy {
+    fn loopback_only() -> Self {
+        Self {
+            write_token: None,
+            token_source: "loopback-only",
+        }
+    }
+
+    fn with_token(token: impl Into<String>, source: &'static str) -> Self {
+        let trimmed = token.into().trim().to_owned();
+        if trimmed.is_empty() {
+            Self::loopback_only()
+        } else {
+            Self {
+                write_token: Some(Arc::new(trimmed)),
+                token_source: source,
+            }
+        }
+    }
+
+    fn from_token_file(data_dir: &std::path::Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(data_dir.join("agent-token")).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Self::with_token(trimmed.to_owned(), "file:agent-token"))
+        }
+    }
+
+    fn resolve(data_dir: &std::path::Path) -> Self {
+        if let Ok(env_token) = std::env::var("STUDIO_AGENT_TOKEN") {
+            let trimmed = env_token.trim();
+            if !trimmed.is_empty() {
+                return Self::with_token(trimmed.to_owned(), "env:STUDIO_AGENT_TOKEN");
+            }
+        }
+        if let Some(file_policy) = Self::from_token_file(data_dir) {
+            return file_policy;
+        }
+        Self::loopback_only()
+    }
+
+    fn verify_write_token(&self, headers: &HeaderMap) -> bool {
+        let Some(expected) = self.write_token.as_deref() else {
+            return true;
+        };
+        let expected_bytes = expected.as_bytes();
+        let bearer_ok = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .is_some_and(|cand| studio_core::constant_time_eq(expected_bytes, cand.as_bytes()));
+        let header_ok = headers
+            .get("x-studio-agent-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|cand| studio_core::constant_time_eq(expected_bytes, cand.as_bytes()));
+        bearer_ok || header_ok
+    }
+
+    fn summary(&self) -> String {
+        if self.write_token.is_some() {
+            format!("loopback-read-open; write=token-required({})", self.token_source)
+        } else {
+            "loopback-read-open; write=loopback-only".to_owned()
+        }
+    }
+
+    fn header_value(&self) -> HeaderValue {
+        HeaderValue::from_str(&self.summary())
+            .unwrap_or_else(|_| HeaderValue::from_static("loopback-read-open; write=loopback-only"))
+    }
+}
+
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        std::net::IpAddr::V4(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            let rest = &trimmed[end + 1..];
+            if rest.is_empty()
+                || (rest.starts_with(':')
+                    && !rest[1..].is_empty()
+                    && rest[1..].bytes().all(|b| b.is_ascii_digit()))
+            {
+                &trimmed[..=end]
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        trimmed
+            .rsplit_once(':')
+            .map(|(name, _)| name)
+            .unwrap_or(trimmed)
+    };
+    matches!(
+        host_only.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
+async fn authorize_agent(
+    State(policy): State<AgentAuthPolicy>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
     let id = request_id(request.headers());
+    // 1. 强回环校验（fail-closed）：缺少 ConnectInfo 或非回环对端一律 403 拒绝，绝不默认放行。
+    let loopback = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| is_loopback_ip(peer.0.ip()));
+    if !loopback {
+        return HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            id,
+            ApiErrorCode::Unauthorized,
+            "本机 Agent 通道仅接受真实回环连接（非回环或缺少 ConnectInfo 已拒绝）",
+            false,
+        )
+        .into_response();
+    }
+    // 2. 拒绝浏览器跨站请求（Origin 头与 Sec-Fetch-Site: cross-site）。
     if request.headers().contains_key(header::ORIGIN) {
         return HttpApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -232,44 +376,59 @@ async fn authorize_agent(request: Request<Body>, next: Next) -> Response {
         )
         .into_response();
     }
-    // Host 校验：防 DNS rebinding —— 攻击者把自己的域名解析到 127.0.0.1，
-    // 浏览器就会以同源姿势发请求，Origin 也许是攻击者自己那个域、甚至不带。
-    // 只认回环名字，其它一律拒。
-    let host_ok = request
+    let is_cross_site = request
         .headers()
-        .get(header::HOST)
+        .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
-        .map(|host| {
-            let name = host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host);
-            matches!(name, "127.0.0.1" | "localhost" | "[::1]")
-        })
-        .unwrap_or(true); // 没有 Host 头（HTTP/1.0 或内嵌调用）按本机处理
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("cross-site"));
+    if is_cross_site {
+        return HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            id,
+            ApiErrorCode::Unauthorized,
+            "本机 Agent 通道拒绝跨站浏览器请求（Sec-Fetch-Site: cross-site）",
+            false,
+        )
+        .into_response();
+    }
+    // 3. Host 校验：防 DNS rebinding —— 只认回环主机名（127.0.0.1 / localhost / [::1]）；
+    //    非 UTF-8 畸形 Host 头按 fail-closed 拒绝，绝不回落为 true。
+    let host_ok = match request.headers().get(header::HOST) {
+        None => true, // 没有 Host 头（HTTP/1.0）且已通过真实回环 ConnectInfo 校验
+        Some(value) => value.to_str().ok().is_some_and(is_loopback_host),
+    };
     if !host_ok {
         return HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             id,
             ApiErrorCode::Unauthorized,
-            "本机 Agent 通道只接受 127.0.0.1 / localhost",
+            "本机 Agent 通道只接受 127.0.0.1 / localhost / [::1]",
             false,
         )
         .into_response();
     }
-    let loopback = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|peer| peer.0.ip().is_loopback())
-        .unwrap_or(true); // 没有连接信息时（测试/内嵌）按本机处理
-    if !loopback {
+    // 4. 读写分级鉴权：只读 GET/HEAD 保持回环直通；写/删/计费/插件执行（POST/PUT/DELETE/PATCH）
+    //    在配置了 STUDIO_AGENT_TOKEN 或本机 agent-token 文件时强制校验恒定时间令牌。
+    let is_read_only = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    if !is_read_only && !policy.verify_write_token(request.headers()) {
         return HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             id,
             ApiErrorCode::Unauthorized,
-            "本机 Agent 通道只接受回环地址",
+            "本机 Agent 写/执行通道已启用令牌鉴权，请提供匹配的 Authorization: Bearer <token> 或 X-Studio-Agent-Token",
             false,
         )
         .into_response();
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-studio-agent-auth"),
+        policy.header_value(),
+    );
+    response
 }
 
 async fn authorize_with(
@@ -1729,6 +1888,10 @@ async fn root() -> &'static str {
 }
 
 fn app_router(state: AppState) -> Router {
+    app_router_with_agent_auth(state, AgentAuthPolicy::loopback_only())
+}
+
+fn app_router_with_agent_auth(state: AppState, agent_auth: AgentAuthPolicy) -> Router {
     let protected = Router::new()
         .route("/api/v1/capabilities", get(capabilities))
         .route("/api/v1/studio", get(studio_description))
@@ -1825,7 +1988,10 @@ fn app_router(state: AppState) -> Router {
         // MCP 的 HTTP 腿：与上面同一组守卫、同一组能力，只是换成 JSON-RPC 说法。
         //   宿主不能 spawn 子进程（网页版 / 远程 / 沙箱）时填这个地址就能用。
         .route("/mcp", post(mcp_routes::mcp_post).get(mcp_routes::mcp_get))
-        .route_layer(middleware::from_fn(authorize_agent));
+        .route_layer(middleware::from_fn_with_state(
+            agent_auth.clone(),
+            authorize_agent,
+        ));
     let video = state.video.clone();
     let midi_state = midi_routes::MidiRouteState {
         core: state.core.clone(),
@@ -1858,24 +2024,36 @@ fn app_router(state: AppState) -> Router {
         .merge(midi_routes::router_with_state(midi_state.clone()))
         .merge(
             midi_routes::agent_router_with_state(midi_state)
-                .route_layer(middleware::from_fn(authorize_agent)),
+                .route_layer(middleware::from_fn_with_state(
+                    agent_auth.clone(),
+                    authorize_agent,
+                )),
         )
         .merge(storyboard_routes::router_with_state(storyboard_state.clone()))
         .merge(
             storyboard_routes::agent_router_with_state(storyboard_state)
-                .route_layer(middleware::from_fn(authorize_agent)),
+                .route_layer(middleware::from_fn_with_state(
+                    agent_auth.clone(),
+                    authorize_agent,
+                )),
         )
         .merge(rig_routes::router_with_state(rig_state.clone()))
         .merge(
             rig_routes::agent_router_with_state(rig_state)
-                .route_layer(middleware::from_fn(authorize_agent)),
+                .route_layer(middleware::from_fn_with_state(
+                    agent_auth.clone(),
+                    authorize_agent,
+                )),
         );
     match video {
         Some(vstate) => router
             .merge(video_routes::router_with_state(vstate.clone()))
             .merge(
                 video_routes::agent_router_with_state(vstate)
-                    .route_layer(middleware::from_fn(authorize_agent)),
+                    .route_layer(middleware::from_fn_with_state(
+                        agent_auth,
+                        authorize_agent,
+                    )),
             ),
         None => router,
     }
@@ -1915,19 +2093,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         activity,
         thumbnail_slots: Arc::new(Semaphore::new(2)),
     };
-    let app = app_router(state);
+    let agent_auth = AgentAuthPolicy::resolve(state.core.data_dir());
+    let agent_auth_summary = agent_auth.summary();
+    let app = app_router_with_agent_auth(state, agent_auth);
     let port = std::env::var("CREATIVE_STUDIO_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(47321);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(port = port, "Studio Core listening on loopback");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    tracing::info!(
+        port = port,
+        agent_auth = %agent_auth_summary,
+        "Studio Core listening on loopback"
+    );
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
 }
 
@@ -1967,7 +2154,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         (address, task, core)
     }
@@ -2404,7 +2596,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         (address, task, core, dir)
     }
@@ -3860,6 +4057,290 @@ mod tests {
 
         mock_task.abort();
         server.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn raw_http_request(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let mut has_host = false;
+        let mut header_lines = String::new();
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            header_lines.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_host {
+            header_lines.push_str("Host: 127.0.0.1\r\n");
+        }
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\n{header_lines}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8(response).unwrap();
+        let status = text
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, text)
+    }
+
+    fn build_test_app_state(dir: &std::path::Path) -> (AppState, Arc<StudioCore>) {
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(dir, "mock-api-token", "mock-admin-token")
+                .unwrap(),
+        );
+        let state = AppState {
+            core: core.clone(),
+            comfy: comfy_routes::state_from_core(core.clone()),
+            video: None,
+            midi: Arc::new(
+                studio_core::midi_service::MidiService::open_at(core.data_dir().to_path_buf())
+                    .unwrap(),
+            ),
+            storyboard: Arc::new(
+                studio_core::storyboard_service::StoryboardService::open_at(
+                    core.data_dir().to_path_buf(),
+                )
+                .unwrap(),
+            ),
+            rig: Arc::new(
+                rig_routes::RigService::open_at(core.data_dir().to_path_buf()).unwrap(),
+            ),
+            activity: Arc::new(studio_core::agent_activity::AgentActivityLog::new()),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
+        };
+        (state, core)
+    }
+
+    #[tokio::test]
+    async fn a2_agent_auth_rejects_non_loopback_and_missing_connect_info_with_403() {
+        let dir = std::env::temp_dir().join(format!("studio-server-a2-peer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (state, core) = build_test_app_state(&dir);
+
+        // 1. 缺失 ConnectInfo 时按 fail-closed 返回 403，绝不静默放行
+        let app_without_ci = app_router_with_agent_auth(state.clone(), AgentAuthPolicy::loopback_only());
+        let listener_no_ci = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_no_ci = listener_no_ci.local_addr().unwrap();
+        let task_no_ci = tokio::spawn(async move {
+            axum::serve(listener_no_ci, app_without_ci).await.unwrap();
+        });
+        let (status_get, _) =
+            raw_http_request(addr_no_ci, "GET", "/api/v1/agent/capabilities", &[], "").await;
+        assert_eq!(
+            status_get,
+            StatusCode::FORBIDDEN.as_u16(),
+            "missing ConnectInfo must fail-closed with 403"
+        );
+        let (status_post, _) =
+            raw_http_request(addr_no_ci, "POST", "/api/v1/agent/activity/clear", &[], "{}").await;
+        assert_eq!(status_post, StatusCode::FORBIDDEN.as_u16());
+        task_no_ci.abort();
+
+        // 2. 注入非回环 ConnectInfo（203.0.113.42:54321）时，GET 与 POST 均返回 403
+        async fn inject_non_loopback_peer(mut req: Request<Body>, next: Next) -> Response {
+            let fake_peer = SocketAddr::from(([203, 0, 113, 42], 54321));
+            req.extensions_mut().insert(ConnectInfo(fake_peer));
+            next.run(req).await
+        }
+        let app_non_loopback =
+            app_router_with_agent_auth(state, AgentAuthPolicy::loopback_only())
+                .layer(middleware::from_fn(inject_non_loopback_peer));
+        let listener_remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_remote = listener_remote.local_addr().unwrap();
+        let task_remote = tokio::spawn(async move {
+            axum::serve(listener_remote, app_non_loopback).await.unwrap();
+        });
+        let (status_get, _) =
+            raw_http_request(addr_remote, "GET", "/api/v1/agent/capabilities", &[], "").await;
+        assert_eq!(
+            status_get,
+            StatusCode::FORBIDDEN.as_u16(),
+            "non-loopback ConnectInfo must be rejected with 403"
+        );
+        let (status_post, _) =
+            raw_http_request(addr_remote, "POST", "/api/v1/agent/activity/clear", &[], "{}").await;
+        assert_eq!(status_post, StatusCode::FORBIDDEN.as_u16());
+
+        task_remote.abort();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a2_agent_auth_tiered_write_token_and_cross_site_rejection() {
+        let dir = std::env::temp_dir().join(format!("studio-server-a2-token-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (state, core) = build_test_app_state(&dir);
+
+        // 验证可选本机 agent-token 文件加载与恒定时间校验
+        let file_token = "local-file-agent-token-431";
+        std::fs::write(dir.join("agent-token"), format!("  {file_token}\n")).unwrap();
+        let file_policy = AgentAuthPolicy::from_token_file(&dir)
+            .expect("agent-token file must load write policy");
+        assert!(file_policy.summary().contains("file:agent-token"));
+
+        let write_token = "agent-write-secret-v431";
+        let policy = AgentAuthPolicy::with_token(write_token, "env:STUDIO_AGENT_TOKEN");
+        let app = app_router_with_agent_auth(state, policy);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. 只读 GET（不带 token）保持 100% 连通，并在响应头诚实声明策略
+        let (st, resp) =
+            raw_http_request(addr, "GET", "/api/v1/agent/capabilities", &[], "").await;
+        assert_eq!(st, StatusCode::OK.as_u16(), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("x-studio-agent-auth: loopback-read-open; write=token-required(env:studio_agent_token)"),
+            "missing honest X-Studio-Agent-Auth header: {resp}"
+        );
+        let (st_rigs, _) = raw_http_request(addr, "GET", "/api/v1/agent/rigs", &[], "").await;
+        assert_eq!(st_rigs, StatusCode::OK.as_u16());
+
+        // 2. 写接口未带 token / 错 token 必须返回 401
+        let (st_no_tok, _) =
+            raw_http_request(addr, "POST", "/api/v1/agent/activity/clear", &[], "{}").await;
+        assert_eq!(st_no_tok, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (st_bad_bearer, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/v1/agent/activity/clear",
+            &[("Authorization", "Bearer wrong-token")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st_bad_bearer, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (st_bad_hdr, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/v1/agent/activity/clear",
+            &[("X-Studio-Agent-Token", "wrong-token")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st_bad_hdr, StatusCode::UNAUTHORIZED.as_u16());
+
+        // 3. 写接口携带正确 Authorization: Bearer 或 X-Studio-Agent-Token 均放行
+        let (st_ok_bearer, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/v1/agent/activity/clear",
+            &[("Authorization", &format!("Bearer {write_token}"))],
+            "{}",
+        )
+        .await;
+        assert_eq!(st_ok_bearer, StatusCode::OK.as_u16());
+
+        let (st_ok_hdr, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/v1/agent/activity/clear",
+            &[("X-Studio-Agent-Token", write_token)],
+            "{}",
+        )
+        .await;
+        assert_eq!(st_ok_hdr, StatusCode::OK.as_u16());
+
+        // POST /mcp 同样遵循写操作令牌鉴权
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (st_mcp_unauth, _) = raw_http_request(addr, "POST", "/mcp", &[], mcp_body).await;
+        assert_eq!(st_mcp_unauth, StatusCode::UNAUTHORIZED.as_u16());
+        let (st_mcp_ok, _) = raw_http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("X-Studio-Agent-Token", write_token)],
+            mcp_body,
+        )
+        .await;
+        assert_eq!(st_mcp_ok, StatusCode::OK.as_u16());
+
+        // 4. 跨站 Origin 与 Sec-Fetch-Site: cross-site 与非回环 Host 一律拒绝
+        let (st_origin_get, _) = raw_http_request(
+            addr,
+            "GET",
+            "/api/v1/agent/capabilities",
+            &[("Origin", "https://evil.example")],
+            "",
+        )
+        .await;
+        assert_eq!(st_origin_get, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (st_origin_post, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/v1/agent/activity/clear",
+            &[
+                ("Origin", "https://evil.example"),
+                ("X-Studio-Agent-Token", write_token),
+            ],
+            "{}",
+        )
+        .await;
+        assert_eq!(st_origin_post, StatusCode::UNAUTHORIZED.as_u16());
+
+        let (st_sfs_get, _) = raw_http_request(
+            addr,
+            "GET",
+            "/api/v1/agent/capabilities",
+            &[("Sec-Fetch-Site", "cross-site")],
+            "",
+        )
+        .await;
+        assert_eq!(st_sfs_get, StatusCode::FORBIDDEN.as_u16());
+
+        let (st_bad_host, _) = raw_http_request(
+            addr,
+            "GET",
+            "/api/v1/agent/capabilities",
+            &[("Host", "rebind.evil.example:47321")],
+            "",
+        )
+        .await;
+        assert_eq!(st_bad_host, StatusCode::UNAUTHORIZED.as_u16());
+
+        // [::1] 无端口与带端口均应被识别为合法回环 Host
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:47321"));
+        assert!(!is_loopback_host("evil.example:47321"));
+        let (st_v6_host, _) = raw_http_request(
+            addr,
+            "GET",
+            "/api/v1/agent/capabilities",
+            &[("Host", "[::1]")],
+            "",
+        )
+        .await;
+        assert_eq!(st_v6_host, StatusCode::OK.as_u16());
+
+        task.abort();
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
     }

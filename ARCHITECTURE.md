@@ -42,7 +42,7 @@ GIF output is generation-only. Core validates frame options and returned animati
 
 ## API Route Ownership
 
-All protected routes require a bearer token. Profile and credential administration plus Prompt Workbench import require the admin bearer token. GET /health is the public local health probe.
+All protected `/api/v1/*` routes require a bearer token. Profile and credential administration plus Prompt Workbench import require the admin bearer token. `GET /health` is the public local health probe. The local Agent channel (`/api/v1/agent/*` and `/mcp`) enforces verified loopback `ConnectInfo<SocketAddr>` (fail-closed 403 when absent or non-loopback), blocks browser `Origin` / `Sec-Fetch-Site: cross-site` and non-loopback `Host` headers, keeps read-only `GET`/`HEAD` open on loopback, and requires a constant-time matched `Authorization: Bearer <token>` or `X-Studio-Agent-Token` on `POST`/`PUT`/`DELETE`/`PATCH` whenever `STUDIO_AGENT_TOKEN` or `<dataDir>/agent-token` is configured (reported via `X-Studio-Agent-Auth`). Credential write/delete routes are never exposed under `/api/v1/agent/*`.
 
 | Area | Routes | Owner |
 |---|---|---|

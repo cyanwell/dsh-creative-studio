@@ -4,7 +4,7 @@
 //!   stdio 腿（adapters/mcp/stdio.mjs）要求宿主能 spawn 子进程。网页版、远程、沙箱宿主不能，
 //!   它们只认 HTTP。和 agent-soul v4 一样的判据：「换一个宿主，改动量应该是填一个地址」。
 //!
-//! ★ 边界与 `/api/v1/agent/*` 完全相同（挂在同一个 authorize_agent 守卫下：拒 Origin、只认回环 Host 与对端）：
+//! ★ 边界与 `/api/v1/agent/*` 完全相同（挂在同一个 authorize_agent 守卫下：强校验真实回环 ConnectInfo、拒 Origin / cross-site 与非回环 Host；写/执行请求在配置 STUDIO_AGENT_TOKEN 或本机 agent-token 文件时需提供恒定时间令牌）：
 //!   - 不写渠道、不碰密钥 —— 工具面里根本没有那类工具；
 //!   - 本机路径一律不读 —— HTTP 请求能让 Core 读任意文件，就是一个文件读取原语。
 //!     参考图只收图库作品 {jobId, assetId}；要用本机文件请走 stdio 腿。
