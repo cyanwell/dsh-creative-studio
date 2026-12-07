@@ -30,22 +30,34 @@ use studio_rig::behavior::BehaviorEngine;
 use studio_rig::container::read_soulrig_bytes;
 use studio_rig::dynamics::GestureCrossfader;
 use studio_rig::eval::{EvaluatedFrame, RigRuntime};
-use studio_rig::gl_renderer::{DebugOverlayOptions, GlViewport, SoulRigGlRenderer};
+use studio_rig::gl_renderer::{
+    DebugOverlayOptions, GlViewport, Material25DConfig, Render25DState, SoulRigGlRenderer,
+};
 use studio_rig::ik::IkChainDef;
 use studio_rig::ir::{
-    AmbientLightConfig, BodySide, DeformerKind, PARAM_ANGLE_X, PARAM_ANGLE_Y,
-    PARAM_ANGLE_Z, PARAM_ARM_L_ELBOW, PARAM_ARM_L_IK_WEIGHT, PARAM_ARM_L_IK_X, PARAM_ARM_L_IK_Y,
-    PARAM_ARM_L_SHOULDER, PARAM_ARM_L_WRIST, PARAM_ARM_R_ELBOW, PARAM_ARM_R_IK_WEIGHT,
-    PARAM_ARM_R_IK_X, PARAM_ARM_R_IK_Y, PARAM_ARM_R_SHOULDER, PARAM_ARM_R_WRIST,
-    PARAM_BODY_ANGLE_X, PARAM_BODY_ANGLE_Y, PARAM_BODY_ANGLE_Z, PARAM_BREATH, PARAM_BROW_L_Y,
-    PARAM_BROW_R_Y, PARAM_EYE_BALL_X, PARAM_EYE_BALL_Y, PARAM_EYE_L_OPEN, PARAM_EYE_R_OPEN,
-    PARAM_HAND_L_GESTURE, PARAM_HAND_R_GESTURE, PARAM_MOUTH_FORM, PARAM_MOUTH_OPEN_Y, Point2,
-    SemanticPart, SoulRigDocument,
+    AmbientLightConfig, BodySide, DeformerKind, PARAM_ACCESSORY_CHAIN, PARAM_ACCESSORY_SWAY,
+    PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z, PARAM_ARM_L_ELBOW, PARAM_ARM_L_IK_WEIGHT,
+    PARAM_ARM_L_IK_X, PARAM_ARM_L_IK_Y, PARAM_ARM_L_SHOULDER, PARAM_ARM_L_WRIST, PARAM_ARM_R_ELBOW,
+    PARAM_ARM_R_IK_WEIGHT, PARAM_ARM_R_IK_X, PARAM_ARM_R_IK_Y, PARAM_ARM_R_SHOULDER,
+    PARAM_ARM_R_WRIST, PARAM_BODY_ANGLE_X, PARAM_BODY_ANGLE_Y, PARAM_BODY_ANGLE_Z,
+    PARAM_BODY_POS_X, PARAM_BODY_POS_Y, PARAM_BODY_SCALE, PARAM_BREATH, PARAM_BROW_L_ANGLE,
+    PARAM_BROW_L_Y, PARAM_BROW_R_ANGLE, PARAM_BROW_R_Y, PARAM_CAT_EAR_L, PARAM_CAT_EAR_R,
+    PARAM_CHEEK_BLUSH, PARAM_CHEEK_PUFF,
+    PARAM_EYE_BALL_X, PARAM_EYE_BALL_Y, PARAM_EYE_HIGHLIGHT_X, PARAM_EYE_HIGHLIGHT_Y,
+    PARAM_EYE_L_OPEN, PARAM_EYE_L_SMILE, PARAM_EYE_PUPIL_SCALE, PARAM_EYE_R_OPEN,
+    PARAM_EYE_R_SMILE, PARAM_HAIR_BACK_C, PARAM_HAIR_BACK_C_TIP, PARAM_HAIR_BACK_L,
+    PARAM_HAIR_BACK_L_TIP, PARAM_HAIR_BACK_R, PARAM_HAIR_BACK_R_TIP, PARAM_HAIR_FRONT,
+    PARAM_HAIR_FRONT_Y, PARAM_HAIR_SIDE_L, PARAM_HAIR_SIDE_L_TIP, PARAM_HAIR_SIDE_R,
+    PARAM_HAIR_SIDE_R_TIP, PARAM_HAND_L_GESTURE, PARAM_HAND_R_GESTURE, PARAM_MOUTH_FORM,
+    PARAM_MOUTH_OPEN_Y, PARAM_MOUTH_PUCKER, PARAM_SKIRT_RUFFLE_INNER, PARAM_SKIRT_RUFFLE_MID,
+    PARAM_SKIRT_RUFFLE_OUTER, PARAM_SKIRT_SWAY, PARAM_SKIRT_SWAY_Y,
+    PARAM_SLEEVE_CUFF_L, PARAM_SLEEVE_CUFF_R, PARAM_TAIL_SWAY_1, PARAM_TAIL_SWAY_2,
+    PARAM_TAIL_SWAY_3, Point2, SemanticPart, SoulRigDocument,
 };
 use studio_rig::motion::{ChannelMask, MotionBlendMode, MotionClip, MotionPlayer, builtin_motion_clips};
 use studio_rig::physics::PhysicsSolver;
 use studio_rig::plugins::RigPluginKind;
-use studio_rig::raster::CpuRasterizer;
+use studio_rig::raster::{Cpu25DPreviewConfig, CpuRasterizer};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -419,48 +431,115 @@ impl RigWorkstation {
 // 枚举选项、参数元数据与表情预设
 // ============================================================================
 
-/// 全部可供手动标注的解剖学语义清单。
-const ALL_SEMANTIC_PARTS: [SemanticPart; 40] = [
+/// 全部可供手动标注的解剖学精细语义清单（完整覆盖 `ir.rs` 全部 102 个核心精细部位）。
+const ALL_SEMANTIC_PARTS: [SemanticPart; 102] = [
+    // 头身基础
     SemanticPart::Face,
     SemanticPart::Body,
     SemanticPart::Neck,
-    SemanticPart::ArmUpper,
-    SemanticPart::ArmUpperLeft,
-    SemanticPart::ArmUpperRight,
-    SemanticPart::ArmForearm,
-    SemanticPart::ArmForearmLeft,
-    SemanticPart::ArmForearmRight,
+    SemanticPart::NeckShadow,
+    SemanticPart::Ear,
+    SemanticPart::EarLeft,
+    SemanticPart::EarRight,
+    SemanticPart::CatEarLeft,
+    SemanticPart::CatEarRight,
+    SemanticPart::CatEarBackLeft,
+    SemanticPart::CatEarBackRight,
+    SemanticPart::CatEarTuftLeft,
+    SemanticPart::CatEarTuftRight,
+    SemanticPart::Nose,
+    SemanticPart::Blush,
     SemanticPart::Skirt,
+    SemanticPart::SkirtRuffleOuter,
+    SemanticPart::SkirtRuffleMid,
+    SemanticPart::SkirtRuffleInner,
+    SemanticPart::TailRoot,
+    SemanticPart::TailMid,
+    SemanticPart::TailTip,
+    // 头发与配饰精细分区
     SemanticPart::HairFront,
+    SemanticPart::HairFrontCenter,
+    SemanticPart::HairFrontLeft,
+    SemanticPart::HairFrontRight,
+    SemanticPart::Ahoge,
+    SemanticPart::HairShadow,
     SemanticPart::HairSide,
     SemanticPart::HairSideLeft,
     SemanticPart::HairSideRight,
+    SemanticPart::HairSideInner,
+    SemanticPart::HairSideInnerLeft,
+    SemanticPart::HairSideInnerRight,
+    SemanticPart::HairSideOuter,
+    SemanticPart::HairSideOuterLeft,
+    SemanticPart::HairSideOuterRight,
     SemanticPart::HairBack,
+    SemanticPart::HairBackLeft,
+    SemanticPart::HairBackCenter,
+    SemanticPart::HairBackRight,
     SemanticPart::Accessory,
+    SemanticPart::AccessoryChain,
+    // 眉眼精细分层
     SemanticPart::Eyebrow,
     SemanticPart::EyebrowLeft,
     SemanticPart::EyebrowRight,
     SemanticPart::EyeWhite,
     SemanticPart::EyeWhiteLeft,
     SemanticPart::EyeWhiteRight,
+    SemanticPart::EyeScleraShadow,
+    SemanticPart::EyeScleraShadowLeft,
+    SemanticPart::EyeScleraShadowRight,
     SemanticPart::EyeIris,
     SemanticPart::EyeIrisLeft,
     SemanticPart::EyeIrisRight,
+    SemanticPart::EyePupil,
+    SemanticPart::EyePupilLeft,
+    SemanticPart::EyePupilRight,
     SemanticPart::EyeHighlight,
     SemanticPart::EyeHighlightLeft,
     SemanticPart::EyeHighlightRight,
     SemanticPart::EyeLash,
     SemanticPart::EyeLashLeft,
     SemanticPart::EyeLashRight,
-    SemanticPart::Ear,
-    SemanticPart::EarLeft,
-    SemanticPart::EarRight,
-    SemanticPart::Nose,
-    SemanticPart::Blush,
+    SemanticPart::EyeLashLower,
+    SemanticPart::EyeLashLowerLeft,
+    SemanticPart::EyeLashLowerRight,
+    SemanticPart::EyelidSkinUpper,
+    SemanticPart::EyelidSkinUpperLeft,
+    SemanticPart::EyelidSkinUpperRight,
+    SemanticPart::EyelidSkinLower,
+    SemanticPart::EyelidSkinLowerLeft,
+    SemanticPart::EyelidSkinLowerRight,
+    SemanticPart::EyelidCrease,
+    SemanticPart::EyelidCreaseLeft,
+    SemanticPart::EyelidCreaseRight,
+    // 口鼻细节
     SemanticPart::MouthInterior,
+    SemanticPart::MouthUpperSkin,
+    SemanticPart::MouthLowerSkin,
     SemanticPart::Teeth,
+    SemanticPart::TeethUpper,
+    SemanticPart::TeethLower,
     SemanticPart::Tongue,
     SemanticPart::MouthLip,
+    // 手臂球形关节与手掌
+    SemanticPart::ShoulderCap,
+    SemanticPart::ShoulderCapLeft,
+    SemanticPart::ShoulderCapRight,
+    SemanticPart::ArmUpper,
+    SemanticPart::ArmUpperLeft,
+    SemanticPart::ArmUpperRight,
+    SemanticPart::ArmForearm,
+    SemanticPart::ArmForearmLeft,
+    SemanticPart::ArmForearmRight,
+    SemanticPart::SleeveCuff,
+    SemanticPart::SleeveCuffLeft,
+    SemanticPart::SleeveCuffRight,
+    SemanticPart::ArmWrist,
+    SemanticPart::ArmWristLeft,
+    SemanticPart::ArmWristRight,
+    SemanticPart::Hand,
+    SemanticPart::HandLeft,
+    SemanticPart::HandRight,
 ];
 
 fn semantic_part_label(part: SemanticPart) -> &'static str {
@@ -523,9 +602,21 @@ fn semantic_part_label(part: SemanticPart) -> &'static str {
             _ => "手势切换槽",
         },
         SemanticPart::Skirt => "裙摆/衣摆",
+        SemanticPart::SkirtRuffleOuter => "外层裙边",
+        SemanticPart::SkirtRuffleMid => "中层裙边",
+        SemanticPart::SkirtRuffleInner => "内层裙边",
+        SemanticPart::TailRoot => "尾根",
+        SemanticPart::TailMid => "尾中段",
+        SemanticPart::TailTip => "尾尖",
         SemanticPart::Ear => "耳朵",
         SemanticPart::EarLeft => "左耳",
         SemanticPart::EarRight => "右耳",
+        SemanticPart::CatEarLeft => "左猫耳",
+        SemanticPart::CatEarRight => "右猫耳",
+        SemanticPart::CatEarBackLeft => "左后猫耳",
+        SemanticPart::CatEarBackRight => "右后猫耳",
+        SemanticPart::CatEarTuftLeft => "左耳毛簇",
+        SemanticPart::CatEarTuftRight => "右耳毛簇",
         SemanticPart::Face => "脸部",
         SemanticPart::Eyebrow => "眉毛",
         SemanticPart::EyebrowLeft => "左眉",
@@ -607,6 +698,9 @@ fn semantic_part_side_code(part: SemanticPart) -> &'static str {
             ..
         }
         | SemanticPart::EarLeft
+        | SemanticPart::CatEarLeft
+        | SemanticPart::CatEarBackLeft
+        | SemanticPart::CatEarTuftLeft
         | SemanticPart::EyebrowLeft
         | SemanticPart::EyeWhiteLeft
         | SemanticPart::EyeScleraShadowLeft
@@ -634,6 +728,9 @@ fn semantic_part_side_code(part: SemanticPart) -> &'static str {
             ..
         }
         | SemanticPart::EarRight
+        | SemanticPart::CatEarRight
+        | SemanticPart::CatEarBackRight
+        | SemanticPart::CatEarTuftRight
         | SemanticPart::EyebrowRight
         | SemanticPart::EyeWhiteRight
         | SemanticPart::EyeScleraShadowRight
@@ -662,6 +759,9 @@ fn semantic_part_with_side(part: SemanticPart, side: &str) -> SemanticPart {
         };
     }
     let base = match part {
+        SemanticPart::HairFrontLeft
+        | SemanticPart::HairFrontRight
+        | SemanticPart::HairFrontCenter => SemanticPart::HairFrontCenter,
         SemanticPart::HairBackLeft | SemanticPart::HairBackRight | SemanticPart::HairBackCenter => {
             SemanticPart::HairBack
         }
@@ -708,6 +808,10 @@ fn semantic_part_with_side(part: SemanticPart, side: &str) -> SemanticPart {
     };
     match side {
         "L" | "left" => match base {
+            SemanticPart::CatEarRight => SemanticPart::CatEarLeft,
+            SemanticPart::CatEarBackRight => SemanticPart::CatEarBackLeft,
+            SemanticPart::CatEarTuftRight => SemanticPart::CatEarTuftLeft,
+            SemanticPart::HairFrontCenter => SemanticPart::HairFrontLeft,
             SemanticPart::HairBack => SemanticPart::HairBackLeft,
             SemanticPart::HairSide => SemanticPart::HairSideLeft,
             SemanticPart::HairSideInner => SemanticPart::HairSideInnerLeft,
@@ -733,6 +837,10 @@ fn semantic_part_with_side(part: SemanticPart, side: &str) -> SemanticPart {
             other => other,
         },
         "R" | "right" => match base {
+            SemanticPart::CatEarLeft => SemanticPart::CatEarRight,
+            SemanticPart::CatEarBackLeft => SemanticPart::CatEarBackRight,
+            SemanticPart::CatEarTuftLeft => SemanticPart::CatEarTuftRight,
+            SemanticPart::HairFrontCenter => SemanticPart::HairFrontRight,
             SemanticPart::HairBack => SemanticPart::HairBackRight,
             SemanticPart::HairSide => SemanticPart::HairSideRight,
             SemanticPart::HairSideInner => SemanticPart::HairSideInnerRight,
@@ -782,23 +890,119 @@ fn plugin_kind_badge(kind: RigPluginKind) -> (&'static str, Color32) {
     }
 }
 
-/// 15 个标准 Cubism 交互滑块定义：(param_id, 中文标题, 默认范围 min, max, default)
-const STANDARD_SLIDERS: [(&str, &str, f32, f32, f32); 15] = [
+/// 分类参数滑块面板四分组定义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ParamSliderCategory {
+    #[default]
+    HeadGaze,
+    FaceExpr,
+    BodyArms,
+    PhysicsOut,
+}
+
+impl ParamSliderCategory {
+    const ALL: [Self; 4] = [
+        Self::HeadGaze,
+        Self::FaceExpr,
+        Self::BodyArms,
+        Self::PhysicsOut,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::HeadGaze => "头部与追视",
+            Self::FaceExpr => "五官与表情",
+            Self::BodyArms => "躯干与手臂",
+            Self::PhysicsOut => "物理输出",
+        }
+    }
+
+    const fn sliders(self) -> &'static [(&'static str, &'static str, f32, f32, f32)] {
+        match self {
+            Self::HeadGaze => &PARAM_SLIDERS_HEAD_GAZE,
+            Self::FaceExpr => &PARAM_SLIDERS_FACE_EXPR,
+            Self::BodyArms => &PARAM_SLIDERS_BODY_ARMS,
+            Self::PhysicsOut => &PARAM_SLIDERS_PHYSICS_OUT,
+        }
+    }
+}
+
+/// 头部与追视参数滑块：(param_id, 中文标题, 默认范围 min, max, default)
+const PARAM_SLIDERS_HEAD_GAZE: [(&str, &str, f32, f32, f32); 7] = [
     (PARAM_ANGLE_X, "头部左右转 X", -30.0, 30.0, 0.0),
     (PARAM_ANGLE_Y, "头部仰俯 Y", -30.0, 30.0, 0.0),
     (PARAM_ANGLE_Z, "头部歪头 Z", -30.0, 30.0, 0.0),
-    (PARAM_EYE_L_OPEN, "左眼开合", 0.0, 1.0, 1.0),
-    (PARAM_EYE_R_OPEN, "右眼开合", 0.0, 1.0, 1.0),
     (PARAM_EYE_BALL_X, "视线左右 X", -1.0, 1.0, 0.0),
     (PARAM_EYE_BALL_Y, "视线上下 Y", -1.0, 1.0, 0.0),
+    (PARAM_EYE_HIGHLIGHT_X, "眼高光微移 X", -1.0, 1.0, 0.0),
+    (PARAM_EYE_HIGHLIGHT_Y, "眼高光微移 Y", -1.0, 1.0, 0.0),
+];
+
+/// 五官与表情参数滑块
+const PARAM_SLIDERS_FACE_EXPR: [(&str, &str, f32, f32, f32); 14] = [
+    (PARAM_EYE_L_OPEN, "左眼开合", 0.0, 1.0, 1.0),
+    (PARAM_EYE_R_OPEN, "右眼开合", 0.0, 1.0, 1.0),
+    (PARAM_EYE_L_SMILE, "左眼笑眼", 0.0, 1.0, 0.0),
+    (PARAM_EYE_R_SMILE, "右眼笑眼", 0.0, 1.0, 0.0),
+    (PARAM_EYE_PUPIL_SCALE, "瞳孔缩放", -1.0, 1.0, 0.0),
     (PARAM_BROW_L_Y, "左眉高低", -1.0, 1.0, 0.0),
     (PARAM_BROW_R_Y, "右眉高低", -1.0, 1.0, 0.0),
+    (PARAM_BROW_L_ANGLE, "左眉角度", -1.0, 1.0, 0.0),
+    (PARAM_BROW_R_ANGLE, "右眉角度", -1.0, 1.0, 0.0),
+    (PARAM_CHEEK_BLUSH, "脸颊绯红", 0.0, 1.0, 0.0),
+    (PARAM_CHEEK_PUFF, "鼓腮", 0.0, 1.0, 0.0),
     (PARAM_MOUTH_OPEN_Y, "嘴巴张开", 0.0, 1.0, 0.0),
     (PARAM_MOUTH_FORM, "嘴型微笑", -1.0, 1.0, 0.0),
+    (PARAM_MOUTH_PUCKER, "嘟嘴", 0.0, 1.0, 0.0),
+];
+
+/// 躯干与手臂参数滑块
+const PARAM_SLIDERS_BODY_ARMS: [(&str, &str, f32, f32, f32); 15] = [
     (PARAM_BREATH, "胸腔呼吸", 0.0, 1.0, 0.0),
     (PARAM_BODY_ANGLE_X, "身体左右 X", -10.0, 10.0, 0.0),
     (PARAM_BODY_ANGLE_Y, "身体俯仰 Y", -10.0, 10.0, 0.0),
     (PARAM_BODY_ANGLE_Z, "身体摇摆 Z", -10.0, 10.0, 0.0),
+    (PARAM_BODY_POS_X, "身体平移 X", -10.0, 10.0, 0.0),
+    (PARAM_BODY_POS_Y, "身体平移 Y", -10.0, 10.0, 0.0),
+    (PARAM_BODY_SCALE, "身体缩放", 0.85, 1.15, 1.0),
+    (PARAM_ARM_L_SHOULDER, "左肩抬举", -90.0, 90.0, 0.0),
+    (PARAM_ARM_R_SHOULDER, "右肩抬举", -90.0, 90.0, 0.0),
+    (PARAM_ARM_L_ELBOW, "左肘弯曲", -90.0, 90.0, 0.0),
+    (PARAM_ARM_R_ELBOW, "右肘弯曲", -90.0, 90.0, 0.0),
+    (PARAM_ARM_L_WRIST, "左腕旋转", -60.0, 60.0, 0.0),
+    (PARAM_ARM_R_WRIST, "右腕旋转", -60.0, 60.0, 0.0),
+    (PARAM_HAND_L_GESTURE, "左手势槽", 0.0, 5.0, 0.0),
+    (PARAM_HAND_R_GESTURE, "右手势槽", 0.0, 5.0, 0.0),
+];
+
+/// 物理输出参数滑块（发丝/配饰/袖口/裙摆/猫耳/猫尾实时二级物理输出）
+const PARAM_SLIDERS_PHYSICS_OUT: [(&str, &str, f32, f32, f32); 26] = [
+    (PARAM_HAIR_FRONT, "前发摆动 X", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_FRONT_Y, "前发弹跳 Y", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_SIDE_L, "左侧发摆动", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_SIDE_L_TIP, "左侧发梢", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_SIDE_R, "右侧发摆动", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_SIDE_R_TIP, "右侧发梢", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_BACK_L, "左后发摆动", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_BACK_L_TIP, "左后发梢", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_BACK_C, "中后发摆动", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_BACK_C_TIP, "中后发梢", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_BACK_R, "右后发摆动", -1.0, 1.0, 0.0),
+    (PARAM_HAIR_BACK_R_TIP, "右后发梢", -1.0, 1.0, 0.0),
+    (PARAM_CAT_EAR_L, "左猫耳抖动", -1.0, 1.0, 0.0),
+    (PARAM_CAT_EAR_R, "右猫耳抖动", -1.0, 1.0, 0.0),
+    (PARAM_TAIL_SWAY_1, "尾根摆动", -1.0, 1.0, 0.0),
+    (PARAM_TAIL_SWAY_2, "尾中段摆动", -1.0, 1.0, 0.0),
+    (PARAM_TAIL_SWAY_3, "尾尖摆动", -1.0, 1.0, 0.0),
+    (PARAM_ACCESSORY_SWAY, "发饰摇摆", -1.0, 1.0, 0.0),
+    (PARAM_ACCESSORY_CHAIN, "配饰链摆", -1.0, 1.0, 0.0),
+    (PARAM_SLEEVE_CUFF_L, "左袖口摆动", -1.0, 1.0, 0.0),
+    (PARAM_SLEEVE_CUFF_R, "右袖口摆动", -1.0, 1.0, 0.0),
+    (PARAM_SKIRT_SWAY, "裙摆摇曳 X", -1.0, 1.0, 0.0),
+    (PARAM_SKIRT_SWAY_Y, "裙摆弹跳 Y", -1.0, 1.0, 0.0),
+    (PARAM_SKIRT_RUFFLE_OUTER, "外层裙边摆动", -1.0, 1.0, 0.0),
+    (PARAM_SKIRT_RUFFLE_MID, "中层裙边摆动", -1.0, 1.0, 0.0),
+    (PARAM_SKIRT_RUFFLE_INNER, "内层裙边摆动", -1.0, 1.0, 0.0),
 ];
 
 /// 5 组内置快捷表情预设。
@@ -1570,6 +1774,12 @@ pub struct RigStudioState {
     gesture_l: GestureCrossfader,
     gesture_r: GestureCrossfader,
     ambient_preset: AmbientLightPreset,
+    /// 次世代 2.5D NPR 二次元类 3D 光影实时调校参数
+    material_25d: Material25DConfig,
+    /// 分类参数滑块面板当前激活分类
+    param_category: ParamSliderCategory,
+    /// 图层语义修改后尚未触发重绑的未应用变更计数
+    semantic_dirty_layers: usize,
 
     // 物理微调 UI 缓存与下一帧零拷贝待应用队列
     selected_physics_group: Option<String>,
@@ -1694,6 +1904,9 @@ impl RigStudioState {
             gesture_l: GestureCrossfader::new(0.0, 0.08),
             gesture_r: GestureCrossfader::new(0.0, 0.08),
             ambient_preset: AmbientLightPreset::Natural,
+            material_25d: Material25DConfig::default(),
+            param_category: ParamSliderCategory::HeadGaze,
+            semantic_dirty_layers: 0,
             selected_physics_group: None,
             phys_wind: 0.0,
             phys_gravity: 1.0,
@@ -1891,6 +2104,7 @@ impl RigStudioState {
         self.gesture_l = GestureCrossfader::new(gl, 0.08);
         self.gesture_r = GestureCrossfader::new(gr, 0.08);
         self.motion_player.stop(0.0);
+        self.semantic_dirty_layers = 0;
         self.active_doc = Some(Arc::new(doc));
     }
 
@@ -2263,6 +2477,7 @@ impl RigStudioState {
             }
             BgReply::AutoRigFinished { project_id, result } => match result {
                 Ok(detail) => {
+                    self.semantic_dirty_layers = 0;
                     self.set_banner(
                         BannerTone::Ok,
                         format!(
@@ -4279,9 +4494,13 @@ impl RigStudioState {
         let top_h = ((height - total_gap) * 0.56).max(160.0);
         let bot_h = (height - total_gap - top_h).max(140.0);
 
-        // 上半：图层语义与遮罩清单（含单图拆层与配准质量报告折叠区）
-        let mut layer_updates: Vec<(String, SemanticPart, bool)> = Vec::new();
+        // 上半：图层语义与遮罩清单（含单图拆层与配准质量报告折叠区 + 语义变更重绑入口）
+        let mut layer_updates: Vec<(String, SemanticPart, bool, bool)> = Vec::new();
         let mut toggle_report_expand = false;
+        let mut trigger_semantic_rebind = false;
+        let has_doc = self.active_doc.is_some();
+        let can_rebind = has_doc && !self.selected_project_id.is_empty();
+        let dirty_count = self.semantic_dirty_layers;
         theme::glass_card()
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -4307,6 +4526,57 @@ impl RigStudioState {
                         });
                     }
                 });
+                if has_doc {
+                    ui.add_space(5.0);
+                    let rebind_label = if dirty_count > 0 {
+                        format!("应用语义变更并重绑 ({dirty_count})")
+                    } else {
+                        "应用语义变更并重绑".to_owned()
+                    };
+                    if dirty_count > 0 {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(46, 86, 94, 110))
+                            .corner_radius(CornerRadius::same(7))
+                            .stroke(Stroke::new(1.0_f32, RIG_MINT))
+                            .inner_margin(Margin::symmetric(7, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "已修改 {dirty_count} 处图层语义，点击下方按钮立即重算骨架/物理绑定。"
+                                        ))
+                                        .size(10.0)
+                                        .color(RIG_MINT),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(3.0);
+                                if theme::pill_button(
+                                    ui,
+                                    &rebind_label,
+                                    can_rebind,
+                                    vec2(ui.available_width(), 24.0),
+                                )
+                                .on_hover_text("将已修改的图层语义提交并重新执行自动绑定与物理链重建")
+                                .clicked()
+                                    && can_rebind
+                                {
+                                    trigger_semantic_rebind = true;
+                                }
+                            });
+                    } else if theme::pill_button(
+                        ui,
+                        &rebind_label,
+                        false,
+                        vec2(ui.available_width(), 23.0),
+                    )
+                    .on_hover_text("按当前图层语义重新执行骨架与物理自动绑定")
+                    .clicked()
+                        && can_rebind
+                    {
+                        trigger_semantic_rebind = true;
+                    }
+                }
                 ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
@@ -4480,7 +4750,8 @@ impl RigStudioState {
                             ui.add_space(4.0);
 
                             if changed {
-                                layer_updates.push((row.id, sem, vis));
+                                let sem_changed = sem != row.semantic;
+                                layer_updates.push((row.id, sem, vis, sem_changed));
                             }
                         }
                     });
@@ -4493,9 +4764,13 @@ impl RigStudioState {
         // 应用本地预览更新并提交后端
         if !layer_updates.is_empty() {
             let pid = self.selected_project_id.clone();
+            let mut sem_delta_count = 0usize;
             if let Some(doc_arc) = self.active_doc.as_mut() {
                 let doc_mut = Arc::make_mut(doc_arc);
-                for (lid, sem, vis) in &layer_updates {
+                for (lid, sem, vis, sem_changed) in &layer_updates {
+                    if *sem_changed {
+                        sem_delta_count += 1;
+                    }
                     if let Some(l) = doc_mut.layers.iter_mut().find(|x| &x.id == lid) {
                         l.semantic = *sem;
                         l.visible = *vis;
@@ -4506,7 +4781,18 @@ impl RigStudioState {
                     }
                 }
             }
-            for (lid, sem, vis) in layer_updates {
+            if sem_delta_count > 0 {
+                self.semantic_dirty_layers =
+                    self.semantic_dirty_layers.saturating_add(sem_delta_count);
+                self.set_banner(
+                    BannerTone::Info,
+                    format!(
+                        "已修改 {} 处图层语义，请点击左栏「应用语义变更并重绑」重建骨架与物理链。",
+                        self.semantic_dirty_layers
+                    ),
+                );
+            }
+            for (lid, sem, vis, _) in layer_updates {
                 if !pid.is_empty() {
                     let side = side_api_value(semantic_part_side_code(sem)).to_owned();
                     self.send_bg(BgRequest::UpdateLayer {
@@ -4519,6 +4805,9 @@ impl RigStudioState {
                     });
                 }
             }
+        }
+        if trigger_semantic_rebind {
+            self.apply_semantic_changes_and_rebind(origin);
         }
 
         ui.add_space(split_gap);
@@ -4922,11 +5211,14 @@ impl RigStudioState {
         let mut empty_demo_clicked = false;
         let mut empty_decompose_clicked = false;
         let ambient_cfg = self.ambient_preset.to_config();
+        let mat_25d_cfg = self.material_25d;
         if let Some(evaluated) = self.step_and_evaluate(ui.ctx(), audio_engine) {
+            let state_25d = Render25DState::from_params(mat_25d_cfg, &self.runtime.params);
             let gl_err_snapshot = self.gl_init_error.lock().ok().and_then(|e| e.clone());
             if self.has_gl && gl_err_snapshot.is_none() {
                 if let Some(doc_arc) = self.active_doc.as_ref().map(Arc::clone) {
                     let eval_arc = Arc::new(evaluated);
+                    let state_25d_arc = Arc::new(state_25d);
                     let renderer_arc = Arc::clone(&self.gl_renderer);
                     let init_err_arc = Arc::clone(&self.gl_init_error);
                     let pan = self.stage_pan;
@@ -4969,7 +5261,7 @@ impl RigStudioState {
                                         pan[0] * info.pixels_per_point,
                                         pan[1] * info.pixels_per_point,
                                     ];
-                                    if let Err(err) = renderer.render_with_ambient(
+                                    if let Err(err) = renderer.render_with_25d(
                                         gl,
                                         &doc_arc,
                                         &eval_arc,
@@ -4978,6 +5270,7 @@ impl RigStudioState {
                                         zoom,
                                         debug_opts,
                                         ambient_cfg,
+                                        &state_25d_arc,
                                     ) {
                                         if let Ok(mut e) = init_err_arc.lock() {
                                             *e = Some(format!(
@@ -4992,8 +5285,16 @@ impl RigStudioState {
                     painter.add(callback);
                 }
             } else {
-                // 无 GL 上下文或 GL 初始化失败：优雅回退到 CPU 软光栅纹理预览，绝不 panic
-                self.paint_cpu_fallback(ui.ctx(), &painter, stage_rect, &evaluated, ambient_cfg);
+                // 无 GL 上下文或 GL 初始化失败：优雅回退到 CPU 软光栅纹理预览（同步 2.5D 预览与离屏隔离组）
+                let cpu_25d = Cpu25DPreviewConfig::from(&state_25d);
+                self.paint_cpu_fallback(
+                    ui.ctx(),
+                    &painter,
+                    stage_rect,
+                    &evaluated,
+                    ambient_cfg,
+                    cpu_25d,
+                );
                 if let Some(err_msg) = gl_err_snapshot {
                     painter.text(
                         pos2(stage_rect.left() + 12.0, stage_rect.top() + 12.0),
@@ -5710,6 +6011,7 @@ impl RigStudioState {
         stage_rect: Rect,
         evaluated: &EvaluatedFrame,
         ambient: AmbientLightConfig,
+        preview_25d: Cpu25DPreviewConfig,
     ) {
         let Some(doc) = self.active_doc.as_ref() else {
             return;
@@ -5740,7 +6042,7 @@ impl RigStudioState {
                 let rw = 360u32;
                 let rh = 440u32;
                 if let Ok(rgba) =
-                    raster.render_rgba_with_ambient(doc, evaluated, rw, rh, None, ambient)
+                    raster.render_rgba_with_25d(doc, evaluated, rw, rh, None, ambient, preview_25d)
                 {
                     let img = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
                     match self.cpu_preview_tex.as_mut() {
@@ -5796,7 +6098,33 @@ impl RigStudioState {
         }
     }
 
-    // ────────────────────────── 右栏：自由手臂/手势 + 动作 + 表情 + 参数 + 物理 + 导出 ──────────────────────────
+    /// 显式应用图层语义变更并触发后端重新自动绑定。
+    fn apply_semantic_changes_and_rebind(&mut self, origin: &str) {
+        if self.selected_project_id.is_empty() {
+            self.set_banner(
+                BannerTone::Warn,
+                "当前为本地预览模式，请先载入或创建服务端工程后再执行语义重绑。",
+            );
+            return;
+        }
+        let pid = self.selected_project_id.clone();
+        let dirty = self.semantic_dirty_layers;
+        self.semantic_dirty_layers = 0;
+        self.set_banner(
+            BannerTone::Info,
+            if dirty > 0 {
+                format!("正在应用 {dirty} 处图层语义变更并重新执行自动绑定…")
+            } else {
+                "正在按当前图层语义重新执行自动绑定…".to_owned()
+            },
+        );
+        self.send_bg(BgRequest::AutoRig {
+            origin: origin.to_owned(),
+            project_id: pid,
+        });
+    }
+
+    // ────────────────────────── 右栏：自由手臂/手势 + 2.5D光影 + 动作 + 表情 + 分类参数 + 物理 + 导出 ──────────────────────────
 
     fn draw_right_column(&mut self, ui: &mut egui::Ui, origin: &str, width: f32, height: f32) {
         egui::ScrollArea::vertical()
@@ -5808,6 +6136,8 @@ impl RigStudioState {
                 ui.set_width((width - 14.0).max(180.0));
                 self.draw_arms_and_gesture_card(ui);
                 ui.add_space(10.0);
+                self.draw_lighting_25d_card(ui);
+                ui.add_space(10.0);
                 self.draw_motions_card(ui);
                 ui.add_space(10.0);
                 self.draw_expressions_card(ui);
@@ -5818,6 +6148,237 @@ impl RigStudioState {
                 ui.add_space(10.0);
                 self.draw_export_card(ui, origin);
             });
+    }
+
+    /// 次世代「✨ 2.5D 类 3D 光影」实时调校面板。
+    fn draw_lighting_25d_card(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        theme::glass_card()
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("✨ 2.5D 类 3D 光影")
+                                .size(theme::text::SUBTITLE)
+                                .strong()
+                                .color(theme::INK),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("默认").clicked() {
+                            self.material_25d = Material25DConfig::default();
+                            changed = true;
+                        }
+                        if toggle_chip(
+                            ui,
+                            if self.material_25d.enabled { "已启用" } else { "已关闭" },
+                            self.material_25d.enabled,
+                        ) {
+                            self.material_25d.enabled = !self.material_25d.enabled;
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                // 风味预设快捷胶囊
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    if ui
+                        .small_button("柔光立绘")
+                        .on_hover_text("柔和日系二游前侧光 + 细腻天使环与水润虹膜")
+                        .clicked()
+                    {
+                        self.material_25d = Material25DConfig::default();
+                        changed = true;
+                    }
+                    if ui
+                        .small_button("月夜轮廓")
+                        .on_hover_text("8600K 冷月 SS Rim Light + 轻侧光，突出发丝轮廓")
+                        .clicked()
+                    {
+                        self.material_25d = Material25DConfig {
+                            enabled: true,
+                            light_azimuth_deg: -58.0,
+                            light_elevation_deg: 28.0,
+                            toon_strength: 0.48,
+                            toon_softness: 0.14,
+                            rim_strength: 0.92,
+                            rim_temp_kelvin: 8600.0,
+                            rim_radius_px: 2.6,
+                            hair_angel_ring_strength: 0.65,
+                            iris_parallax_strength: 0.65,
+                            iris_cornea_gloss: 0.62,
+                            ..self.material_25d
+                        };
+                        changed = true;
+                    }
+                    if ui
+                        .small_button("暖阳侧光")
+                        .on_hover_text("3800K 暖金侧逆光 + 强 Toon 立体层次")
+                        .clicked()
+                    {
+                        self.material_25d = Material25DConfig {
+                            enabled: true,
+                            light_azimuth_deg: 48.0,
+                            light_elevation_deg: 42.0,
+                            toon_strength: 0.62,
+                            toon_softness: 0.16,
+                            rim_strength: 0.78,
+                            rim_temp_kelvin: 3800.0,
+                            rim_radius_px: 2.4,
+                            hair_angel_ring_strength: 0.72,
+                            iris_parallax_strength: 0.58,
+                            iris_cornea_gloss: 0.55,
+                            ..self.material_25d
+                        };
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.add_enabled_ui(self.material_25d.enabled, |ui| {
+                    let mut slider_row = |ui: &mut egui::Ui,
+                                          label: &str,
+                                          val: &mut f32,
+                                          range: std::ops::RangeInclusive<f32>,
+                                          decimals: usize,
+                                          suffix: &str| {
+                        ui.horizontal(|ui| {
+                            let row_w = ui.available_width();
+                            let slider_total_w = (row_w * 0.54).clamp(98.0, 138.0);
+                            ui.spacing_mut().slider_width = (slider_total_w - 48.0).max(50.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
+                                        .size(theme::text::MICRO)
+                                        .color(theme::DIM),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut s = egui::Slider::new(val, range)
+                                    .fixed_decimals(decimals)
+                                    .show_value(true);
+                                if !suffix.is_empty() {
+                                    s = s.suffix(suffix);
+                                }
+                                if ui.add_sized(vec2(slider_total_w, 18.0), s).changed() {
+                                    changed = true;
+                                }
+                            });
+                        });
+                    };
+
+                    slider_row(
+                        ui,
+                        "光源方位角",
+                        &mut self.material_25d.light_azimuth_deg,
+                        -180.0..=180.0,
+                        0,
+                        "°",
+                    );
+                    slider_row(
+                        ui,
+                        "光源仰角",
+                        &mut self.material_25d.light_elevation_deg,
+                        -85.0..=85.0,
+                        0,
+                        "°",
+                    );
+                    slider_row(
+                        ui,
+                        "Toon 侧光强度",
+                        &mut self.material_25d.toon_strength,
+                        0.0..=1.0,
+                        2,
+                        "",
+                    );
+                    slider_row(
+                        ui,
+                        "Toon 过渡柔和",
+                        &mut self.material_25d.toon_softness,
+                        0.04..=0.50,
+                        2,
+                        "",
+                    );
+                    slider_row(
+                        ui,
+                        "SS Rim 强度",
+                        &mut self.material_25d.rim_strength,
+                        0.0..=1.5,
+                        2,
+                        "",
+                    );
+                    slider_row(
+                        ui,
+                        "SS Rim 色温",
+                        &mut self.material_25d.rim_temp_kelvin,
+                        2500.0..=12000.0,
+                        0,
+                        "K",
+                    );
+                    slider_row(
+                        ui,
+                        "发丝天使环",
+                        &mut self.material_25d.hair_angel_ring_strength,
+                        0.0..=1.5,
+                        2,
+                        "",
+                    );
+                    slider_row(
+                        ui,
+                        "虹膜视差深度",
+                        &mut self.material_25d.iris_parallax_strength,
+                        0.0..=1.5,
+                        2,
+                        "",
+                    );
+                    slider_row(
+                        ui,
+                        "角膜水润微光",
+                        &mut self.material_25d.iris_cornea_gloss,
+                        0.0..=1.5,
+                        2,
+                        "",
+                    );
+                });
+
+                ui.add_space(5.0);
+                // 边缘光色温色块预览 + Offscreen 隔离组开关
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    let rgb = self.material_25d.rim_color_rgb();
+                    let swatch = Color32::from_rgb(
+                        (rgb[0] * 255.0).round() as u8,
+                        (rgb[1] * 255.0).round() as u8,
+                        (rgb[2] * 255.0).round() as u8,
+                    );
+                    draw_tiny_tag(
+                        ui,
+                        &format!("Rim {:.0}K", self.material_25d.rim_temp_kelvin),
+                        swatch,
+                    );
+                    if ui
+                        .checkbox(
+                            &mut self.material_25d.isolated_groups_enabled,
+                            "Offscreen 隔离组 (RGBA16F)",
+                        )
+                        .on_hover_text(
+                            "将 RenderGroupMode::Isolated 渲染组先绘入可复用 RGBA16F 离屏 FBO 再一次性合成，彻底消除半透明叠层重影",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            });
+
+        if changed {
+            self.cpu_preview_tex = None;
+        }
     }
 
     fn draw_arms_and_gesture_card(&mut self, ui: &mut egui::Ui) {
@@ -6090,9 +6651,7 @@ impl RigStudioState {
             self.motion_player.stop(0.18);
             if let Some(doc) = self.active_doc.as_ref() {
                 if let Some(exp) = doc.expressions.get(idx) {
-                    let mut tmp = RigRuntime {
-                        params: doc.default_param_map(),
-                    };
+                    let mut tmp = RigRuntime::from_document(doc);
                     tmp.apply_expression(doc, exp, 1.0);
                     self.active_expression = None;
                     self.expr_targets = tmp.params;
@@ -6112,7 +6671,7 @@ impl RigStudioState {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("标准 Cubism 参数")
+                        RichText::new("分类参数滑块")
                             .size(theme::text::SUBTITLE)
                             .strong()
                             .color(theme::INK),
@@ -6123,27 +6682,64 @@ impl RigStudioState {
                         }
                     });
                 });
-                if self.gaze_follow_enabled {
-                    ui.label(
-                        RichText::new("提示：关闭「鼠标追视」后可自由手动锁定转头与视线滑块。")
-                            .size(10.0)
-                            .color(theme::FAINT),
+                ui.add_space(5.0);
+                // 4 分类参数页签（自动折行防止 1080x720 横向溢出）
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for cat in ParamSliderCategory::ALL {
+                        let active = self.param_category == cat;
+                        if toggle_chip(ui, cat.label(), active) {
+                            self.param_category = cat;
+                        }
+                    }
+                });
+                if self.param_category == ParamSliderCategory::HeadGaze && self.gaze_follow_enabled {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("提示：关闭「鼠标追视」后可自由手动锁定转头与视线滑块。")
+                                .size(10.0)
+                                .color(theme::FAINT),
+                        )
+                        .wrap(),
+                    );
+                } else if self.param_category == ParamSliderCategory::PhysicsOut {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("实时显示物理摆锤输出值；拖动可手动预览物理形变幅度。")
+                                .size(10.0)
+                                .color(theme::FAINT),
+                        )
+                        .wrap(),
                     );
                 }
                 ui.add_space(6.0);
 
-                for (pid, label, fallback_min, fallback_max, fallback_def) in STANDARD_SLIDERS {
+                let is_physics_tab = self.param_category == ParamSliderCategory::PhysicsOut;
+                for &(pid, label, fallback_min, fallback_max, fallback_def) in
+                    self.param_category.sliders()
+                {
                     let (min, max, def) = self
                         .active_doc
                         .as_ref()
                         .and_then(|d| d.parameter_def(pid))
                         .map(|p| (p.min, p.max, p.default))
                         .unwrap_or((fallback_min, fallback_max, fallback_def));
-                    let val = self.base_params.entry(pid.to_owned()).or_insert(def);
+                    let mut live_val = if is_physics_tab {
+                        self.runtime
+                            .params
+                            .get(pid)
+                            .copied()
+                            .or_else(|| self.base_params.get(pid).copied())
+                            .unwrap_or(def)
+                    } else {
+                        *self.base_params.entry(pid.to_owned()).or_insert(def)
+                    };
                     ui.horizontal(|ui| {
                         let row_w = ui.available_width();
-                        let slider_total_w = (row_w * 0.56).clamp(108.0, 142.0);
-                        ui.spacing_mut().slider_width = (slider_total_w - 48.0).max(56.0);
+                        let slider_total_w = (row_w * 0.54).clamp(100.0, 140.0);
+                        ui.spacing_mut().slider_width = (slider_total_w - 48.0).max(52.0);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(label)
@@ -6154,13 +6750,18 @@ impl RigStudioState {
                         )
                         .on_hover_text(pid);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let slider = egui::Slider::new(val, min..=max)
+                            let slider = egui::Slider::new(&mut live_val, min..=max)
                                 .fixed_decimals(2)
                                 .show_value(true);
                             if ui.add_sized(vec2(slider_total_w, 18.0), slider).changed() {
-                                self.motion_player.stop(0.18);
-                                self.expr_lerping = false;
-                                self.active_expression = None;
+                                self.base_params.insert(pid.to_owned(), live_val);
+                                if is_physics_tab {
+                                    self.runtime.params.insert(pid.to_owned(), live_val);
+                                } else {
+                                    self.motion_player.stop(0.18);
+                                    self.expr_lerping = false;
+                                    self.active_expression = None;
+                                }
                             }
                         });
                     });
@@ -10387,5 +10988,97 @@ mod tests {
         assert!(PSD_DRAFT_HONEST_BANNER.contains("Photoshop / Inochi Creator / Live2D Cubism"));
         assert!(PSD_DRAFT_HONEST_BANNER.contains("不建议未经精修直接作为高定成品"));
         assert!(DECOMPOSE_REQUEST_TIMEOUT_SECS >= 600);
+    }
+
+    #[test]
+    fn phase1b_semantics_categorized_sliders_25d_lighting_and_semantic_rebind() {
+        // 1. 精细语义下拉完整覆盖 102 项核心部位（含猫耳/猫尾/三层裙边与精细发丝/眼睑/唇齿/球形关节）
+        assert_eq!(ALL_SEMANTIC_PARTS.len(), 102);
+        for must_have in [
+            SemanticPart::CatEarLeft,
+            SemanticPart::CatEarRight,
+            SemanticPart::TailTip,
+            SemanticPart::SkirtRuffleOuter,
+            SemanticPart::HairFrontCenter,
+            SemanticPart::HairFrontLeft,
+            SemanticPart::HairBackCenter,
+            SemanticPart::HairSideInnerLeft,
+            SemanticPart::HairSideOuterRight,
+            SemanticPart::Ahoge,
+            SemanticPart::HairShadow,
+            SemanticPart::AccessoryChain,
+            SemanticPart::NeckShadow,
+            SemanticPart::ShoulderCapLeft,
+            SemanticPart::SleeveCuffRight,
+            SemanticPart::ArmWristLeft,
+            SemanticPart::HandRight,
+            SemanticPart::EyeScleraShadowLeft,
+            SemanticPart::EyePupilRight,
+            SemanticPart::EyeLashLowerLeft,
+            SemanticPart::EyelidSkinUpperRight,
+            SemanticPart::EyelidSkinLowerLeft,
+            SemanticPart::EyelidCreaseRight,
+            SemanticPart::MouthUpperSkin,
+            SemanticPart::MouthLowerSkin,
+            SemanticPart::TeethUpper,
+            SemanticPart::TeethLower,
+        ] {
+            assert!(
+                ALL_SEMANTIC_PARTS.contains(&must_have),
+                "ALL_SEMANTIC_PARTS missing {:?}",
+                must_have
+            );
+        }
+        assert_eq!(
+            semantic_part_with_side(SemanticPart::HairFrontLeft, "R"),
+            SemanticPart::HairFrontRight
+        );
+
+        // 2. 4 分类参数滑块面板完整覆盖头部/五官/躯干手臂/物理输出
+        assert_eq!(ParamSliderCategory::ALL.len(), 4);
+        let total_sliders: usize = ParamSliderCategory::ALL
+            .iter()
+            .map(|c| c.sliders().len())
+            .sum();
+        assert!(total_sliders >= 50, "expected >= 50 categorized sliders, got {total_sliders}");
+
+        // 3. 2.5D 光影配置 + 语义重绑触发 + 1080x720 四分类无 panic 渲染
+        let creds: Arc<dyn CredentialProvider> = Arc::new(DummyCreds);
+        let mut state = RigStudioState::new(false, creds);
+        let (tx, rx) = mpsc::channel::<BgRequest>();
+        state.bg_tx = tx;
+        let (doc, _, _) = studio_rig::create_demo_rig("Phase 1B 2.5D 验证", None).unwrap();
+        let pid = doc.id.clone();
+        state.install_document(doc);
+        assert!(state.material_25d.enabled);
+        assert!(state.material_25d.isolated_groups_enabled);
+        assert_eq!(state.semantic_dirty_layers, 0);
+
+        state.semantic_dirty_layers = 2;
+        state.apply_semantic_changes_and_rebind("http://127.0.0.1:47321");
+        assert_eq!(state.semantic_dirty_layers, 0);
+        match rx.try_recv().expect("apply_semantic_changes_and_rebind must enqueue AutoRig") {
+            BgRequest::AutoRig { project_id, .. } => assert_eq!(project_id, pid),
+            _ => panic!("expected BgRequest::AutoRig"),
+        }
+
+        let audio = NativeAudioEngine::new();
+        let ctx = egui::Context::default();
+        for cat in ParamSliderCategory::ALL {
+            state.param_category = cat;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        state.draw(ui, "http://127.0.0.1:47321", &audio, &[]);
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+        }
+        assert!(state.cpu_preview_tex.is_some());
     }
 }

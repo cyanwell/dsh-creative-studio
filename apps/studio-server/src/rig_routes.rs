@@ -668,6 +668,18 @@ fn select_parent_deformer_for_semantic(sem: SemanticPart) -> &'static str {
             ..
         } => "deformer_arm_r_wrist",
         SemanticPart::Skirt => "deformer_skirt_sway",
+        SemanticPart::SkirtRuffleOuter => "deformer_skirt_ruffle_outer",
+        SemanticPart::SkirtRuffleMid => "deformer_skirt_ruffle_mid",
+        SemanticPart::SkirtRuffleInner => "deformer_skirt_ruffle_inner",
+        SemanticPart::TailRoot => "def_tail_root",
+        SemanticPart::TailMid => "def_tail_mid",
+        SemanticPart::TailTip => "def_tail_tip",
+        SemanticPart::CatEarLeft
+        | SemanticPart::CatEarBackLeft
+        | SemanticPart::CatEarTuftLeft => "def_cat_ear_l",
+        SemanticPart::CatEarRight
+        | SemanticPart::CatEarBackRight
+        | SemanticPart::CatEarTuftRight => "def_cat_ear_r",
         SemanticPart::Face
         | SemanticPart::Ear
         | SemanticPart::EarLeft
@@ -744,7 +756,9 @@ fn select_render_group_for_semantic(sem: SemanticPart) -> &'static str {
         SemanticPart::HairBack
         | SemanticPart::HairBackLeft
         | SemanticPart::HairBackCenter
-        | SemanticPart::HairBackRight => "rg_hair_back",
+        | SemanticPart::HairBackRight
+        | SemanticPart::CatEarBackLeft
+        | SemanticPart::CatEarBackRight => "rg_hair_back",
         SemanticPart::Body
         | SemanticPart::Neck
         | SemanticPart::NeckShadow
@@ -767,7 +781,13 @@ fn select_render_group_for_semantic(sem: SemanticPart) -> &'static str {
         | SemanticPart::HandLeft
         | SemanticPart::HandRight
         | SemanticPart::HandGestureSlot { .. }
-        | SemanticPart::Skirt => "rg_body",
+        | SemanticPart::Skirt
+        | SemanticPart::SkirtRuffleOuter
+        | SemanticPart::SkirtRuffleMid
+        | SemanticPart::SkirtRuffleInner
+        | SemanticPart::TailRoot
+        | SemanticPart::TailMid
+        | SemanticPart::TailTip => "rg_body",
         SemanticPart::HairFront
         | SemanticPart::HairFrontCenter
         | SemanticPart::HairFrontLeft
