@@ -1,4 +1,4 @@
-# DSH Creative Studio v4.2
+# DSH Creative Studio v4.3.0
 
 **纯 Rust + egui/eframe 原生打造的 Windows 多模态 AI 创作工作台**——零 Electron、零 WebView 网页套壳，毫秒级冷启，一站打通 **云端/本地生图、3D 星环图库、无限设计画板、纯 Rust MIDI 多轨编曲、四轨 NVENC 视频剪辑、HTML 代码动画渲染、导演分镜流水线、SoulRig v4 商业级 60–80 层 Live2D 自由手臂/蒙皮/Soft-IK 绑定工坊** 与 **16 项标准 MCP 智能体共创工具**。
 
@@ -12,10 +12,10 @@
 
 | 指标 | 实测值 | 说明 |
 |---|---|---|
-| **纯 Rust 源码规模** | **84 个 `.rs` 文件 · 175,134 行**（164,417 非空行） | 桌面端 + 本地 Core 服务端 + API + SoulRig v4 引擎 + 提示词内核全纯 Rust |
-| **适配与桥接脚本** | **8 个 `.js/.mjs` 文件 · 5,422 行** | 宿主无关 MCP Server、DSH Host 桥接与 HTML 动画渲染器 |
-| **Release 可执行体积** | **桌面端 31.27 MiB + Core 37.41 MiB** | `dsh-creative-studio.exe` + `studio-server.exe`，4x MSAA 硬件抗锯齿，0 网页套壳 |
-| **自动化测试** | **872 / 872 全绿** | Core / Desktop / Server / API / SoulRig v4 / Prompt Workbench (846) + MCP stdio 契约 (26) |
+| **纯 Rust 源码规模** | **85 个 `.rs` 文件 · 183,218 行**（172,192 非空行） | 桌面端 + 本地 Core 服务端 + API + SoulRig v4 引擎 + 提示词内核全纯 Rust |
+| **适配与桥接脚本** | **8 个 `.js/.mjs` 文件 · 5,444 行** | 宿主无关 MCP Server、DSH Host 桥接与 HTML 动画渲染器 |
+| **Release 可执行体积** | **桌面端 31.38 MiB + Core 37.94 MiB** | `dsh-creative-studio.exe` + `studio-server.exe`，4x MSAA 硬件抗锯齿，0 网页套壳 |
+| **自动化测试** | **904 / 904 全绿** | Rust 全工作区 (857 passed, 0 failed) + MCP stdio 契约 (26) + DSH Host 桥接 (15) + 发布打包门禁 (6) |
 | **标准 MCP 工具面** | **16 项全链路工具** | 图像、画板、提示词、MIDI、分镜、HTML 动画、4 轨视频工程、SoulRig Live2D 全开放 |
 | **开源协议** | **MIT License** | 完整代码开源，见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
 
@@ -37,7 +37,7 @@
 
 ---
 
-## v4.2 全链路十大工作台能力
+## v4.3 全链路十大工作台能力（含灵动工坊三工位与持久化防丢门禁）
 
 1. **创作首页与双境工作流**：实时展示 Core 健康态、本地/云端双境自动切换、最近作品与一键进入各工坊；空态不虚构占位作品。
 2. **智能渠道设置（Profile Auto-Complete）**：支持 OpenAI 兼容中转、DashScope、订阅通道、本地 ComfyUI 等多渠道；仅填服务地址、API Key 与模型名即可一键「自动完善配置」（智能补全 `/v1` 端点与协议形态、拉取模型列表、自动补齐尺寸/质量/编辑能力表、实时探活连通性），API Key 存入 Windows Credential Manager。
@@ -52,10 +52,11 @@
    - **云端 AI 视频**：支持 OpenAI `/videos`、中转 `/video/generations`、Veo、Kling、Runway、DashScope、Seedance 首尾帧/文生视频。
 8. **提示词工坊与本地丹房（ComfyUI）**：导入本地 Prompt Workbench 词库进行结构化解析/编译/扩写（内置 541 条灵感提示词）；直连本机回环 ComfyUI，支持内置工作流排队、SHA-256 去重搬运参考图、历史查询与一键导入图库。
 9. **导演分镜流水线 & Agent 共创实况舱**：输入一句话灵感或完整剧本即可智能拆镜、绑定图库画面、选择导演风格包与 MIDI 配乐，一键装配为可继续精修的四轨视频工程；右上角「Agent 实况」抽屉实时呈现 MCP 调用记录、上下文速递与一键定位，支持随时接管与撤回。
-10. **SoulRig v4 灵动工坊（纯 Rust MIT 商业级 60–80 层 Live2D 自由动作、蒙皮与 Soft-IK 产线）**：
-    - **四档单图自动拆层 + 云端渠道/模型热插拔**：新增 **`商业 60–80 层 v4` (`industrial_v4`)**（1024² 脸部眼/口物理肉色遮罩、Multiply 发影/颈影、双臂 $R=0.52W$ 球形关节重叠帽 + 6 套腕部对齐手势槽），同时兼容 **`工业 31 层 v3` (`industrial_v3`)**、**`端云精拆` (`hybrid_cloud`)** 与 **`纯本地极速` (`local_fast`)**；
-    - **2D 对偶复数蒙皮 + 2-Bone Soft-IK + 5 层自然度混合器**：纯 Rust 原生实现 **2D 余切拉普拉斯调和权重 + 2D 对偶复数蒙皮（Dual-Complex Skinning）**、**2-Bone Analytical Soft-IK**（舞台交互拖手标靶 + 指数软限幅消 Pop + FABRIK）、**t3ssel8r 二阶弹簧阻尼器**、**1D Simplex fBm 非对称呼吸 + 眼球 Micro-Saccades + Log-Normal 双眨眼**、**80ms 手势挤压拉伸 Cross-Fade（6 槽位）**、**13 套 3D 动作（含双手比心/优雅指点/舒展伸懒腰）** 且播动作不吞噬鼠标追视；
-    - **商业级 GPU 画质**：4x MSAA 硬件抗锯齿、OpenGL 3.3 全链路 **Mipmap + 5-tap 柔和 Alpha Coverage + `BlendMode::Screen` / 透明安全 `Multiply` + 4 档实时环境光色乘与底部羽化**；100% 向后兼容旧版 `*.soulrig` 容器。
+10. **SoulRig v4 灵动工坊（v4.3 三大清晰工位：精品微动 + 透明循环视频舞台 + PSD 80 层初稿拆分台）**：
+    - **工位 ① 精品微动立绘（默认主推 · 保原画）**：纯 Rust 原生 14 层二游级精品微动产线（`microrig.rs`），不篡改原画面庞笔触；内置 **Alpha 反混合去污染** 剥离白底边缘雾气，提供 `#080B12` 深黑底与 `#F4F1EA` 宣纸底双底实时验边，并以 **14 层静态重拼 `PSNR >= 38.0 dB` + 深黑底亮边比** 双重数学质检硬门禁把关，一键导出标准 `.microrig` 目录与 `.microrig.zip`；
+    - **工位 ② 透明循环视频舞台（`AlphaVideoStage`）**：首尾帧锁死 I2V 构造（`first_frame == last_frame`），通过 FFmpeg `CREATE_NO_WINDOW` 零闪黑静默导出 **双通道 Packed H.264/MP4**（左 RGB + 8px 纯黑 Guard Band + 右全分辨率 Alpha），一键原子推送 `.avloop` 资产至舞台目录；
+    - **工位 ③ PSD 80 层初稿拆分台 + SoulRig v4 完整绑定内核**：诚实定位快速预拆分层 `.psd` 草图供 Photoshop / Inochi Creator / Live2D Cubism 人工精修，并完整保留四档自动拆层（`industrial_v4` / `industrial_v3` / `hybrid_cloud` / `local_fast`）、**2D 对偶复数蒙皮 + 2-Bone Analytical Soft-IK + FABRIK + 5 层自然度混合器 + 13 动作 / 6 手势**；
+    - **商业级 GPU 画质与数据目录防漂移**：4x MSAA 硬件抗锯齿，OpenGL 3.3 修复发丝半透明边缘零白边（`smoothstep(0.65, 0.98, pm.a)` 严控顶光于不透明内部 + 全链 Mipmap 实时 VRAM 估算）；Core 数据主目录实行 `CREATIVE_STUDIO_HOME` → `home-pointer.json` → `%LOCALAPPDATA%/dsh-creative-studio` 三级防漂移锚定，并在 `/health`、`/config` 与桌面端可视化呈现当前挂载 `dataDir`。
 
 ---
 
@@ -206,7 +207,7 @@ cargo build --workspace --release --locked
 
 ### 4. 可选 DSH Host Pairing（经典桥接）
 
-除标准 15 工具 MCP 外，仓库仍完整保留 `adapters/dsh-host-bridge` 宿主插件桥接，支持通过 `CREATIVE_STUDIO_PAIRING_TOKEN` 与 DSH Host Credentials / Attachments 联动，详见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
+除标准 16 工具 MCP 外，仓库仍完整保留 `adapters/dsh-host-bridge` 宿主插件桥接，支持通过 `CREATIVE_STUDIO_PAIRING_TOKEN` 与 DSH Host Credentials / Attachments 联动，详见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
 
 ---
 
@@ -234,6 +235,14 @@ node --test adapters/dsh-host-bridge/test/bridge.test.js
 
 ## 更新记录
 
+- **v4.3.0（2026-12-07）**：
+  - **灵动工坊活体制偶三工位架构升级**：
+    - **工位 ① 精品微动立绘（默认主推）**：新增 `crates/studio-core/src/microrig.rs`（14 层二游级保原画微动拆层、Alpha 反混合边缘去污染、`#080B12` 深黑 / `#F4F1EA` 宣纸双底验边、静态重拼 `PSNR >= 38.0 dB` 数学质检硬门禁、标准 `.microrig` 目录与 `.microrig.zip` 导出）；
+    - **工位 ② 透明循环视频舞台**：新增 `crates/studio-core/src/avloop.rs`（首尾帧锁死 `first_frame == last_frame` I2V 请求、FFmpeg `CREATE_NO_WINDOW` 零闪黑静默编码双通道 Packed H.264/MP4 `[左 RGB + 8px 纯黑 Guard Band + 右全分辨率 Alpha]`、动态路径发现一键原子推送舞台目录）；
+    - **工位 ③ PSD 80 层初稿拆分台**：明确诚实横幅定位为供 Photoshop / Inochi Creator / Live2D Cubism 人工精修的快速预拆初稿，服务端新增 `/api/v1/rigs/microrig/build`、`.../export-microrig`、`/api/v1/rigs/avloop/submit-i2v`、`.../pack`、`.../push-stage` 全套 HTTP 路由；
+  - **渲染画质与显存观测加固**：修复 `crates/studio-rig/src/gl_renderer.rs` 片元着色器发丝半透明边缘白边污染（改用 `smoothstep(0.65, 0.98, pm.a) * (1.0 - y_norm) * 0.12` 严控顶光于不透明内部），并新增全链 Mipmap + 遮罩 FBO 实时 VRAM 估算；
+  - **数据主目录防漂移锚定与可观测性**：Core 落地 `CREATIVE_STUDIO_HOME` → `home-pointer.json` → `%LOCALAPPDATA%/dsh-creative-studio` 三级解析优先级，`/health` 与 `/config` 透出当前挂载 `dataDir`，桌面端连接面板与渠道设置页实时展示并支持一键复制，拉起本地 Core 自动透传 `CREATIVE_STUDIO_HOME`；
+  - **全量实测验收**：**904 / 904 自动化测试全绿**（Rust 全工作区 `857` passed / `0` failed + MCP stdio 契约 `26` + DSH Host 桥接 `15` + 打包门禁 `6`），Release 体积 `dsh-creative-studio.exe` `31.38 MiB` + `studio-server.exe` `37.94 MiB`。
 - **v4.2（2026-12-06）**：
   - **SoulRig v4 商业级纯 Rust Live2D 内核跃迁**：新增 `skinning.rs`（2D 余切拉普拉斯调和权重 + 2D 对偶复数蒙皮）、`ik.rs`（2-Bone Analytical Soft-IK + FABRIK）、`dynamics.rs`（t3ssel8r 二阶弹簧阻尼器 + 1D Simplex fBm 非对称呼吸 + 80ms 手势 Cross-Fade）；支持 **60–80+ 层商业语义与 6 套互斥手势槽**、对称二次物理圆弧、全角色底缘枢轴、5 层实时动画混合器（播动作不吞噬鼠标追视）与 **13 套动作**（新增双手比心 / 优雅指点 / 舒展）；
   - **画质与工坊交互全面升级**：桌面端开启 **4x MSAA**，OpenGL 3.3 补全 **Mipmap + 5-tap 柔和 Alpha Coverage + `BlendMode::Screen` + 透明安全 `Multiply` + 4 档实时环境光色乘**；灵动工坊新增 **舞台交互式 Soft-IK 拖手标靶**、左右手 6 手势切换与热插拔 **`industrial_v4`** 60–80 层拆层入口；

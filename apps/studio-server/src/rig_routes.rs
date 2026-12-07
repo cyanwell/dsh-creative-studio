@@ -66,8 +66,8 @@ pub(crate) const MAX_DECOMPOSE_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_RIG_DEFAULT_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RIG_LARGE_UPLOAD_HTTP_BODY_BYTES: usize = 48 * 1024 * 1024;
 const CLOUD_INPAINT_SLOT_TIMEOUT_SECS: u64 = 75;
-const INDUSTRIAL_V3_PLATE_TIMEOUT_SECS: u64 = 150;
-const INDUSTRIAL_V3_PYTHON_TIMEOUT_SECS: u64 = 240;
+const INDUSTRIAL_V3_PLATE_TIMEOUT_SECS: u64 = 180;
+const INDUSTRIAL_V3_PYTHON_TIMEOUT_SECS: u64 = 600;
 const INDUSTRIAL_V3_MAX_CONCURRENT_PLATES: usize = 3;
 const INDUSTRIAL_V3_MAX_PIPE_BYTES: usize = 128 * 1024;
 /// 重 CPU 操作（import-psd / decompose-image / auto-rig / render-frame / export-gif / push-to-video）的并发许可上限。
@@ -4635,6 +4635,8 @@ pub(crate) async fn decompose_image_inner(
 
                             fs::write(plates_dir.join("00_master.png"), &master_png)
                                 .map_err(|e| format!("写入 00_master.png 失败：{e}"))?;
+                            fs::write(plates_dir.join("00_master_v4.png"), &master_png)
+                                .map_err(|e| format!("写入 00_master_v4.png 失败：{e}"))?;
                             for (_, fname, bytes) in &plates_map {
                                 fs::write(plates_dir.join(fname), bytes)
                                     .map_err(|e| format!("写入底板 {fname} 失败：{e}"))?;
@@ -5194,16 +5196,693 @@ pub(crate) async fn push_to_video_inner(
 }
 
 // ============================================================================
+// Creative Studio v4.3 三大工位新增接口：
+//   工位 ① MicroMotion (.microrig 保原画 12-18 层微动构建 + #080B12 验边 & PSNR>=38dB 门禁)
+//   工位 ② AlphaVideoStage (.avloop 首尾帧锁死 I2V + 双通道 Packed H.264/MP4 + AgentSoul 舞台推送)
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroRigBuildRequest {
+    pub name: Option<String>,
+    pub image_base64: Option<String>,
+    pub image_path: Option<String>,
+    pub preset_id: Option<String>,
+    #[serde(default = "default_bool_true")]
+    pub decontaminate_edges: bool,
+    pub output_dir: Option<String>,
+}
+
+fn default_bool_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroRigBuildResponse {
+    pub project: RigProjectDetail,
+    pub receipt: studio_core::microrig::MicroRigExportReceipt,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMicroRigRequest {
+    pub output_dir: Option<String>,
+    #[serde(default = "default_bool_true")]
+    pub decontaminate_edges: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvLoopPackRequest {
+    pub name: Option<String>,
+    /// 模式 A：对外部视频文件（去背或纯色底抠像）打包双通道 .avloop
+    pub source_video_path: Option<String>,
+    pub key_color_hex: Option<String>,
+    /// 模式 B：对透明 PNG 序列目录打包双通道 .avloop
+    pub png_sequence_dir: Option<String>,
+    /// 模式 C：对单张立绘（Base64、本机路径或现有 rigId）合成无缝周期呼吸循环并打包 .avloop
+    pub portrait_base64: Option<String>,
+    pub portrait_path: Option<String>,
+    pub rig_id: Option<String>,
+    pub fps: Option<u32>,
+    pub duration_seconds: Option<u32>,
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub push_to_stage: bool,
+    pub target_stage_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvLoopPackResponse {
+    pub pack: studio_core::avloop::AvLoopPackReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_push: Option<studio_core::avloop::AvLoopStagePushReceipt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvLoopPushStageRequest {
+    pub bundle_dir: String,
+    pub target_stage_dir: Option<String>,
+}
+
+fn built_microrig_to_psd_doc(built: &studio_core::microrig::BuiltMicroRig) -> PsdDocument {
+    let w = built.manifest.canvas_width;
+    let h = built.manifest.canvas_height;
+    let mut layers = Vec::with_capacity(built.layers.len());
+    for (idx, item) in built.layers.iter().enumerate() {
+        let cb = item.spec.crop_box;
+        let cw = cb.width.max(1);
+        let ch = cb.height.max(1);
+        let mut cropped_rgba = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+        for y in cb.y..(cb.y + ch).min(h) {
+            for x in cb.x..(cb.x + cw).min(w) {
+                cropped_rgba.extend_from_slice(&item.image.get_pixel(x, y).0);
+            }
+        }
+        layers.push(PsdLayer {
+            name: item.spec.id.clone(),
+            folder_path: vec![item.spec.group.clone()],
+            left: cb.x as i32,
+            top: cb.y as i32,
+            width: cw,
+            height: ch,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: studio_rig::ir::BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some((idx + 1) as u32),
+            rgba: cropped_rgba,
+        });
+    }
+    PsdDocument {
+        width: w,
+        height: h,
+        layers,
+    }
+}
+
+fn load_image_bytes_from_base64_or_path(
+    b64_opt: Option<&str>,
+    path_opt: Option<&str>,
+    id: Uuid,
+) -> Result<Vec<u8>, HttpApiError> {
+    if let Some(b64) = b64_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        return base64_decode_bounded(b64, MAX_DECOMPOSE_IMAGE_BYTES).map_err(|err| match err {
+            Base64DecodeError::TooLarge => HttpApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "上传立绘大小超过 24 MiB 安全上限",
+                false,
+            ),
+            Base64DecodeError::Invalid => HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "imageBase64 解码失败：非法的 Base64 编码",
+                false,
+            ),
+        });
+    }
+    if let Some(raw_p) = path_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if path_contains_parent_dir(raw_p) {
+            return Err(HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "图像路径不允许包含 '..'",
+                false,
+            ));
+        }
+        let bytes = fs::read(raw_p).map_err(|e| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                format!("读取本机立绘文件 '{raw_p}' 失败：{e}"),
+                false,
+            )
+        })?;
+        if bytes.is_empty() || bytes.len() > MAX_DECOMPOSE_IMAGE_BYTES {
+            return Err(HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "立绘文件为空或超过 24 MiB 安全上限",
+                false,
+            ));
+        }
+        return Ok(bytes);
+    }
+    Err(HttpApiError::new(
+        StatusCode::BAD_REQUEST,
+        id,
+        ApiErrorCode::InvalidRequest,
+        "必须提供 imageBase64 或 imagePath",
+        false,
+    ))
+}
+
+async fn microrig_build_handler(
+    State(state): State<RigRouterInnerState>,
+    headers: HeaderMap,
+    Json(req): Json<MicroRigBuildRequest>,
+) -> Result<Json<SuccessEnvelope<MicroRigBuildResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let started = Instant::now();
+    let project_name = sanitize_project_name(req.name.as_deref(), "精品微动立绘")
+        .map_err(|err| map_rig_error(err, id))?;
+    let image_bytes = load_image_bytes_from_base64_or_path(
+        req.image_base64.as_deref(),
+        req.image_path.as_deref(),
+        id,
+    )?;
+
+    let permit = state
+        .inner
+        .rig
+        .try_acquire_heavy_slot()
+        .map_err(|err| map_rig_error(err, id))?;
+    let rig = state.inner.rig.clone();
+    let preset_id = req.preset_id.clone();
+    let decontaminate = req.decontaminate_edges;
+    let explicit_out = req.output_dir.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<MicroRigBuildResponse, RigServiceError> {
+        let _permit = permit;
+        let opts = studio_core::microrig::MicroRigBuildOptions {
+            decontaminate_edges: decontaminate,
+            feather_px: 6.0,
+        };
+        let built = studio_core::microrig::build_microrig_from_bytes(&project_name, &image_bytes, opts)
+            .map_err(|e| RigServiceError::InvalidRequest(e.to_string()))?;
+
+        let psd_doc = built_microrig_to_psd_doc(&built);
+        let psd_bytes = write_psd(&psd_doc)
+            .map_err(|e| RigServiceError::Internal(format!("打包微动 PSD 缓存失败：{e}")))?;
+
+        let host_snap = rig
+            .plugins
+            .read()
+            .map_err(|_| RigServiceError::Internal("插件宿主锁损坏".into()))?
+            .clone();
+        let verified_preset = RigService::verify_requested_preset(&host_snap, preset_id.as_deref())?;
+        let auto_opts = AutoRigOptions {
+            project_name: project_name.clone(),
+            preset_id: verified_preset,
+            ..Default::default()
+        };
+        let mut rig_doc = auto_rig_from_layers(
+            &psd_doc.layers,
+            psd_doc.width,
+            psd_doc.height,
+            &auto_opts,
+            Some(&host_snap),
+        )?;
+        rig_doc.metadata.insert(
+            "workstation".to_owned(),
+            serde_json::Value::String("micromotion".to_owned()),
+        );
+        if let Ok(qc_val) = serde_json::to_value(&built.manifest.qc) {
+            rig_doc.metadata.insert("microrig_qc".to_owned(), qc_val);
+        }
+
+        rig.persist_project(&rig_doc, Some(&psd_bytes))?;
+        let pdir = rig.project_dir(&rig_doc.id)?;
+        let _ = atomic_write_file(&pdir.join("source.png"), &image_bytes);
+
+        let target_export_parent = match explicit_out.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => {
+                if path_contains_parent_dir(custom) {
+                    return Err(RigServiceError::InvalidRequest(
+                        "outputDir 不允许包含 '..'".into(),
+                    ));
+                }
+                PathBuf::from(custom)
+            }
+            None => pdir.join("exports"),
+        };
+        fs::create_dir_all(&target_export_parent)?;
+        let receipt = studio_core::microrig::export_microrig_bundle(&built, &target_export_parent, &project_name)
+            .map_err(|e| RigServiceError::Internal(e.to_string()))?;
+
+        Ok(MicroRigBuildResponse {
+            project: build_project_detail(&rig_doc),
+            receipt,
+        })
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "构建精品微动立绘工作线程异常",
+            false,
+        )
+    })?
+    .map_err(|err| map_rig_error(err, id))?;
+
+    record_activity(
+        &state,
+        "rig_microrig_build",
+        format!(
+            "精品微动构建「{}」（{} 层 · PSNR {:.2} dB · 亮边比 {:.2}%）",
+            res.project.name,
+            res.receipt.layer_count,
+            res.receipt.qc.psnr_db,
+            res.receipt.qc.bright_fringe_ratio * 100.0
+        ),
+        "microrig",
+        Some(res.project.id.clone()),
+        res.receipt.qc.passed_gate,
+        started,
+    );
+    Ok(success(id, res))
+}
+
+async fn export_microrig_handler(
+    State(state): State<RigRouterInnerState>,
+    AxumPath(project_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<SuccessEnvelope<studio_core::microrig::MicroRigExportReceipt>>, HttpApiError> {
+    let id = request_id(&headers);
+    let req: ExportMicroRigRequest = parse_optional_json(&body, id)?;
+    let permit = state
+        .inner
+        .rig
+        .try_acquire_heavy_slot()
+        .map_err(|err| map_rig_error(err, id))?;
+    let rig = state.inner.rig.clone();
+
+    let receipt = tokio::task::spawn_blocking(move || -> Result<studio_core::microrig::MicroRigExportReceipt, RigServiceError> {
+        let _permit = permit;
+        let doc = rig.load_document(&project_id)?;
+        let pdir = rig.project_dir(&doc.id)?;
+        let src_png = pdir.join("source.png");
+        let image_bytes = if src_png.is_file() {
+            fs::read(&src_png)?
+        } else {
+            let params = current_param_values(&doc);
+            let evaluated = RigRuntime::evaluate_with_params(&doc, &params, Vec::new());
+            render_frame_png(
+                &doc,
+                &evaluated,
+                doc.canvas.width.clamp(64, 2048),
+                doc.canvas.height.clamp(64, 2048),
+                None,
+            )?
+        };
+        let built = studio_core::microrig::build_microrig_from_bytes(
+            &doc.name,
+            &image_bytes,
+            studio_core::microrig::MicroRigBuildOptions {
+                decontaminate_edges: req.decontaminate_edges,
+                feather_px: 6.0,
+            },
+        )
+        .map_err(|e| RigServiceError::Internal(e.to_string()))?;
+
+        let export_parent = match req.output_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => {
+                if path_contains_parent_dir(custom) {
+                    return Err(RigServiceError::InvalidRequest("outputDir 不允许包含 '..'".into()));
+                }
+                PathBuf::from(custom)
+            }
+            None => pdir.join("exports"),
+        };
+        fs::create_dir_all(&export_parent)?;
+        studio_core::microrig::export_microrig_bundle(&built, &export_parent, &doc.name)
+            .map_err(|e| RigServiceError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "导出 .microrig 工作线程异常",
+            false,
+        )
+    })?
+    .map_err(|err| map_rig_error(err, id))?;
+
+    Ok(success(id, receipt))
+}
+
+async fn avloop_submit_i2v_handler(
+    State(state): State<RigRouterInnerState>,
+    headers: HeaderMap,
+    Json(params): Json<studio_core::avloop::LockedLoopI2vParams>,
+) -> Result<(StatusCode, Json<SuccessEnvelope<studio_api::JobReceipt>>), HttpApiError> {
+    let id = request_id(&headers);
+    let video_req = studio_core::avloop::build_locked_loop_video_request(params).map_err(|err| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            err.code,
+            err.message,
+            err.retryable,
+        )
+    })?;
+
+    let (receipt, created) = state
+        .inner
+        .core
+        .enqueue_video_generate_job(id, &video_req)
+        .map_err(|err| HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            err.to_string(),
+            false,
+        ))?;
+
+    if created {
+        let core = state.inner.core.clone();
+        let video_opt = state.inner.video.clone();
+        let job_id = receipt.job_id;
+        tokio::spawn(async move {
+            if let Err(err) = core.run_video_generate_job(job_id, video_opt.as_deref()).await {
+                tracing::error!(job_id = %job_id, error = %err, "avloop locked first=last I2V job failed");
+                let _ = core.fail_image_job(job_id, &err);
+            }
+        });
+    }
+
+    record_activity(
+        &state,
+        "rig_avloop_submit_i2v",
+        format!("提交首尾帧锁死透明循环视频 I2V 任务 {}", receipt.job_id),
+        "video_job",
+        Some(receipt.job_id.to_string()),
+        true,
+        Instant::now(),
+    );
+
+    Ok((StatusCode::ACCEPTED, success(id, receipt)))
+}
+
+async fn avloop_pack_handler(
+    State(state): State<RigRouterInnerState>,
+    headers: HeaderMap,
+    Json(req): Json<AvLoopPackRequest>,
+) -> Result<Json<SuccessEnvelope<AvLoopPackResponse>>, HttpApiError> {
+    let id = request_id(&headers);
+    let started = Instant::now();
+    let slug = sanitize_project_name(req.name.as_deref(), "stage_avatar")
+        .map_err(|err| map_rig_error(err, id))?;
+    let ffmpeg_bin = state
+        .inner
+        .video
+        .as_ref()
+        .map(|v| v.ffmpeg_bin_path())
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var("STUDIO_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_owned()),
+            )
+        });
+    let studio_data_dir = state.inner.core.data_dir().to_path_buf();
+    let rig = state.inner.rig.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<AvLoopPackResponse, String> {
+        let out_parent = match req.output_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => {
+                if path_contains_parent_dir(custom) {
+                    return Err("outputDir 不允许包含 '..'".to_owned());
+                }
+                PathBuf::from(custom)
+            }
+            None => studio_data_dir.join("avloop-packages"),
+        };
+        fs::create_dir_all(&out_parent).map_err(|e| format!("创建 avloop 输出目录失败：{e}"))?;
+
+        let fps = req.fps.unwrap_or(24).clamp(12, 60);
+        let duration_secs = req.duration_seconds.unwrap_or(4).clamp(2, 10);
+
+        let pack = if let Some(vp) = req
+            .source_video_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if path_contains_parent_dir(vp) {
+                return Err("sourceVideoPath 不允许包含 '..'".to_owned());
+            }
+            studio_core::avloop::pack_video_file_to_avloop(
+                &ffmpeg_bin,
+                Path::new(vp),
+                req.key_color_hex.as_deref(),
+                Some(fps),
+                &out_parent,
+                &slug,
+            )
+            .map_err(|e| e.to_string())?
+        } else if let Some(seq_dir) = req
+            .png_sequence_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if path_contains_parent_dir(seq_dir) {
+                return Err("pngSequenceDir 不允许包含 '..'".to_owned());
+            }
+            studio_core::avloop::pack_png_sequence_dir_to_avloop(
+                &ffmpeg_bin,
+                Path::new(seq_dir),
+                fps,
+                &out_parent,
+                &slug,
+            )
+            .map_err(|e| e.to_string())?
+        } else if req.portrait_base64.is_some() || req.portrait_path.is_some() {
+            let portrait_bytes = load_image_bytes_from_base64_or_path(
+                req.portrait_base64.as_deref(),
+                req.portrait_path.as_deref(),
+                id,
+            )
+            .map_err(|e| e.error.message)?;
+            studio_core::avloop::pack_portrait_breathing_loop_to_avloop(
+                &ffmpeg_bin,
+                &portrait_bytes,
+                duration_secs,
+                fps,
+                &out_parent,
+                &slug,
+            )
+            .map_err(|e| e.to_string())?
+        } else if let Some(rig_id) = req
+            .rig_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let doc = rig.load_document(rig_id).map_err(|e| e.to_string())?;
+            let params = current_param_values(&doc);
+            let evaluated = RigRuntime::evaluate_with_params(&doc, &params, Vec::new());
+            let frame_png = render_frame_png(
+                &doc,
+                &evaluated,
+                doc.canvas.width.clamp(64, 2048),
+                doc.canvas.height.clamp(64, 2048),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            studio_core::avloop::pack_portrait_breathing_loop_to_avloop(
+                &ffmpeg_bin,
+                &frame_png,
+                duration_secs,
+                fps,
+                &out_parent,
+                &slug,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            return Err(
+                "请提供 sourceVideoPath、pngSequenceDir、portraitPath/portraitBase64 或 rigId 之一"
+                    .to_owned(),
+            );
+        };
+
+        let stage_push = if req.push_to_stage {
+            let explicit_stage = req
+                .target_stage_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if let Some(ref st) = explicit_stage {
+                if path_contains_parent_dir(&st.to_string_lossy()) {
+                    return Err("targetStageDir 不允许包含 '..'".to_owned());
+                }
+            }
+            Some(
+                studio_core::avloop::push_avloop_to_agentsoul_stage(
+                    Path::new(&pack.bundle_dir),
+                    explicit_stage.as_deref(),
+                    &studio_data_dir,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+
+        Ok(AvLoopPackResponse { pack, stage_push })
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "打包双通道 .avloop 工作线程异常",
+            false,
+        )
+    })?
+    .map_err(|msg| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            msg,
+            false,
+        )
+    })?;
+
+    record_activity(
+        &state,
+        "rig_avloop_pack",
+        format!(
+            "双通道 .avloop 打包完成（{}x{} · 8px Guard Band -> {}px）",
+            res.pack.manifest.logical_width,
+            res.pack.manifest.logical_height,
+            res.pack.manifest.packed_width
+        ),
+        "avloop",
+        Some(res.pack.bundle_dir.clone()),
+        true,
+        started,
+    );
+
+    Ok(success(id, res))
+}
+
+async fn avloop_push_stage_handler(
+    State(state): State<RigRouterInnerState>,
+    headers: HeaderMap,
+    Json(req): Json<AvLoopPushStageRequest>,
+) -> Result<Json<SuccessEnvelope<studio_core::avloop::AvLoopStagePushReceipt>>, HttpApiError> {
+    let id = request_id(&headers);
+    let started = Instant::now();
+    if path_contains_parent_dir(&req.bundle_dir) {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            "bundleDir 不允许包含 '..'",
+            false,
+        ));
+    }
+    if let Some(ref t) = req.target_stage_dir {
+        if path_contains_parent_dir(t) {
+            return Err(HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                id,
+                ApiErrorCode::InvalidRequest,
+                "targetStageDir 不允许包含 '..'",
+                false,
+            ));
+        }
+    }
+    let bundle_dir = PathBuf::from(req.bundle_dir.trim());
+    let explicit_stage = req
+        .target_stage_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let studio_data = state.inner.core.data_dir().to_path_buf();
+
+    let receipt = tokio::task::spawn_blocking(move || {
+        studio_core::avloop::push_avloop_to_agentsoul_stage(
+            &bundle_dir,
+            explicit_stage.as_deref(),
+            &studio_data,
+        )
+    })
+    .await
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            id,
+            ApiErrorCode::InternalError,
+            "推送 AgentSoul 舞台工作线程异常",
+            false,
+        )
+    })?
+    .map_err(|e| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            id,
+            ApiErrorCode::InvalidRequest,
+            e.to_string(),
+            false,
+        )
+    })?;
+
+    record_activity(
+        &state,
+        "rig_avloop_push_stage",
+        format!("推送 .avloop 至 AgentSoul 舞台目录 {}", receipt.target_bundle_dir),
+        "avloop_stage",
+        Some(receipt.target_bundle_dir.clone()),
+        true,
+        started,
+    );
+
+    Ok(success(id, receipt))
+}
+
+// ============================================================================
 // HTTP 路由装配（Bearer /api/v1/... 与 Agent /api/v1/agent/...）
 // ============================================================================
 
 fn build_rig_routes(prefix: &str, state: RigRouterInnerState) -> Router {
     let p = |suffix: &str| format!("{prefix}{suffix}");
 
-    // 仅对 import-psd / decompose-image 单独放宽至 48 MiB body limit，绝不全局放开
+    // 仅对 import-psd / decompose-image / microrig/build / avloop/pack 放宽至 48 MiB body limit，绝不全局放开
     let import_router = Router::new()
         .route(&p("/rigs/import-psd"), post(import_psd_handler))
         .route(&p("/rigs/decompose-image"), post(decompose_image_handler))
+        .route(&p("/rigs/microrig/build"), post(microrig_build_handler))
+        .route(&p("/rigs/avloop/pack"), post(avloop_pack_handler))
         .layer(DefaultBodyLimit::max(MAX_RIG_LARGE_UPLOAD_HTTP_BODY_BYTES));
 
     let standard_router = Router::new()
@@ -5223,6 +5902,10 @@ fn build_rig_routes(prefix: &str, state: RigRouterInnerState) -> Router {
             &p("/rigs/{id}/export/psd"),
             get(export_psd_download).post(export_psd_save),
         )
+        .route(
+            &p("/rigs/{id}/export/microrig"),
+            post(export_microrig_handler),
+        )
         .route(&p("/rigs/{id}/export/gif"), post(export_gif_handler))
         .route(
             &p("/rigs/{id}/render-motion-gif"),
@@ -5230,6 +5913,8 @@ fn build_rig_routes(prefix: &str, state: RigRouterInnerState) -> Router {
         )
         .route(&p("/rigs/{id}/render-frame"), post(render_frame_handler))
         .route(&p("/rigs/{id}/push-to-video"), post(push_to_video_handler))
+        .route(&p("/rigs/avloop/submit-i2v"), post(avloop_submit_i2v_handler))
+        .route(&p("/rigs/avloop/push-stage"), post(avloop_push_stage_handler))
         .route(&p("/rig-plugins"), get(list_plugins_handler))
         .route(&p("/rig-plugins/reload"), post(reload_plugins_handler))
         .route(
@@ -7721,6 +8406,85 @@ with open(os.path.join(args.out_dir, "layers_manifest.json"), "w", encoding="utf
         assert_eq!(v4_ok.decompose_report.layer_count, 7);
 
         mock_server.abort();
+        drop(rig);
+        drop(core);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn microrig_build_and_avloop_push_stage_routes_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("studio-rig-v43-e2e-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            StudioCore::open_at_with_test_tokens(&dir, "test-token-43", "admin-token-43").unwrap(),
+        );
+        let rig = Arc::new(RigService::open_at(&dir).unwrap());
+        let state = RigRouterInnerState {
+            inner: RigRouteState {
+                core: core.clone(),
+                rig: rig.clone(),
+                video: None,
+                activity: Arc::new(AgentActivityLog::new()),
+            },
+            source: "unit-test",
+        };
+
+        let (demo_doc, _, _) = studio_rig::create_demo_rig("微动e2e基准角色", None).unwrap();
+        let evaluated = RigRuntime::evaluate_with_params(
+            &demo_doc,
+            &demo_doc.default_param_map(),
+            Vec::new(),
+        );
+        let sample_png = render_frame_png(&demo_doc, &evaluated, 160, 200, None).unwrap();
+        let sample_b64 = base64_encode(&sample_png);
+
+        let Json(build_env) = microrig_build_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(MicroRigBuildRequest {
+                name: Some("砚青微动门禁测试".to_owned()),
+                image_base64: Some(sample_b64),
+                image_path: None,
+                preset_id: None,
+                decontaminate_edges: true,
+                output_dir: None,
+            }),
+        )
+        .await
+        .expect("microrig_build_handler should succeed");
+
+        let layer_count = build_env.data.receipt.layer_count;
+        let psnr_db = build_env.data.receipt.qc.psnr_db;
+        assert!((12..=18).contains(&layer_count));
+        assert!(psnr_db >= 38.0, "expected PSNR >= 38.0 dB, got {psnr_db}");
+        assert!(build_env.data.receipt.qc.passed_gate);
+
+        // 验证工位 ② 舞台推送路由
+        let fake_bundle = dir.join("mock_stage.avloop");
+        fs::create_dir_all(&fake_bundle).unwrap();
+        fs::write(
+            fake_bundle.join("stage_loop.json"),
+            br#"{"schema":"agentsoul.avloop.v1"}"#,
+        )
+        .unwrap();
+        fs::write(fake_bundle.join("loop.mp4"), b"mp4data").unwrap();
+        fs::write(fake_bundle.join("poster.png"), &sample_png).unwrap();
+        let target_stage = dir.join("stage-out");
+
+        let Json(push_env) = avloop_push_stage_handler(
+            State(state),
+            HeaderMap::new(),
+            Json(AvLoopPushStageRequest {
+                bundle_dir: fake_bundle.to_string_lossy().into_owned(),
+                target_stage_dir: Some(target_stage.to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect("avloop_push_stage_handler should succeed");
+        assert_eq!(push_env.data.copied_files.len(), 3);
+        assert!(target_stage.join("mock_stage.avloop").join("loop.mp4").is_file());
+        assert!(target_stage.join("active_stage_loop.json").is_file());
+
         drop(rig);
         drop(core);
         let _ = fs::remove_dir_all(&dir);

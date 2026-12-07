@@ -713,7 +713,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dsh-creative-studio-desktop"
-version = "0.1.0"
+version = "4.3.0"
 dependencies = [
  "eframe",
  "image",
@@ -2421,7 +2421,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "prompt-workbench"
-version = "0.1.0"
+version = "4.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3062,7 +3062,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "studio-api"
-version = "0.1.0"
+version = "4.3.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "studio-core"
-version = "0.1.0"
+version = "4.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "studio-rig"
-version = "0.1.0"
+version = "4.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "studio-server"
-version = "0.1.0"
+version = "4.3.0"
 dependencies = [
  "axum",
  "futures-util",

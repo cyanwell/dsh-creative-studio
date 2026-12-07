@@ -1,4 +1,5 @@
 pub mod agent_activity;
+pub mod avloop;
 pub mod canvas_state;
 pub mod capability_tables;
 pub mod channel_model_discovery;
@@ -12,6 +13,7 @@ pub mod image_adapters;
 pub mod image_gen_config;
 pub mod import_upload;
 pub mod inspiration;
+pub mod microrig;
 pub mod midi_service;
 pub mod prompt_service;
 pub mod ratio_labels;
@@ -366,7 +368,7 @@ pub async fn probe_channel_once(
     }
 }
 
-fn strip_verbatim_prefix(path: &str) -> String {
+pub(crate) fn strip_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
     }
@@ -577,6 +579,7 @@ impl StudioCore {
             ready: true,
             storage: "sqlite:ready".to_owned(),
             observed_at: Utc::now().to_rfc3339(),
+            data_dir: Some(strip_verbatim_prefix(&self.data_dir.to_string_lossy())),
         }
     }
 
@@ -650,7 +653,11 @@ impl StudioCore {
                 default_quality,
             });
         }
-        Ok(StudioConfigResponse { profiles: rows, model_discovery_pending: pending })
+        Ok(StudioConfigResponse {
+            profiles: rows,
+            model_discovery_pending: pending,
+            data_dir: Some(strip_verbatim_prefix(&self.data_dir.to_string_lossy())),
+        })
     }
 
     pub fn profiles(&self) -> Result<Vec<ProfileSummary>, CoreError> {
@@ -3161,14 +3168,43 @@ fn validate_image_dimensions(width: u32, height: u32) -> Result<(), ApiError> {
 }
 
 fn resolve_data_dir() -> Result<PathBuf, CoreError> {
-    if let Some(path) = std::env::var_os("CREATIVE_STUDIO_HOME") {
-        return Ok(PathBuf::from(path));
+    resolve_data_dir_from(
+        std::env::var_os("CREATIVE_STUDIO_HOME").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    )
+}
+
+fn resolve_data_dir_from(
+    creative_studio_home: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, CoreError> {
+    if let Some(path) = creative_studio_home {
+        let trimmed = path.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
     }
-    let local = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME"));
-    local
-        .map(PathBuf::from)
+    let base = local_appdata
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .or_else(|| xdg_data_home.filter(|v| !v.to_string_lossy().trim().is_empty()));
+    let default_dir = base
+        .map(|v| PathBuf::from(v.to_string_lossy().trim()))
         .map(|p| p.join("dsh-creative-studio"))
-        .ok_or(CoreError::MissingDataDirectory)
+        .ok_or(CoreError::MissingDataDirectory)?;
+    let pointer_path = default_dir.join("home-pointer.json");
+    if let Ok(raw) = std::fs::read_to_string(&pointer_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(dir) = val.get("dataDir").and_then(|v| v.as_str()).map(str::trim) {
+                if !dir.is_empty() {
+                    return Ok(PathBuf::from(dir));
+                }
+            }
+        }
+    }
+    Ok(default_dir)
 }
 
 fn load_or_create_api_token() -> Result<String, CoreError> {
@@ -6165,6 +6201,105 @@ mod tests {
         let _ = server.join().unwrap();
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_data_dir_three_tier_priority_env_then_pointer_then_default() {
+        use std::ffi::OsStr;
+
+        let sandbox = std::env::temp_dir().join(format!("studio-home-pointer-{}", Uuid::new_v4()));
+        let fake_local_appdata = sandbox.join("local-appdata");
+        let default_studio_dir = fake_local_appdata.join("dsh-creative-studio");
+        let pointer_target_dir = sandbox.join("mounted-production-data");
+        let env_override_dir = sandbox.join("env-override-data");
+        std::fs::create_dir_all(&default_studio_dir).unwrap();
+
+        // Tier 3 (兜底): 无环境变量且无 home-pointer.json -> 落入默认目录
+        let resolved_default = resolve_data_dir_from(
+            None,
+            Some(fake_local_appdata.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_default, default_studio_dir);
+
+        // Tier 2 (home-pointer.json): 写入合法 pointer 文件，无环境变量（或为空白）时命中 pointer
+        let pointer_file = default_studio_dir.join("home-pointer.json");
+        let pointer_json = serde_json::json!({
+            "dataDir": format!("  {}  ", pointer_target_dir.display()),
+            "updatedBy": "unit-test"
+        });
+        std::fs::write(&pointer_file, serde_json::to_vec_pretty(&pointer_json).unwrap()).unwrap();
+
+        let resolved_pointer = resolve_data_dir_from(
+            None,
+            Some(fake_local_appdata.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_pointer, pointer_target_dir);
+
+        let resolved_blank_env = resolve_data_dir_from(
+            Some(OsStr::new("   ")),
+            Some(fake_local_appdata.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_blank_env, pointer_target_dir);
+
+        // Tier 1 (环境变量最高优): 即使 home-pointer.json 存在，CREATIVE_STUDIO_HOME 依然优先
+        let resolved_env = resolve_data_dir_from(
+            Some(env_override_dir.as_os_str()),
+            Some(fake_local_appdata.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_env, env_override_dir);
+
+        // 防御测试：home-pointer.json 损坏或 dataDir 为空串时安全回退默认目录，绝不崩溃
+        std::fs::write(&pointer_file, b"{broken-json").unwrap();
+        let resolved_corrupt = resolve_data_dir_from(
+            None,
+            Some(fake_local_appdata.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_corrupt, default_studio_dir);
+
+        std::fs::write(&pointer_file, br#"{"dataDir": "   "}"#).unwrap();
+        let resolved_empty_field = resolve_data_dir_from(
+            None,
+            None,
+            Some(fake_local_appdata.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(resolved_empty_field, default_studio_dir);
+
+        // 全部缺失时明确报错 MissingDataDirectory
+        let missing_err = resolve_data_dir_from(None, None, None).unwrap_err();
+        assert!(matches!(missing_err, CoreError::MissingDataDirectory));
+
+        std::fs::remove_dir_all(&sandbox).unwrap();
+    }
+
+    #[test]
+    fn health_and_describe_studio_expose_mounted_data_dir() {
+        let dir = std::env::temp_dir().join(format!("studio-datadir-obs-{}", Uuid::new_v4()));
+        let core = StudioCore::open_at_for_test(&dir).unwrap();
+        let expected = strip_verbatim_prefix(&dir.to_string_lossy());
+
+        let health = core.health();
+        assert_eq!(health.data_dir.as_deref(), Some(expected.as_str()));
+        let health_json = serde_json::to_value(&health).unwrap();
+        assert_eq!(health_json["dataDir"].as_str(), Some(expected.as_str()));
+
+        let studio_cfg = core.describe_studio().unwrap();
+        assert_eq!(studio_cfg.data_dir.as_deref(), Some(expected.as_str()));
+        let cfg_json = serde_json::to_value(&studio_cfg).unwrap();
+        assert_eq!(cfg_json["dataDir"].as_str(), Some(expected.as_str()));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

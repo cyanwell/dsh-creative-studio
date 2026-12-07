@@ -1,6 +1,6 @@
 [package]
 name = "dsh-creative-studio-desktop"
-version = "0.1.0"
+version = "4.3.0"
 edition = "2024"
 license = "MIT"
 description = "Native eframe GUI client for dsh-creative-studio Core"

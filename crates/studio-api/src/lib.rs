@@ -607,6 +607,9 @@ pub struct StudioConfigResponse {
     /// 后台正在探测端点支持哪些模型。前端据此显示「还在探」。
     #[serde(default)]
     pub model_discovery_pending: bool,
+    /// 当前 Core 实例挂载的持久化数据目录（防双脑分裂可观测门禁）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -639,6 +642,8 @@ pub struct HealthResponse {
     pub ready: bool,
     pub storage: String,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

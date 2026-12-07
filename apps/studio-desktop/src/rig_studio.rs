@@ -61,7 +61,8 @@ const MAX_PSD_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DECOMPOSE_IMAGE_UPLOAD_BYTES: u64 = 24 * 1024 * 1024;
 const DEFAULT_DECOMPOSE_TARGET_MAX_DIM: u32 = 1024;
 const INDUSTRIAL_V3_DEFAULT_TARGET_MAX_DIM: u32 = 1536;
-const DECOMPOSE_REQUEST_TIMEOUT_SECS: u64 = 480;
+const DECOMPOSE_REQUEST_TIMEOUT_SECS: u64 = 660;
+pub const PSD_DRAFT_HONEST_BANNER: &str = "快速预拆分层 .psd 草图供 Photoshop / Inochi Creator / Live2D Cubism 人工精修，不建议未经精修直接作为高定成品";
 const MAX_TTS_WAV_BYTES: u64 = 32 * 1024 * 1024;
 const LOCAL_TTS_ENDPOINT: &str = "http://127.0.0.1:8899/v1/audio/speech";
 const LIP_SYNC_CLIP_KEY: &str = "soulrig_yanqing_tts";
@@ -285,6 +286,133 @@ pub struct DecomposeReportDto {
     pub aux_reports: Vec<DecomposeAuxReportDto>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroRigQcDto {
+    #[serde(default)]
+    pub psnr_db: f64,
+    #[serde(default)]
+    pub psnr_gate_db: f64,
+    #[serde(default)]
+    pub bright_fringe_ratio: f64,
+    #[serde(default)]
+    pub raw_bright_fringe_ratio: f64,
+    #[serde(default)]
+    pub edge_pixel_count: u64,
+    #[serde(default)]
+    pub bright_edge_pixel_count: u64,
+    #[serde(default)]
+    pub passed_gate: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroRigExportReceiptDto {
+    #[serde(default)]
+    pub bundle_dir: String,
+    #[serde(default)]
+    pub zip_file: String,
+    #[serde(default)]
+    pub manifest_file: String,
+    #[serde(default)]
+    pub layer_count: usize,
+    #[serde(default)]
+    pub qc: MicroRigQcDto,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvLoopManifestSummaryDto {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub logical_width: u32,
+    #[serde(default)]
+    pub logical_height: u32,
+    #[serde(default)]
+    pub guard_band_px: u32,
+    #[serde(default)]
+    pub packed_width: u32,
+    #[serde(default)]
+    pub packed_height: u32,
+    #[serde(default)]
+    pub fps: u32,
+    #[serde(default)]
+    pub encoder: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvLoopPackReceiptDto {
+    #[serde(default)]
+    pub bundle_dir: String,
+    #[serde(default)]
+    pub manifest_file: String,
+    #[serde(default)]
+    pub video_file: String,
+    #[serde(default)]
+    pub poster_file: String,
+    #[serde(default)]
+    pub video_bytes: u64,
+    #[serde(default)]
+    pub manifest: AvLoopManifestSummaryDto,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvLoopStagePushReceiptDto {
+    #[serde(default)]
+    pub source_bundle_dir: String,
+    #[serde(default)]
+    pub target_stage_root: String,
+    #[serde(default)]
+    pub target_bundle_dir: String,
+    #[serde(default)]
+    pub active_pointer_file: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+}
+
+/// Creative Studio v4.3 灵动工坊三大清晰工位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RigWorkstation {
+    /// 工位 ①（默认主推）：二游级 12–18 层精品微动工坊（保原画 + 反混合去白边 + PSNR>=38dB 门禁）
+    #[default]
+    MicroMotion,
+    /// 工位 ②：透明循环视频舞台工坊（首尾帧锁死 I2V + 双通道 Packed H.264/MP4 + AgentSoul 舞台推送）
+    AlphaVideoStage,
+    /// 工位 ③：PSD 80 层初稿拆分加速器（供 Photoshop / Inochi Creator / Live2D Cubism 人工精修）
+    PsdDraftAccelerator,
+}
+
+impl RigWorkstation {
+    pub const ALL: [Self; 3] = [
+        Self::MicroMotion,
+        Self::AlphaVideoStage,
+        Self::PsdDraftAccelerator,
+    ];
+
+    pub fn pill_title(self) -> &'static str {
+        match self {
+            Self::MicroMotion => "① 精品微动立绘 (主推 · 保原画)",
+            Self::AlphaVideoStage => "② 透明循环视频舞台",
+            Self::PsdDraftAccelerator => "③ PSD 80层初稿拆分台",
+        }
+    }
+
+    pub fn hover_desc(self) -> &'static str {
+        match self {
+            Self::MicroMotion => {
+                "12–18 层二游级保原画精品微动：自动反混合去污染消除边缘白雾，量化 #080B12 亮边比与静态重拼 PSNR >= 38.0 dB，支持深黑底/宣纸底一键验边并导出标准 .microrig"
+            }
+            Self::AlphaVideoStage => {
+                "首尾帧锁死 (first_frame = last_frame) 循环视频 I2V + 本机 FFmpeg 双通道 Packed H.264/MP4（左 RGB + 8px Guard Band + 右全分辨率 Alpha，.avloop）打包与一键推送到 AgentSoul 舞台"
+            }
+            Self::PsdDraftAccelerator => PSD_DRAFT_HONEST_BANNER,
+        }
+    }
 }
 
 // ============================================================================
@@ -1205,6 +1333,40 @@ enum BgRequest {
         project_id: String,
         plugin_id: String,
     },
+    ExportMicroRig {
+        origin: String,
+        project_id: String,
+        output_dir: Option<PathBuf>,
+        decontaminate_edges: bool,
+    },
+    AvLoopSubmitI2v {
+        origin: String,
+        profile_id: String,
+        model: Option<String>,
+        prompt: String,
+        frame_job_id: String,
+        frame_asset_id: String,
+        duration_seconds: u32,
+        fps: u32,
+    },
+    AvLoopPack {
+        origin: String,
+        name: String,
+        source_video_path: Option<PathBuf>,
+        png_sequence_dir: Option<PathBuf>,
+        portrait_path: Option<PathBuf>,
+        rig_id: Option<String>,
+        key_color_hex: Option<String>,
+        fps: u32,
+        duration_seconds: u32,
+        push_to_stage: bool,
+        target_stage_dir: Option<PathBuf>,
+    },
+    AvLoopPushStage {
+        origin: String,
+        bundle_dir: PathBuf,
+        target_stage_dir: Option<PathBuf>,
+    },
 }
 
 enum BgReply {
@@ -1221,6 +1383,11 @@ enum BgReply {
         report: DecomposeReportDto,
     },
     DecomposeFailed(String),
+    MicroRigBuilt(Result<(RigProjectDetailDto, MicroRigExportReceiptDto), String>),
+    MicroRigExported(Result<MicroRigExportReceiptDto, String>),
+    AvLoopI2vSubmitted(Result<String, String>),
+    AvLoopPacked(Result<(AvLoopPackReceiptDto, Option<AvLoopStagePushReceiptDto>), String>),
+    AvLoopStagePushed(Result<AvLoopStagePushReceiptDto, String>),
     SoulrigLoaded {
         project_id: String,
         result: Result<SoulRigDocument, String>,
@@ -1285,10 +1452,45 @@ struct PendingPhysicsEdit {
     stiffness: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StageBackdrop {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageBackdrop {
+    /// 深黑验边底 `#080B12`（默认主推：一眼照出任何半透明白边残留，杜绝白底自欺欺人）
+    ObsidianDark,
+    /// 宣纸验边底 `#F4F1EA`（温润浅色宣纸环境验边）
+    XuanPaper,
+    /// 月光曜石舞台辉光底
     MoonNight,
+    /// 透明棋盘格底
     Checkerboard,
+}
+
+impl StageBackdrop {
+    pub fn rgb_color(self) -> Color32 {
+        match self {
+            Self::ObsidianDark => Color32::from_rgb(0x08, 0x0B, 0x12),
+            Self::XuanPaper => Color32::from_rgb(0xF4, 0xF1, 0xEA),
+            Self::MoonNight => Color32::from_rgb(10, 12, 28),
+            Self::Checkerboard => Color32::from_rgb(36, 40, 56),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ObsidianDark => "深黑底 #080B12",
+            Self::XuanPaper => "宣纸底 #F4F1EA",
+            Self::MoonNight => "月光舞台",
+            Self::Checkerboard => "棋盘格",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::ObsidianDark => Self::XuanPaper,
+            Self::XuanPaper => Self::MoonNight,
+            Self::MoonNight => Self::Checkerboard,
+            Self::Checkerboard => Self::ObsidianDark,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1394,6 +1596,20 @@ pub struct RigStudioState {
     decompose_report_expanded: bool,
     recent_decompose_warn_project: Option<(String, usize)>,
 
+    // v4.3 三大工位状态：工位 ① 精品微动 / 工位 ② 透明循环视频舞台 / 工位 ③ PSD 80层初稿拆分台
+    pub workstation: RigWorkstation,
+    last_microrig_receipt: Option<MicroRigExportReceiptDto>,
+    avloop_frame_job_id: String,
+    avloop_frame_asset_id: String,
+    avloop_loop_prompt: String,
+    avloop_key_color_hex: String,
+    avloop_fps: u32,
+    avloop_duration_secs: u32,
+    avloop_auto_push_stage: bool,
+    avloop_target_stage_dir: String,
+    last_avloop_pack: Option<AvLoopPackReceiptDto>,
+    last_avloop_push: Option<AvLoopStagePushReceiptDto>,
+
     // 状态提示条
     banner_tone: BannerTone,
     banner_text: String,
@@ -1460,7 +1676,7 @@ impl RigStudioState {
             last_cpu_render_at: Instant::now() - Duration::from_secs(1),
             stage_zoom: 0.96,
             stage_pan: [0.0, 0.0],
-            stage_backdrop: StageBackdrop::MoonNight,
+            stage_backdrop: StageBackdrop::ObsidianDark,
             debug_overlay: DebugOverlayOptions::default(),
             auto_idle_enabled: true,
             gaze_follow_enabled: true,
@@ -1481,8 +1697,20 @@ impl RigStudioState {
             last_decompose_report: None,
             decompose_report_expanded: true,
             recent_decompose_warn_project: None,
+            workstation: RigWorkstation::MicroMotion,
+            last_microrig_receipt: None,
+            avloop_frame_job_id: String::new(),
+            avloop_frame_asset_id: String::new(),
+            avloop_loop_prompt: "2D live illustration idle loop, locked static camera, gentle breathing, subtle hair sway, blink once and return to exact starting pose, seamless loop".to_owned(),
+            avloop_key_color_hex: String::new(),
+            avloop_fps: 24,
+            avloop_duration_secs: 4,
+            avloop_auto_push_stage: true,
+            avloop_target_stage_dir: String::new(),
+            last_avloop_pack: None,
+            last_avloop_push: None,
             banner_tone: BannerTone::Info,
-            banner_text: "点击「单图一键拆层」「新建砚青演示角色」，或拖入 PNG/JPG/WebP 立绘 / 分层 PSD，立即启动 60fps 灵动舞台。".to_owned(),
+            banner_text: "欢迎进入灵动工坊 v4.3：主推「① 精品微动立绘」保原画零糊脸拆层，支持 #080B12 深黑底 / #F4F1EA 宣纸底一键验边！".to_owned(),
         }
     }
 
@@ -1749,7 +1977,9 @@ impl RigStudioState {
                         }
                     }
                 }
-                reply @ (BgReply::DecomposeCompleted { .. } | BgReply::DecomposeFailed(_)) => {
+                reply @ (BgReply::DecomposeCompleted { .. }
+                | BgReply::DecomposeFailed(_)
+                | BgReply::MicroRigBuilt(_)) => {
                     self.decompose_in_flight = false;
                     self.handle_rig_reply(origin, reply);
                 }
@@ -2091,6 +2321,129 @@ impl RigStudioState {
             BgReply::PluginExported(Err(err)) => {
                 self.set_banner(BannerTone::Err, format!("导出器插件执行失败：{err}"));
             }
+            BgReply::MicroRigBuilt(Ok((project, receipt))) => {
+                let pid = project.id.clone();
+                let summary = RigProjectSummaryDto {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    canvas_width: project.canvas_width.max(1),
+                    canvas_height: project.canvas_height.max(1),
+                    layer_count: receipt.layer_count.max(project.stats.layer_count),
+                    mesh_count: project.stats.mesh_count,
+                    deformer_count: project.stats.deformer_count,
+                    physics_count: project.stats.physics_count,
+                    preset_id: project.preset_id.clone(),
+                    updated_at: project.updated_at.clone(),
+                };
+                if let Some(slot) = self.projects.iter_mut().find(|p| p.id == summary.id) {
+                    *slot = summary;
+                } else {
+                    self.projects.insert(0, summary);
+                }
+                self.selected_project_id = pid.clone();
+                let gate_tone = if receipt.qc.passed_gate {
+                    BannerTone::Ok
+                } else {
+                    BannerTone::Warn
+                };
+                let msg = format!(
+                    "精品微动构建完成：「{}」（{} 层 · 静态重拼 PSNR {:.2} dB [门禁 >= {:.1} dB] · #080B12 亮边比 {:.2}% -> {:.2}%）-> {}",
+                    project.name,
+                    receipt.layer_count,
+                    receipt.qc.psnr_db,
+                    receipt.qc.psnr_gate_db,
+                    receipt.qc.raw_bright_fringe_ratio * 100.0,
+                    receipt.qc.bright_fringe_ratio * 100.0,
+                    receipt.bundle_dir
+                );
+                self.last_export_summary = format!("已生成 .microrig -> {}", receipt.bundle_dir);
+                self.last_microrig_receipt = Some(receipt);
+                self.set_banner(gate_tone, msg);
+                self.send_bg(BgRequest::ListProjects {
+                    origin: origin.to_owned(),
+                });
+                self.send_bg(BgRequest::LoadSoulrig {
+                    origin: origin.to_owned(),
+                    project_id: pid,
+                });
+            }
+            BgReply::MicroRigBuilt(Err(err)) => {
+                self.set_banner(BannerTone::Err, format!("构建精品微动立绘失败：{err}"));
+            }
+            BgReply::MicroRigExported(Ok(receipt)) => {
+                let msg = format!(
+                    "已导出 .microrig（{} 层 · PSNR {:.2} dB · #080B12 亮边比 {:.2}%）-> {}",
+                    receipt.layer_count,
+                    receipt.qc.psnr_db,
+                    receipt.qc.bright_fringe_ratio * 100.0,
+                    receipt.bundle_dir
+                );
+                self.last_export_summary = msg.clone();
+                let tone = if receipt.qc.passed_gate {
+                    BannerTone::Ok
+                } else {
+                    BannerTone::Warn
+                };
+                self.last_microrig_receipt = Some(receipt);
+                self.set_banner(tone, msg);
+            }
+            BgReply::MicroRigExported(Err(err)) => {
+                self.set_banner(BannerTone::Err, format!("导出 .microrig 失败：{err}"));
+            }
+            BgReply::AvLoopI2vSubmitted(Ok(job_id)) => {
+                self.set_banner(
+                    BannerTone::Ok,
+                    format!(
+                        "首尾帧锁死 (first_frame = last_frame) 循环视频 I2V 任务已提交：Job {job_id}（完成后可在图库下载视频并一键打包 .avloop）"
+                    ),
+                );
+            }
+            BgReply::AvLoopI2vSubmitted(Err(err)) => {
+                self.set_banner(
+                    BannerTone::Err,
+                    format!("提交首尾帧锁死循环视频 I2V 任务失败：{err}"),
+                );
+            }
+            BgReply::AvLoopPacked(Ok((pack, push_opt))) => {
+                let push_note = match &push_opt {
+                    Some(push) => format!("，并已同步至 AgentSoul 舞台 {}", push.target_bundle_dir),
+                    None => String::new(),
+                };
+                let msg = format!(
+                    "双通道 Packed H.264/MP4 (.avloop) 打包成功：{}x{} + {}px Guard Band => {}x{} ({}){push_note}",
+                    pack.manifest.logical_width,
+                    pack.manifest.logical_height,
+                    pack.manifest.guard_band_px,
+                    pack.manifest.packed_width,
+                    pack.manifest.packed_height,
+                    format_bytes(pack.video_bytes),
+                );
+                self.last_export_summary = format!("已打包 .avloop -> {}", pack.bundle_dir);
+                self.last_avloop_pack = Some(pack);
+                if let Some(p) = push_opt {
+                    self.last_avloop_push = Some(p);
+                }
+                self.set_banner(BannerTone::Ok, msg);
+            }
+            BgReply::AvLoopPacked(Err(err)) => {
+                self.set_banner(BannerTone::Err, format!("打包双通道 .avloop 失败：{err}"));
+            }
+            BgReply::AvLoopStagePushed(Ok(push)) => {
+                let msg = format!(
+                    "已推送 .avloop 至 AgentSoul 舞台目录：{}（共 {}）",
+                    push.target_bundle_dir,
+                    format_bytes(push.total_bytes)
+                );
+                self.last_export_summary = msg.clone();
+                self.last_avloop_push = Some(push);
+                self.set_banner(BannerTone::Ok, msg);
+            }
+            BgReply::AvLoopStagePushed(Err(err)) => {
+                self.set_banner(
+                    BannerTone::Err,
+                    format!("推送至 AgentSoul 舞台目录失败：{err}"),
+                );
+            }
             BgReply::TtsAudioReady(_) => {}
         }
     }
@@ -2359,7 +2712,10 @@ impl RigStudioState {
                         break;
                     }
                     if is_psd {
+                        self.workstation = RigWorkstation::PsdDraftAccelerator;
                         self.submit_psd_file(origin, &path);
+                    } else if self.workstation == RigWorkstation::MicroMotion {
+                        self.submit_microrig_image(Some(ctx), origin, &path);
                     } else {
                         self.submit_decompose_image(Some(ctx), origin, &path);
                     }
@@ -2537,15 +2893,175 @@ impl RigStudioState {
         }
     }
 
+    fn submit_microrig_image(&mut self, ctx: Option<&egui::Context>, origin: &str, path: &Path) {
+        if self.decompose_in_flight {
+            self.set_banner(
+                BannerTone::Warn,
+                "当前正在处理立绘，请等待本次完成后再发起新任务。",
+            );
+            return;
+        }
+        if !is_supported_decompose_image_path(path) {
+            self.set_banner(
+                BannerTone::Err,
+                "精品微动构建仅支持 PNG / JPG / JPEG / WebP 立绘图片。",
+            );
+            return;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("精品微动立绘")
+            .to_owned();
+        self.decompose_in_flight = true;
+        self.set_banner(
+            BannerTone::Info,
+            format!("正在构建 14 层保原画精品微动「{name}」（反混合去污染 + #080B12 验边 + PSNR>=38dB 质检）…"),
+        );
+
+        let reply_tx = self.reply_tx.clone();
+        let credentials = Arc::clone(&self.credential_provider);
+        let origin_owned = origin.to_owned();
+        let path_owned = path.to_path_buf();
+        let repaint_ctx = ctx.cloned();
+
+        if let Err(err) = thread::Builder::new()
+            .name("studio-rig-microrig".to_owned())
+            .spawn(move || {
+                let res = read_and_validate_image_for_decompose(&path_owned).and_then(|bytes| {
+                    let client = Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(Duration::from_secs(4))
+                        .timeout(Duration::from_secs(120))
+                        .build()
+                        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+                    let b64 = encode_base64_standard(&bytes);
+                    send_json_api_with_timeout(
+                        &client,
+                        &credentials,
+                        &origin_owned,
+                        Method::POST,
+                        "/api/v1/rigs/microrig/build",
+                        Some(json!({
+                            "name": name,
+                            "imageBase64": b64,
+                            "decontaminateEdges": true,
+                        })),
+                        Some(Duration::from_secs(120)),
+                    )
+                    .and_then(parse_microrig_build_result)
+                });
+                let _ = reply_tx.send(BgReply::MicroRigBuilt(res));
+                if let Some(c) = repaint_ctx {
+                    c.request_repaint();
+                }
+            })
+        {
+            self.decompose_in_flight = false;
+            self.set_banner(
+                BannerTone::Err,
+                format!("启动精品微动后台线程失败：{err}"),
+            );
+        }
+    }
+
+    fn pick_and_submit_microrig_image(&mut self, ctx: &egui::Context, origin: &str) {
+        if self.decompose_in_flight {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("角色立绘原画", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        {
+            self.submit_microrig_image(Some(ctx), origin, &path);
+        }
+    }
+
+    fn draw_verify_backdrop_toggle(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(theme::GLASS_LO)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0_f32, theme::EDGE))
+            .inner_margin(Margin::symmetric(3, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let is_dark = self.stage_backdrop == StageBackdrop::ObsidianDark;
+                    let dark_btn = egui::Button::new(
+                        RichText::new("深黑底 #080B12")
+                            .size(theme::text::MICRO)
+                            .color(if is_dark { Color32::WHITE } else { theme::FAINT }),
+                    )
+                    .fill(if is_dark {
+                        Color32::from_rgb(0x08, 0x0B, 0x12)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if is_dark {
+                        Stroke::new(1.0_f32, RIG_MINT)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(dark_btn)
+                        .on_hover_text("切换为 #080B12 深黑验边底：任何半透明残留白边立即无所遁形，杜绝白底掩盖白边自欺欺人")
+                        .clicked()
+                    {
+                        self.stage_backdrop = StageBackdrop::ObsidianDark;
+                    }
+
+                    let is_xuan = self.stage_backdrop == StageBackdrop::XuanPaper;
+                    let xuan_btn = egui::Button::new(
+                        RichText::new("宣纸底 #F4F1EA")
+                            .size(theme::text::MICRO)
+                            .color(if is_xuan {
+                                Color32::from_rgb(28, 30, 38)
+                            } else {
+                                theme::FAINT
+                            }),
+                    )
+                    .fill(if is_xuan {
+                        Color32::from_rgb(0xF4, 0xF1, 0xEA)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if is_xuan {
+                        Stroke::new(1.0_f32, theme::ACCENT)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(xuan_btn)
+                        .on_hover_text("切换为 #F4F1EA 温润宣纸底：检验浅色书房宣纸背景下的边缘融合度与黑边残留")
+                        .clicked()
+                    {
+                        self.stage_backdrop = StageBackdrop::XuanPaper;
+                    }
+                });
+            });
+    }
+
     // ────────────────────────── 顶部工具栏 ──────────────────────────
 
     fn draw_toolbar(&mut self, ui: &mut egui::Ui, origin: &str, profiles: &[Profile]) {
         let mut pick_project: Option<String> = None;
         let mut trigger_refresh = false;
         let mut trigger_decompose = false;
+        let mut trigger_microrig_build = false;
+        let mut trigger_microrig_export = false;
         let mut trigger_demo = false;
         let mut trigger_import_psd = false;
         let mut trigger_autorig = false;
+        let mut trigger_avloop_i2v = false;
+        let mut trigger_avloop_pack_rig = false;
+        let mut trigger_avloop_pack_video = false;
+        let mut trigger_avloop_pack_seq = false;
+        let mut trigger_avloop_push_stage = false;
 
         let active_stats = self.active_doc.as_ref().map(|doc| {
             let verts: usize = doc.meshes.iter().map(|m| m.positions.len()).sum();
@@ -2557,7 +3073,6 @@ impl RigStudioState {
 
         let toolbar_w = ui.available_width();
         let inner_w = (toolbar_w - 26.0).max(200.0);
-        let wide_row = inner_w >= 1140.0;
         let selected_label = self
             .projects
             .iter()
@@ -2615,57 +3130,45 @@ impl RigStudioState {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
-                let draw_secondary_and_badges =
-                    |ui: &mut egui::Ui,
-                     trigger_demo: &mut bool,
-                     trigger_autorig: &mut bool| {
-                        if ui
-                            .add_enabled_ui(can_demo, |ui| {
-                                theme::pill_button(ui, "新建砚青演示角色", true, vec2(118.0, 26.0))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            *trigger_demo = true;
-                        }
-
-                        if ui
-                            .add_enabled_ui(can_autorig, |ui| {
-                                theme::pill_button(ui, "一键重新自动绑定", false, vec2(112.0, 26.0))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            *trigger_autorig = true;
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let fps_text = format!(
-                                "{} {:.0} FPS",
-                                if gl_active { "GL" } else { "CPU" },
-                                fps_ema.clamp(0.0, 240.0)
-                            );
-                            draw_badge(
-                                ui,
-                                &fps_text,
-                                if gl_active { RIG_MINT } else { theme::WARN },
-                            );
-                            if let Some((verts, tris, defs, phys)) = active_stats {
-                                draw_badge(ui, &format!("物理 {phys}"), theme::LAVENDER);
-                                draw_badge(ui, &format!("形变 {defs}"), theme::ACCENT);
-                                draw_badge(ui, &format!("{verts} 顶点 / {tris} 三角"), theme::DIM);
-                            }
-                        });
-                    };
-
-                // 第 1 行：工程选择 + 刷新 + 3 模式胶囊 + 单图一键拆层 + 导入 PSD
-                ui.horizontal(|ui| {
+                // ── 顶栏第 0 行：Creative Studio v4.3 三大工位切换胶囊卡片 + 工程快选 + FPS ──
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    for ws in RigWorkstation::ALL {
+                        let active = self.workstation == ws;
+                        let accent = match ws {
+                            RigWorkstation::MicroMotion => RIG_MINT,
+                            RigWorkstation::AlphaVideoStage => theme::ACCENT,
+                            RigWorkstation::PsdDraftAccelerator => theme::LAVENDER,
+                        };
+                        let fill = if active {
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+                        } else {
+                            theme::GLASS_LO
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(ws.pill_title())
+                                .size(theme::text::CAPTION)
+                                .strong()
+                                .color(if active { theme::INK } else { theme::DIM }),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(
+                            if active { 1.4_f32 } else { 1.0_f32 },
+                            if active { accent } else { theme::EDGE },
+                        ))
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(vec2(154.0, 28.0));
+                        if ui.add(btn).on_hover_text(ws.hover_desc()).clicked() {
+                            self.workstation = ws;
+                        }
+                    }
+
+                    ui.separator();
 
                     egui::ComboBox::from_id_salt("rig_project_selector")
-                        .width(136.0)
+                        .width(138.0)
                         .selected_text(
                             RichText::new(&selected_label)
                                 .size(theme::text::CAPTION)
@@ -2697,308 +3200,478 @@ impl RigStudioState {
                         trigger_refresh = true;
                     }
 
-                    // 四模式切换胶囊：工业v4 | 工业v3 | 端云 | 本地（保持紧凑宽度，1080x720 零溢出）
-                    egui::Frame::new()
-                        .fill(theme::GLASS_LO)
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0_f32, theme::EDGE))
-                        .inner_margin(Margin::symmetric(3, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for mode in DecomposeModeChoice::ALL {
-                                    let active = self.decompose_mode == mode;
-                                    let min_w = match mode {
-                                        DecomposeModeChoice::IndustrialV4 => 46.0,
-                                        DecomposeModeChoice::IndustrialV3 => 46.0,
-                                        DecomposeModeChoice::HybridCloud => 38.0,
-                                        DecomposeModeChoice::LocalFast => 38.0,
-                                    };
-                                    let btn = egui::Button::new(
-                                        RichText::new(mode.chip_label())
-                                            .size(theme::text::MICRO)
-                                            .color(if active { theme::INK } else { theme::FAINT }),
-                                    )
-                                    .fill(if active {
-                                        match mode {
-                                            DecomposeModeChoice::IndustrialV4 => {
-                                                Color32::from_rgba_unmultiplied(64, 108, 168, 225)
-                                            }
-                                            DecomposeModeChoice::IndustrialV3 => {
-                                                Color32::from_rgba_unmultiplied(44, 134, 138, 215)
-                                            }
-                                            _ => Color32::from_rgba_unmultiplied(64, 118, 126, 200),
-                                        }
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(if active {
-                                        Stroke::new(
-                                            1.0_f32,
-                                            if mode == DecomposeModeChoice::IndustrialV4 {
-                                                theme::LAVENDER
-                                            } else {
-                                                RIG_MINT
-                                            },
-                                        )
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .corner_radius(CornerRadius::same(7))
-                                    .min_size(vec2(min_w, 22.0));
-                                    let resp = ui.add(btn).on_hover_text(match mode {
-                                        DecomposeModeChoice::IndustrialV4 => {
-                                            "工业v4 60-80层：动态调用 soulrig_v4_industrial_decomposer.py 产线，输出 60-80 层商业级 PSD + 球形关节 + 6 套独立手势槽"
-                                        }
-                                        DecomposeModeChoice::IndustrialV3 => {
-                                            "工业31层 v3：任意云端生图渠道生成 5 路遮挡完整底板 + 本机 See-through HQ-SAM 19部位像素分割 -> 标准 31 层 Cubism PSD 与统一球面转头绑定"
-                                        }
-                                        DecomposeModeChoice::HybridCloud => {
-                                            "端云精拆：并发调用云端补全被遮挡区域，并通过亚像素配准高保真拆层"
-                                        }
-                                        DecomposeModeChoice::LocalFast => {
-                                            "纯本地极速：完全离线在本地完成抠图、部位拆层与自动绑定"
-                                        }
-                                    });
-                                    if resp.clicked() {
-                                        self.select_decompose_mode(mode);
-                                    }
-                                }
-                            });
-                        });
-
-                    // 醒目主入口：单图一键拆层
-                    if theme::primary_button(
-                        ui,
-                        if decompose_in_flight {
-                            "拆层中…"
-                        } else {
-                            "单图一键拆层"
-                        },
-                        can_decompose,
-                        vec2(106.0, 26.0),
-                    )
-                    .on_hover_text(if decompose_in_flight {
-                        "单图拆层正在后台独立执行，请等待本次完成后再发起新任务".to_owned()
-                    } else {
-                        format!(
-                            "选择单张角色立绘（PNG / JPG / WebP）执行{}并自动绑定；也支持直接拖入窗口",
-                            self.decompose_mode.label()
-                        )
-                    })
-                    .clicked()
-                    {
-                        trigger_decompose = true;
-                    }
-
                     if ui
-                        .add_enabled_ui(can_import_psd, |ui| {
-                            theme::pill_button(ui, "导入分层 PSD", false, vec2(92.0, 26.0))
+                        .add_enabled_ui(can_demo, |ui| {
+                            theme::pill_button(ui, "演示角色", false, vec2(72.0, 26.0))
                         })
                         .inner
-                        .on_hover_text(if decompose_in_flight {
-                            "当前正在拆层，请等待本次完成后再导入 PSD"
-                        } else {
-                            "选择标准分层 .psd 文件并自动绑定"
-                        })
+                        .on_hover_text("合成 16 层砚青标准演示角色")
                         .clicked()
-                        && can_import_psd
                     {
-                        trigger_import_psd = true;
+                        trigger_demo = true;
                     }
 
-                    if wide_row {
-                        draw_secondary_and_badges(ui, &mut trigger_demo, &mut trigger_autorig);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fps_text = format!(
+                            "{} {:.0} FPS",
+                            if gl_active { "GL" } else { "CPU" },
+                            fps_ema.clamp(0.0, 240.0)
+                        );
+                        draw_badge(
+                            ui,
+                            &fps_text,
+                            if gl_active { RIG_MINT } else { theme::WARN },
+                        );
+                        if let Some((verts, tris, defs, phys)) = active_stats {
+                            draw_badge(ui, &format!("物理 {phys} · 形变 {defs} · {verts}v/{tris}t"), theme::DIM);
+                        }
+                    });
                 });
 
-                // 第 2 行：热插拔云端 Provider + 模型选择/输入 + 拆层器插件（支持随时切换任意云端模型）
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let cloud_active = self.decompose_mode != DecomposeModeChoice::LocalFast;
+                ui.separator();
 
-                    // 1. 云端渠道 profileId 下拉
-                    ui.label(
-                        RichText::new("云端渠道")
-                            .size(10.5)
-                            .color(if cloud_active { theme::DIM } else { theme::FAINT }),
-                    );
-                    let prof_sel_text = if self.selected_profile_id.is_empty() {
-                        "自动首选".to_owned()
-                    } else if let Some(prof) = selected_profile_ref {
-                        truncate_chars(&format_profile_option_label(prof), 18)
-                    } else {
-                        truncate_chars(&self.selected_profile_id, 18)
-                    };
-                    ui.add_enabled_ui(cloud_active && can_decompose, |ui| {
-                        egui::ComboBox::from_id_salt("rig_decompose_profile_combo")
-                            .width(134.0)
-                            .selected_text(
-                                RichText::new(&prof_sel_text)
-                                    .size(theme::text::MICRO)
-                                    .color(theme::INK),
+                // ── 按当前选中工位渲染专属工作台控制栏 ──
+                match self.workstation {
+                    RigWorkstation::MicroMotion => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if theme::primary_button(
+                                ui,
+                                if decompose_in_flight {
+                                    "构建微动中…"
+                                } else {
+                                    "一键构建 14 层精品微动 (.microrig)"
+                                },
+                                can_decompose,
+                                vec2(216.0, 28.0),
                             )
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.selected_profile_id.is_empty(),
-                                        "自动首选（优先支持编辑的已配置渠道）",
-                                    )
-                                    .clicked()
-                                {
-                                    self.select_decompose_profile_auto();
-                                }
-                                for prof in profiles {
-                                    let label = format_profile_option_label(prof);
-                                    let is_sel = self.selected_profile_id == prof.id;
-                                    if ui.selectable_label(is_sel, &label).clicked() {
-                                        self.selected_profile_id = prof.id.clone();
-                                        let avail = profile_available_edit_models(prof);
-                                        if self.decompose_model.trim().is_empty()
-                                            || !avail.iter().any(|m| m == self.decompose_model.trim())
+                            .on_hover_text("保原画零重绘糊脸：反混合去白边 + 14层平滑余弦羽化拆分 + 静态重拼 PSNR>=38.0dB 门禁")
+                            .clicked()
+                            {
+                                trigger_microrig_build = true;
+                            }
+
+                            if ui
+                                .add_enabled_ui(
+                                    self.active_doc.is_some() && self.in_flight_ops == 0,
+                                    |ui| theme::pill_button(ui, "导出 .microrig 包", false, vec2(118.0, 28.0)),
+                                )
+                                .inner
+                                .clicked()
+                            {
+                                trigger_microrig_export = true;
+                            }
+
+                            if ui
+                                .add_enabled_ui(can_autorig, |ui| {
+                                    theme::pill_button(ui, "重新自动绑定", false, vec2(96.0, 28.0))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                trigger_autorig = true;
+                            }
+
+                            ui.separator();
+                            ui.label(RichText::new("验边底色").size(11.0).color(theme::DIM));
+                            self.draw_verify_backdrop_toggle(ui);
+
+                            if let Some(rec) = &self.last_microrig_receipt {
+                                let psnr_ok = rec.qc.psnr_db >= rec.qc.psnr_gate_db.max(38.0);
+                                draw_badge(
+                                    ui,
+                                    &format!(
+                                        "PSNR {:.2} dB {}",
+                                        rec.qc.psnr_db,
+                                        if psnr_ok { ">=38dB 通过" } else { "<38dB 告警" }
+                                    ),
+                                    if psnr_ok { theme::OK } else { theme::WARN },
+                                );
+                                draw_badge(
+                                    ui,
+                                    &format!(
+                                        "#080B12 亮边比 {:.2}%",
+                                        rec.qc.bright_fringe_ratio * 100.0
+                                    ),
+                                    if rec.qc.bright_fringe_ratio <= 0.035 {
+                                        RIG_MINT
+                                    } else {
+                                        theme::WARN
+                                    },
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("门禁标准：静态重拼 PSNR >= 38.0 dB · #080B12 深黑底严查白边")
+                                        .size(10.5)
+                                        .color(theme::FAINT),
+                                );
+                            }
+                        });
+                    }
+
+                    RigWorkstation::AlphaVideoStage => {
+                        // 第 1 行：首尾帧锁死 (first_frame = last_frame) 云端循环 I2V 提交
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            draw_tiny_tag(ui, "首尾帧锁死 first=last", theme::ACCENT);
+                            ui.label(RichText::new("渠道").size(10.5).color(theme::DIM));
+                            let prof_text = if self.selected_profile_id.is_empty() {
+                                profiles
+                                    .first()
+                                    .map(|p| truncate_chars(&p.id, 14))
+                                    .unwrap_or_else(|| "填写渠道".to_owned())
+                            } else {
+                                truncate_chars(&self.selected_profile_id, 14)
+                            };
+                            egui::ComboBox::from_id_salt("avloop_i2v_profile_combo")
+                                .width(118.0)
+                                .selected_text(RichText::new(prof_text).size(theme::text::MICRO).color(theme::INK))
+                                .show_ui(ui, |ui| {
+                                    for prof in profiles {
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_profile_id == prof.id,
+                                                format!("{} ({})", prof.label, prof.id),
+                                            )
+                                            .clicked()
                                         {
-                                            if let Some(first) = avail.first() {
-                                                self.decompose_model = first.clone();
+                                            self.selected_profile_id = prof.id.clone();
+                                        }
+                                    }
+                                });
+
+                            ui.label(RichText::new("锚点 jobId").size(10.5).color(theme::DIM));
+                            ui.add_sized(
+                                vec2(108.0, 22.0),
+                                egui::TextEdit::singleline(&mut self.avloop_frame_job_id)
+                                    .hint_text("图库 jobId"),
+                            );
+                            ui.label(RichText::new("assetId").size(10.5).color(theme::DIM));
+                            ui.add_sized(
+                                vec2(108.0, 22.0),
+                                egui::TextEdit::singleline(&mut self.avloop_frame_asset_id)
+                                    .hint_text("图库 assetId"),
+                            );
+                            ui.add_sized(
+                                vec2(180.0, 22.0),
+                                egui::TextEdit::singleline(&mut self.avloop_loop_prompt)
+                                    .hint_text("无缝循环微动提示词…"),
+                            );
+
+                            let can_i2v = self.in_flight_ops == 0
+                                && !self.avloop_frame_job_id.trim().is_empty()
+                                && !self.avloop_frame_asset_id.trim().is_empty();
+                            if theme::pill_button(ui, "提交锁死首尾帧 I2V", can_i2v, vec2(132.0, 25.0))
+                                .on_hover_text("强制 first_frame = last_frame 提交云端图生视频任务，保证循环首尾严丝合缝")
+                                .clicked()
+                                && can_i2v
+                            {
+                                trigger_avloop_i2v = true;
+                            }
+                        });
+
+                        // 第 2 行：FFmpeg 双通道 Packed H.264/MP4（左 RGB + 8px Guard Band + 右全分辨率 Alpha）打包与推送
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            draw_tiny_tag(ui, "Packed H.264 · 8px Guard", RIG_MINT);
+
+                            if theme::primary_button(
+                                ui,
+                                "当前舞台角色打包 .avloop",
+                                self.active_doc.is_some() && self.in_flight_ops == 0,
+                                vec2(162.0, 26.0),
+                            )
+                            .on_hover_text("将当前角色渲染为无缝呼吸循环并调用本机 FFmpeg (CREATE_NO_WINDOW) 编码双通道 loop.mp4 + poster.png + stage_loop.json")
+                            .clicked()
+                            {
+                                trigger_avloop_pack_rig = true;
+                            }
+
+                            if ui
+                                .add_enabled_ui(self.in_flight_ops == 0, |ui| {
+                                    theme::pill_button(ui, "选视频打包 .avloop", false, vec2(126.0, 26.0))
+                                })
+                                .inner
+                                .on_hover_text("选择去背视频或纯色底 I2V 视频转码为左 RGB + 8px Guard Band + 右全分辨率 Alpha 的 .avloop 包")
+                                .clicked()
+                            {
+                                trigger_avloop_pack_video = true;
+                            }
+
+                            if ui
+                                .add_enabled_ui(self.in_flight_ops == 0, |ui| {
+                                    theme::pill_button(ui, "选透明PNG序列打包", false, vec2(126.0, 26.0))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                trigger_avloop_pack_seq = true;
+                            }
+
+                            ui.checkbox(&mut self.avloop_auto_push_stage, "打包后直推舞台");
+
+                            let has_packed = self.last_avloop_pack.is_some();
+                            if ui
+                                .add_enabled_ui(has_packed && self.in_flight_ops == 0, |ui| {
+                                    theme::pill_button(
+                                        ui,
+                                        "一键推送至 AgentSoul 舞台",
+                                        has_packed,
+                                        vec2(164.0, 26.0),
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                trigger_avloop_push_stage = true;
+                            }
+
+                            if let Some(pk) = &self.last_avloop_pack {
+                                draw_badge(
+                                    ui,
+                                    &format!(
+                                        "{}x{} -> {}px ({})",
+                                        pk.manifest.logical_width,
+                                        pk.manifest.logical_height,
+                                        pk.manifest.packed_width,
+                                        pk.manifest.encoder
+                                    ),
+                                    RIG_MINT,
+                                );
+                            }
+                        });
+                    }
+
+                    RigWorkstation::PsdDraftAccelerator => {
+                        // 诚实重定位横幅（必现，绝不夸大未经精修的 80 层初稿）
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(88, 62, 22, 92))
+                            .stroke(Stroke::new(1.0_f32, theme::WARN))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("初稿加速台定位：")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::WARN),
+                                    );
+                                    ui.label(
+                                        RichText::new(PSD_DRAFT_HONEST_BANNER)
+                                            .size(11.0)
+                                            .color(theme::INK),
+                                    );
+                                });
+                            });
+
+                        // 工业拆件模式 + 预拆 PSD 初稿 + 导入 PSD + 云端渠道与插件选择
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            egui::Frame::new()
+                                .fill(theme::GLASS_LO)
+                                .corner_radius(CornerRadius::same(10))
+                                .stroke(Stroke::new(1.0_f32, theme::EDGE))
+                                .inner_margin(Margin::symmetric(3, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        for mode in DecomposeModeChoice::ALL {
+                                            let active = self.decompose_mode == mode;
+                                            let min_w = match mode {
+                                                DecomposeModeChoice::IndustrialV4
+                                                | DecomposeModeChoice::IndustrialV3 => 46.0,
+                                                _ => 38.0,
+                                            };
+                                            let btn = egui::Button::new(
+                                                RichText::new(mode.chip_label())
+                                                    .size(theme::text::MICRO)
+                                                    .color(if active { theme::INK } else { theme::FAINT }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(64, 108, 168, 220)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .corner_radius(CornerRadius::same(7))
+                                            .min_size(vec2(min_w, 22.0));
+                                            if ui.add(btn).clicked() {
+                                                self.select_decompose_mode(mode);
                                             }
                                         }
-                                    }
-                                }
-                            });
-                    });
+                                    });
+                                });
 
-                    // 2. 模型输入 + 候选模型快速选择下拉
-                    ui.label(
-                        RichText::new("模型")
-                            .size(10.5)
-                            .color(if cloud_active { theme::DIM } else { theme::FAINT }),
-                    );
-                    ui.add_enabled_ui(cloud_active && can_decompose, |ui| {
-                        ui.add_sized(
-                            vec2(128.0, 22.0),
-                            egui::TextEdit::singleline(&mut self.decompose_model)
-                                .desired_width(128.0)
-                                .font(FontId::proportional(theme::text::MICRO))
-                                .hint_text("自动默认模型"),
-                        )
-                        .on_hover_text("可自由输入任意模型名（如 gpt-image-2.6-sunburst），或点击右侧下拉快选");
-
-                        egui::ComboBox::from_id_salt("rig_decompose_model_pick")
-                            .width(46.0)
-                            .selected_text(RichText::new("选").size(10.0).color(theme::DIM))
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.decompose_model.trim().is_empty(),
-                                        "自动（使用渠道默认编辑模型）",
-                                    )
-                                    .clicked()
-                                {
-                                    self.decompose_model.clear();
-                                }
-                                for m in &model_candidates {
-                                    if ui
-                                        .selectable_label(self.decompose_model.trim() == m, m)
-                                        .clicked()
-                                    {
-                                        self.decompose_model = m.clone();
-                                    }
-                                }
-                            });
-                    });
-
-                    // 3. 拆层器插件下拉（支持 soulrig-industrial-v4 / seethrough-industrial-v3 / hybrid）
-                    ui.label(RichText::new("拆层插件").size(10.5).color(theme::DIM));
-                    let plugin_sel_text = if self.selected_decomposer_plugin_id.is_empty() {
-                        if self.decompose_mode == DecomposeModeChoice::IndustrialV4
-                            && has_v4_plugin_enabled
-                        {
-                            "自动 (soulrig-v4)".to_owned()
-                        } else if self.decompose_mode == DecomposeModeChoice::IndustrialV3
-                            && has_v3_plugin_enabled
-                        {
-                            "自动 (seethrough-v3)".to_owned()
-                        } else {
-                            "自动匹配插件".to_owned()
-                        }
-                    } else {
-                        truncate_chars(&self.selected_decomposer_plugin_id, 20)
-                    };
-                    let selected_is_v4 = self.decompose_mode == DecomposeModeChoice::IndustrialV4
-                        || decomposer_plugins.iter().any(|p| {
-                            p.id == self.selected_decomposer_plugin_id && is_industrial_v4_plugin(p)
-                        });
-                    let selected_is_v3 = !selected_is_v4
-                        && (self.selected_decomposer_plugin_id == "seethrough-industrial-v3"
-                            || (self.selected_decomposer_plugin_id.is_empty()
-                                && self.decompose_mode == DecomposeModeChoice::IndustrialV3
-                                && has_v3_plugin_enabled)
-                            || decomposer_plugins.iter().any(|p| {
-                                p.id == self.selected_decomposer_plugin_id
-                                    && is_industrial_v3_plugin(p)
-                            }));
-
-                    ui.add_enabled_ui(can_decompose, |ui| {
-                        egui::ComboBox::from_id_salt("rig_decomposer_plugin_combo")
-                            .width(136.0)
-                            .selected_text(
-                                RichText::new(&plugin_sel_text)
-                                    .size(theme::text::MICRO)
-                                    .color(theme::INK),
+                            if theme::primary_button(
+                                ui,
+                                if decompose_in_flight {
+                                    "预拆初稿中…"
+                                } else {
+                                    "单图预拆 PSD 初稿"
+                                },
+                                can_decompose,
+                                vec2(126.0, 26.0),
                             )
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.selected_decomposer_plugin_id.is_empty(),
-                                        "自动匹配已启用拆层器插件",
+                            .clicked()
+                            {
+                                trigger_decompose = true;
+                            }
+
+                            if ui
+                                .add_enabled_ui(can_import_psd, |ui| {
+                                    theme::pill_button(ui, "导入精修后 .psd", false, vec2(106.0, 26.0))
+                                })
+                                .inner
+                                .clicked()
+                                && can_import_psd
+                            {
+                                trigger_import_psd = true;
+                            }
+
+                            let cloud_active = self.decompose_mode != DecomposeModeChoice::LocalFast;
+                            ui.label(
+                                RichText::new("渠道")
+                                    .size(10.5)
+                                    .color(if cloud_active { theme::DIM } else { theme::FAINT }),
+                            );
+                            let prof_sel_text = if self.selected_profile_id.is_empty() {
+                                "自动首选".to_owned()
+                            } else if let Some(prof) = selected_profile_ref {
+                                truncate_chars(&format_profile_option_label(prof), 16)
+                            } else {
+                                truncate_chars(&self.selected_profile_id, 16)
+                            };
+                            ui.add_enabled_ui(cloud_active && can_decompose, |ui| {
+                                egui::ComboBox::from_id_salt("rig_decompose_profile_combo")
+                                    .width(124.0)
+                                    .selected_text(
+                                        RichText::new(&prof_sel_text)
+                                            .size(theme::text::MICRO)
+                                            .color(theme::INK),
                                     )
-                                    .clicked()
-                                {
-                                    self.selected_decomposer_plugin_id.clear();
-                                }
-                                for plg in &decomposer_plugins {
-                                    let status = if plg.enabled { "" } else { " [已禁用]" };
-                                    let tag = if is_industrial_v4_plugin(plg) {
-                                        " [v4 60-80层]"
-                                    } else if is_industrial_v3_plugin(plg) {
-                                        " [v3 31层]"
-                                    } else {
-                                        ""
-                                    };
-                                    let label = format!("{}{tag}{status}", plg.id);
-                                    if ui
-                                        .add_enabled(
-                                            plg.enabled,
-                                            egui::Button::new(label).selected(
-                                                self.selected_decomposer_plugin_id == plg.id,
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.selected_decomposer_plugin_id = plg.id.clone();
-                                        if is_industrial_v4_plugin(plg) {
-                                            self.decompose_mode = DecomposeModeChoice::IndustrialV4;
-                                            self.decompose_mode_user_locked = true;
-                                        } else if is_industrial_v3_plugin(plg) {
-                                            self.decompose_mode = DecomposeModeChoice::IndustrialV3;
-                                            self.decompose_mode_user_locked = true;
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_profile_id.is_empty(),
+                                                "自动首选（优先支持编辑的已配置渠道）",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.select_decompose_profile_auto();
                                         }
-                                    }
-                                }
+                                        for prof in profiles {
+                                            let label = format_profile_option_label(prof);
+                                            if ui
+                                                .selectable_label(
+                                                    self.selected_profile_id == prof.id,
+                                                    &label,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.selected_profile_id = prof.id.clone();
+                                                let avail = profile_available_edit_models(prof);
+                                                if self.decompose_model.trim().is_empty()
+                                                    || !avail.iter().any(|m| m == self.decompose_model.trim())
+                                                {
+                                                    if let Some(first) = avail.first() {
+                                                        self.decompose_model = first.clone();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                ui.add_sized(
+                                    vec2(118.0, 22.0),
+                                    egui::TextEdit::singleline(&mut self.decompose_model)
+                                        .desired_width(118.0)
+                                        .font(FontId::proportional(theme::text::MICRO))
+                                        .hint_text("自动默认模型"),
+                                );
+
+                                egui::ComboBox::from_id_salt("rig_decompose_model_pick")
+                                    .width(42.0)
+                                    .selected_text(RichText::new("选").size(10.0).color(theme::DIM))
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.decompose_model.trim().is_empty(),
+                                                "自动默认模型",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.decompose_model.clear();
+                                        }
+                                        for m in &model_candidates {
+                                            if ui
+                                                .selectable_label(self.decompose_model.trim() == m, m)
+                                                .clicked()
+                                            {
+                                                self.decompose_model = m.clone();
+                                            }
+                                        }
+                                    });
                             });
-                    });
 
-                    if selected_is_v4 {
-                        draw_tiny_tag(ui, "v4 60-80层", theme::LAVENDER);
-                    } else if selected_is_v3 {
-                        draw_tiny_tag(ui, "v3 31层", RIG_MINT);
+                            let plugin_sel_text = if self.selected_decomposer_plugin_id.is_empty() {
+                                if self.decompose_mode == DecomposeModeChoice::IndustrialV4
+                                    && has_v4_plugin_enabled
+                                {
+                                    "自动 (soulrig-v4)".to_owned()
+                                } else if self.decompose_mode == DecomposeModeChoice::IndustrialV3
+                                    && has_v3_plugin_enabled
+                                {
+                                    "自动 (seethrough-v3)".to_owned()
+                                } else {
+                                    "自动插件".to_owned()
+                                }
+                            } else {
+                                truncate_chars(&self.selected_decomposer_plugin_id, 18)
+                            };
+                            ui.add_enabled_ui(can_decompose, |ui| {
+                                egui::ComboBox::from_id_salt("rig_decomposer_plugin_combo")
+                                    .width(128.0)
+                                    .selected_text(
+                                        RichText::new(&plugin_sel_text)
+                                            .size(theme::text::MICRO)
+                                            .color(theme::INK),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_decomposer_plugin_id.is_empty(),
+                                                "自动匹配已启用拆层器插件",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected_decomposer_plugin_id.clear();
+                                        }
+                                        for plg in &decomposer_plugins {
+                                            let status = if plg.enabled { "" } else { " [已禁用]" };
+                                            let label = format!("{}{status}", plg.id);
+                                            if ui
+                                                .add_enabled(
+                                                    plg.enabled,
+                                                    egui::Button::new(label).selected(
+                                                        self.selected_decomposer_plugin_id == plg.id,
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.selected_decomposer_plugin_id = plg.id.clone();
+                                                if is_industrial_v4_plugin(plg) {
+                                                    self.decompose_mode = DecomposeModeChoice::IndustrialV4;
+                                                    self.decompose_mode_user_locked = true;
+                                                } else if is_industrial_v3_plugin(plg) {
+                                                    self.decompose_mode = DecomposeModeChoice::IndustrialV3;
+                                                    self.decompose_mode_user_locked = true;
+                                                }
+                                            }
+                                        }
+                                    });
+                            });
+                        });
                     }
-                });
-
-                if !wide_row {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        draw_secondary_and_badges(ui, &mut trigger_demo, &mut trigger_autorig);
-                    });
                 }
             });
 
@@ -3015,6 +3688,21 @@ impl RigStudioState {
         if trigger_refresh {
             self.set_banner(BannerTone::Info, "正在刷新工程与热加载插件列表…");
             self.refresh_all(origin);
+        }
+        if trigger_microrig_build {
+            self.pick_and_submit_microrig_image(ui.ctx(), origin);
+        }
+        if trigger_microrig_export && !self.selected_project_id.is_empty() {
+            let out_dir = rfd::FileDialog::new()
+                .set_title("选择 .microrig 导出目录（取消则存入工程默认 exports 目录）")
+                .pick_folder();
+            self.set_banner(BannerTone::Info, "正在执行反混合验边并导出标准 .microrig 包…");
+            self.send_bg(BgRequest::ExportMicroRig {
+                origin: origin.to_owned(),
+                project_id: self.selected_project_id.clone(),
+                output_dir: out_dir,
+                decontaminate_edges: true,
+            });
         }
         if trigger_decompose {
             self.pick_and_submit_decompose_image(ui.ctx(), origin);
@@ -3041,6 +3729,153 @@ impl RigStudioState {
                 origin: origin.to_owned(),
                 project_id: pid,
             });
+        }
+        if trigger_avloop_i2v {
+            let pid = if self.selected_profile_id.trim().is_empty() {
+                profiles
+                    .first()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| "default".to_owned())
+            } else {
+                self.selected_profile_id.trim().to_owned()
+            };
+            let model_opt = {
+                let m = self.decompose_model.trim();
+                (!m.is_empty()).then(|| m.to_owned())
+            };
+            self.set_banner(
+                BannerTone::Info,
+                "正在提交首尾帧锁死 (first_frame = last_frame) 循环视频 I2V 任务…",
+            );
+            self.send_bg(BgRequest::AvLoopSubmitI2v {
+                origin: origin.to_owned(),
+                profile_id: pid,
+                model: model_opt,
+                prompt: self.avloop_loop_prompt.clone(),
+                frame_job_id: self.avloop_frame_job_id.trim().to_owned(),
+                frame_asset_id: self.avloop_frame_asset_id.trim().to_owned(),
+                duration_seconds: self.avloop_duration_secs.max(3),
+                fps: self.avloop_fps,
+            });
+        }
+        if trigger_avloop_pack_rig && !self.selected_project_id.is_empty() {
+            let rig_name = self
+                .active_doc
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "stage_avatar".to_owned());
+            let stage_dir_opt = {
+                let t = self.avloop_target_stage_dir.trim();
+                (!t.is_empty()).then(|| PathBuf::from(t))
+            };
+            self.set_banner(
+                BannerTone::Info,
+                "正在调用本机 FFmpeg (CREATE_NO_WINDOW) 编码双通道 Packed H.264/MP4 (.avloop)…",
+            );
+            self.send_bg(BgRequest::AvLoopPack {
+                origin: origin.to_owned(),
+                name: rig_name,
+                source_video_path: None,
+                png_sequence_dir: None,
+                portrait_path: None,
+                rig_id: Some(self.selected_project_id.clone()),
+                key_color_hex: None,
+                fps: self.avloop_fps,
+                duration_seconds: self.avloop_duration_secs,
+                push_to_stage: self.avloop_auto_push_stage,
+                target_stage_dir: stage_dir_opt,
+            });
+        }
+        if trigger_avloop_pack_video {
+            if let Some(vpath) = rfd::FileDialog::new()
+                .add_filter("视频文件", &["mp4", "webm", "mov"])
+                .pick_file()
+            {
+                let stem = vpath
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("stage_video")
+                    .to_owned();
+                let key_opt = {
+                    let k = self.avloop_key_color_hex.trim();
+                    (!k.is_empty()).then(|| k.to_owned())
+                };
+                let stage_dir_opt = {
+                    let t = self.avloop_target_stage_dir.trim();
+                    (!t.is_empty()).then(|| PathBuf::from(t))
+                };
+                self.set_banner(
+                    BannerTone::Info,
+                    format!("正在将视频「{stem}」编码为左 RGB + 8px Guard Band + 右全分辨率 Alpha (.avloop)…"),
+                );
+                self.send_bg(BgRequest::AvLoopPack {
+                    origin: origin.to_owned(),
+                    name: stem,
+                    source_video_path: Some(vpath),
+                    png_sequence_dir: None,
+                    portrait_path: None,
+                    rig_id: None,
+                    key_color_hex: key_opt,
+                    fps: self.avloop_fps,
+                    duration_seconds: self.avloop_duration_secs,
+                    push_to_stage: self.avloop_auto_push_stage,
+                    target_stage_dir: stage_dir_opt,
+                });
+            }
+        }
+        if trigger_avloop_pack_seq {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("选择透明 PNG 序列帧目录")
+                .pick_folder()
+            {
+                let stem = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("png_seq")
+                    .to_owned();
+                let stage_dir_opt = {
+                    let t = self.avloop_target_stage_dir.trim();
+                    (!t.is_empty()).then(|| PathBuf::from(t))
+                };
+                self.set_banner(
+                    BannerTone::Info,
+                    format!("正在将透明 PNG 序列「{stem}」编码为双通道 Packed H.264/MP4 (.avloop)…"),
+                );
+                self.send_bg(BgRequest::AvLoopPack {
+                    origin: origin.to_owned(),
+                    name: stem,
+                    source_video_path: None,
+                    png_sequence_dir: Some(dir),
+                    portrait_path: None,
+                    rig_id: None,
+                    key_color_hex: None,
+                    fps: self.avloop_fps,
+                    duration_seconds: self.avloop_duration_secs,
+                    push_to_stage: self.avloop_auto_push_stage,
+                    target_stage_dir: stage_dir_opt,
+                });
+            }
+        }
+        if trigger_avloop_push_stage {
+            if let Some(bundle_dir) = self
+                .last_avloop_pack
+                .as_ref()
+                .map(|pk| PathBuf::from(&pk.bundle_dir))
+            {
+                let stage_dir_opt = {
+                    let t = self.avloop_target_stage_dir.trim();
+                    (!t.is_empty()).then(|| PathBuf::from(t))
+                };
+                self.set_banner(
+                    BannerTone::Info,
+                    "正在推送 .avloop 包至 AgentSoul 舞台目录…",
+                );
+                self.send_bg(BgRequest::AvLoopPushStage {
+                    origin: origin.to_owned(),
+                    bundle_dir,
+                    target_stage_dir: stage_dir_opt,
+                });
+            }
         }
     }
 
@@ -3503,19 +4338,16 @@ impl RigStudioState {
                     if toggle_chip(ui, "物理摆锤", self.debug_overlay.show_physics) {
                         self.debug_overlay.show_physics = !self.debug_overlay.show_physics;
                     }
-                    let bg_label = match self.stage_backdrop {
-                        StageBackdrop::MoonNight => "月光底",
-                        StageBackdrop::Checkerboard => "棋盘格",
-                    };
+                    self.draw_verify_backdrop_toggle(ui);
                     if toggle_chip(
                         ui,
-                        bg_label,
-                        self.stage_backdrop == StageBackdrop::Checkerboard,
+                        self.stage_backdrop.label(),
+                        matches!(
+                            self.stage_backdrop,
+                            StageBackdrop::MoonNight | StageBackdrop::Checkerboard
+                        ),
                     ) {
-                        self.stage_backdrop = match self.stage_backdrop {
-                            StageBackdrop::MoonNight => StageBackdrop::Checkerboard,
-                            StageBackdrop::Checkerboard => StageBackdrop::MoonNight,
-                        };
+                        self.stage_backdrop = self.stage_backdrop.next();
                     }
                     if !show_stage_extended_strips
                         && draw_ambient_swatch_chip(
@@ -4062,7 +4894,11 @@ impl RigStudioState {
         }
 
         if empty_decompose_clicked {
-            self.pick_and_submit_decompose_image(ui.ctx(), origin);
+            if self.workstation == RigWorkstation::MicroMotion {
+                self.pick_and_submit_microrig_image(ui.ctx(), origin);
+            } else {
+                self.pick_and_submit_decompose_image(ui.ctx(), origin);
+            }
         }
         if empty_demo_clicked {
             self.set_banner(BannerTone::Info, "正在合成 16 层砚青演示角色并执行工业自动绑定…");
@@ -5186,6 +6022,7 @@ impl RigStudioState {
             .collect();
 
         let mut export_soulrig = false;
+        let mut export_microrig = false;
         let mut export_psd = false;
         let mut export_gif = false;
         let mut export_plugin_id: Option<String> = None;
@@ -5202,6 +6039,16 @@ impl RigStudioState {
                 ui.add_space(6.0);
 
                 let full_w = ui.available_width();
+                if ui
+                    .add_enabled_ui(has_doc && self.in_flight_ops == 0, |ui| {
+                        theme::pill_button(ui, "导出 .microrig 精品微动包", true, vec2(full_w, 28.0))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    export_microrig = true;
+                }
+                ui.add_space(5.0);
                 if ui
                     .add_enabled_ui(has_doc, |ui| {
                         theme::pill_button(ui, "导出 .soulrig 开放包", false, vec2(full_w, 28.0))
@@ -5301,6 +6148,18 @@ impl RigStudioState {
             });
 
         let project_id = self.selected_project_id.clone();
+        if export_microrig {
+            let out_dir = rfd::FileDialog::new()
+                .set_title("选择 .microrig 导出目录（取消则存入工程默认 exports 目录）")
+                .pick_folder();
+            self.set_banner(BannerTone::Info, "正在反混合验边并导出标准 .microrig 包…");
+            self.send_bg(BgRequest::ExportMicroRig {
+                origin: origin.to_owned(),
+                project_id: project_id.clone(),
+                output_dir: out_dir,
+                decontaminate_edges: true,
+            });
+        }
         if export_soulrig {
             let default_name = format!("{project_id}.soulrig");
             if let Some(dest) = rfd::FileDialog::new()
@@ -5906,6 +6765,140 @@ fn execute_bg_request(
             .and_then(parse_export_plugin);
             BgReply::PluginExported(res)
         }
+        BgRequest::ExportMicroRig {
+            origin,
+            project_id,
+            output_dir,
+            decontaminate_edges,
+        } => {
+            let path = format!("/api/v1/rigs/{}/export/microrig", path_seg(&project_id));
+            let mut body = serde_json::Map::new();
+            body.insert("decontaminateEdges".to_owned(), json!(decontaminate_edges));
+            if let Some(dir) = output_dir {
+                body.insert("outputDir".to_owned(), json!(dir.to_string_lossy()));
+            }
+            let res = send_json_api(
+                client,
+                credentials,
+                &origin,
+                Method::POST,
+                &path,
+                Some(Value::Object(body)),
+            )
+            .and_then(|val| {
+                serde_json::from_value::<MicroRigExportReceiptDto>(val)
+                    .map_err(|e| format!("解析 .microrig 导出回执失败：{e}"))
+            });
+            BgReply::MicroRigExported(res)
+        }
+        BgRequest::AvLoopSubmitI2v {
+            origin,
+            profile_id,
+            model,
+            prompt,
+            frame_job_id,
+            frame_asset_id,
+            duration_seconds,
+            fps,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("profileId".to_owned(), json!(profile_id));
+            if let Some(m) = model {
+                body.insert("model".to_owned(), json!(m));
+            }
+            body.insert("prompt".to_owned(), json!(prompt));
+            body.insert("frameJobId".to_owned(), json!(frame_job_id));
+            body.insert("frameAssetId".to_owned(), json!(frame_asset_id));
+            body.insert("durationSeconds".to_owned(), json!(duration_seconds));
+            body.insert("fps".to_owned(), json!(fps));
+            let res = send_json_api(
+                client,
+                credentials,
+                &origin,
+                Method::POST,
+                "/api/v1/rigs/avloop/submit-i2v",
+                Some(Value::Object(body)),
+            )
+            .map(|val| {
+                val.get("jobId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("queued")
+                    .to_owned()
+            });
+            BgReply::AvLoopI2vSubmitted(res)
+        }
+        BgRequest::AvLoopPack {
+            origin,
+            name,
+            source_video_path,
+            png_sequence_dir,
+            portrait_path,
+            rig_id,
+            key_color_hex,
+            fps,
+            duration_seconds,
+            push_to_stage,
+            target_stage_dir,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("name".to_owned(), json!(name));
+            body.insert("fps".to_owned(), json!(fps));
+            body.insert("durationSeconds".to_owned(), json!(duration_seconds));
+            body.insert("pushToStage".to_owned(), json!(push_to_stage));
+            if let Some(vp) = source_video_path {
+                body.insert("sourceVideoPath".to_owned(), json!(vp.to_string_lossy()));
+            }
+            if let Some(sd) = png_sequence_dir {
+                body.insert("pngSequenceDir".to_owned(), json!(sd.to_string_lossy()));
+            }
+            if let Some(pp) = portrait_path {
+                body.insert("portraitPath".to_owned(), json!(pp.to_string_lossy()));
+            }
+            if let Some(rid) = rig_id {
+                body.insert("rigId".to_owned(), json!(rid));
+            }
+            if let Some(kh) = key_color_hex {
+                body.insert("keyColorHex".to_owned(), json!(kh));
+            }
+            if let Some(td) = target_stage_dir {
+                body.insert("targetStageDir".to_owned(), json!(td.to_string_lossy()));
+            }
+            let res = send_json_api_with_timeout(
+                client,
+                credentials,
+                &origin,
+                Method::POST,
+                "/api/v1/rigs/avloop/pack",
+                Some(Value::Object(body)),
+                Some(Duration::from_secs(180)),
+            )
+            .and_then(parse_avloop_pack_result);
+            BgReply::AvLoopPacked(res)
+        }
+        BgRequest::AvLoopPushStage {
+            origin,
+            bundle_dir,
+            target_stage_dir,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("bundleDir".to_owned(), json!(bundle_dir.to_string_lossy()));
+            if let Some(td) = target_stage_dir {
+                body.insert("targetStageDir".to_owned(), json!(td.to_string_lossy()));
+            }
+            let res = send_json_api(
+                client,
+                credentials,
+                &origin,
+                Method::POST,
+                "/api/v1/rigs/avloop/push-stage",
+                Some(Value::Object(body)),
+            )
+            .and_then(|val| {
+                serde_json::from_value::<AvLoopStagePushReceiptDto>(val)
+                    .map_err(|e| format!("解析舞台推送回执失败：{e}"))
+            });
+            BgReply::AvLoopStagePushed(res)
+        }
     }
 }
 
@@ -6079,6 +7072,43 @@ pub fn parse_projects_list(data: Value) -> Result<Vec<RigProjectSummaryDto>, Str
 pub fn parse_project_detail(data: Value) -> Result<RigProjectDetailDto, String> {
     let inner = data.get("project").cloned().unwrap_or(data);
     serde_json::from_value(inner).map_err(|e| format!("解析工程详情失败：{e}"))
+}
+
+pub fn parse_microrig_build_result(
+    data: Value,
+) -> Result<(RigProjectDetailDto, MicroRigExportReceiptDto), String> {
+    let project_val = data
+        .get("project")
+        .cloned()
+        .ok_or_else(|| "响应缺少 project 字段".to_owned())?;
+    let receipt_val = data
+        .get("receipt")
+        .cloned()
+        .ok_or_else(|| "响应缺少 receipt 字段".to_owned())?;
+    let project: RigProjectDetailDto =
+        serde_json::from_value(project_val).map_err(|e| format!("解析微动工程失败：{e}"))?;
+    let receipt: MicroRigExportReceiptDto =
+        serde_json::from_value(receipt_val).map_err(|e| format!("解析 .microrig 报告失败：{e}"))?;
+    Ok((project, receipt))
+}
+
+pub fn parse_avloop_pack_result(
+    data: Value,
+) -> Result<(AvLoopPackReceiptDto, Option<AvLoopStagePushReceiptDto>), String> {
+    let pack_val = data
+        .get("pack")
+        .cloned()
+        .ok_or_else(|| "响应缺少 pack 字段".to_owned())?;
+    let pack: AvLoopPackReceiptDto =
+        serde_json::from_value(pack_val).map_err(|e| format!("解析 .avloop 清单失败：{e}"))?;
+    let push = match data.get("stagePush").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            serde_json::from_value::<AvLoopStagePushReceiptDto>(v.clone())
+                .map_err(|e| format!("解析舞台推送回执失败：{e}"))?,
+        ),
+        None => None,
+    };
+    Ok((pack, push))
 }
 
 pub fn parse_plugins_list(data: Value) -> Result<(String, Vec<RigPluginItemDto>), String> {
@@ -6479,6 +7509,14 @@ fn draw_decompose_report_box(
 fn paint_stage_backdrop(painter: &egui::Painter, rect: Rect, kind: StageBackdrop) {
     let radius = CornerRadius::same(theme::RADIUS_CARD);
     match kind {
+        StageBackdrop::ObsidianDark => {
+            // 严苛深黑验边底 #080B12：零辉光干扰，专用于一眼暴露半透明白边残留
+            painter.rect_filled(rect, radius, Color32::from_rgb(0x08, 0x0B, 0x12));
+        }
+        StageBackdrop::XuanPaper => {
+            // 温润宣纸验边底 #F4F1EA：模拟浅色书房宣纸观感，检验深浅双底兼容性
+            painter.rect_filled(rect, radius, Color32::from_rgb(0xF4, 0xF1, 0xEA));
+        }
         StageBackdrop::MoonNight => {
             // Moonlight Obsidian 深黑曜石多层月光曜石画框底
             painter.rect_filled(rect, radius, Color32::from_rgb(10, 12, 28));
@@ -7897,6 +8935,7 @@ mod tests {
             req_text
         });
 
+        state.workstation = RigWorkstation::PsdDraftAccelerator;
         state.decompose_mode = DecomposeModeChoice::HybridCloud;
         let _ = ctx.run(
             egui::RawInput {
@@ -8776,5 +9815,35 @@ mod tests {
         assert_eq!(state.decompose_mode, DecomposeModeChoice::IndustrialV4);
         assert_eq!(state.selected_decomposer_plugin_id, "soulrig-industrial-v4");
         assert_eq!(state.decompose_mode.api_value(), "industrial_v4");
+    }
+
+    #[test]
+    fn v43_three_workstations_verify_backdrops_and_honest_psd_banner() {
+        let creds: Arc<dyn CredentialProvider> = Arc::new(DummyCreds);
+        let state = RigStudioState::new(false, creds);
+        // 默认主推工位 ① MicroMotion 与 #080B12 深黑验边底
+        assert_eq!(state.workstation, RigWorkstation::MicroMotion);
+        assert_eq!(state.stage_backdrop, StageBackdrop::ObsidianDark);
+        assert_eq!(
+            StageBackdrop::ObsidianDark.rgb_color(),
+            Color32::from_rgb(0x08, 0x0B, 0x12)
+        );
+        assert_eq!(
+            StageBackdrop::XuanPaper.rgb_color(),
+            Color32::from_rgb(0xF4, 0xF1, 0xEA)
+        );
+
+        let titles: Vec<&str> = RigWorkstation::ALL.iter().map(|w| w.pill_title()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "① 精品微动立绘 (主推 · 保原画)",
+                "② 透明循环视频舞台",
+                "③ PSD 80层初稿拆分台",
+            ]
+        );
+        assert!(PSD_DRAFT_HONEST_BANNER.contains("Photoshop / Inochi Creator / Live2D Cubism"));
+        assert!(PSD_DRAFT_HONEST_BANNER.contains("不建议未经精修直接作为高定成品"));
+        assert!(DECOMPOSE_REQUEST_TIMEOUT_SECS >= 600);
     }
 }

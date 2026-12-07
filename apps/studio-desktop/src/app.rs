@@ -357,6 +357,8 @@ pub struct StudioApp {
     results: HashMap<String, ResultView>,
     core_state: String,
     core_tone: Color32,
+    core_data_dir: Option<String>,
+    core_version: Option<String>,
     font_status: String,
     /// 毛玻璃底板：最近作品大图模糊后的纹理，面板采样它来「透出」背景。
     backdrop: theme::Backdrop,
@@ -690,6 +692,8 @@ impl StudioApp {
             results: HashMap::new(),
             core_state: "正在检查 Core 连接".to_owned(),
             core_tone: WARN,
+            core_data_dir: None,
+            core_version: None,
             font_status,
             backdrop: theme::Backdrop::default(),
             show_connection: false,
@@ -2539,7 +2543,20 @@ impl StudioApp {
                             self.pending_first_paint = true;
                         }
                         self.core_connected = ready;
-                        self.core_state = if ready { "Core 已就绪" } else { "Core 未就绪" }.to_owned();
+                        if let Some(dir) = data.get("dataDir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            self.core_data_dir = Some(dir.to_owned());
+                        }
+                        if let Some(ver) = data.get("version").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            self.core_version = Some(ver.to_owned());
+                        }
+                        self.core_state = if ready {
+                            match self.core_version.as_deref() {
+                                Some(v) => format!("Core 已就绪 · v{v}"),
+                                None => "Core 已就绪".to_owned(),
+                            }
+                        } else {
+                            "Core 未就绪".to_owned()
+                        };
                         self.core_tone = if ready { OK } else { WARN };
                     } else {
                         self.core_state = "Core 在线 · 就绪状态未知".to_owned();
@@ -2837,6 +2854,25 @@ impl StudioApp {
                         if ui.small_button("清空").clicked() {
                             self.pairing_token.zeroize();
                             self.credentials.set("");
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("挂载数据目录 (dataDir)").color(theme::FAINT).size(12.0));
+                        match self.core_data_dir.as_deref() {
+                            Some(dir) => {
+                                ui.label(RichText::new(dir).monospace().color(OK).size(12.0));
+                                if ui.small_button("复制路径").clicked() {
+                                    ui.ctx().copy_text(dir.to_owned());
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("等待 Core /health 同步挂载路径…")
+                                        .color(WARN)
+                                        .size(12.0),
+                                );
+                            }
                         }
                     });
                 }
@@ -8421,6 +8457,42 @@ impl StudioApp {
     }
 
     fn draw_profiles(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(theme::GLASS_LO)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(236, 232, 255, 26)))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("持久化挂载目录 (dataDir)")
+                            .strong()
+                            .size(theme::text::CAPTION)
+                            .color(TEXT),
+                    );
+                    match self.core_data_dir.as_deref() {
+                        Some(dir) => {
+                            ui.label(RichText::new(dir).monospace().size(theme::text::CAPTION).color(OK));
+                            if ui.small_button("复制路径").clicked() {
+                                ui.ctx().copy_text(dir.to_owned());
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("尚未同步（请点击顶栏「刷新」或确认 Core 服务在线）")
+                                    .size(theme::text::CAPTION)
+                                    .color(WARN),
+                            );
+                        }
+                    }
+                    ui.label(
+                        RichText::new("· 优先级：CREATIVE_STUDIO_HOME → home-pointer.json → 默认 AppData")
+                            .size(theme::text::MICRO)
+                            .color(MUTED),
+                    );
+                });
+            });
+        ui.add_space(6.0);
         if !self.save_status.is_empty() {
             let tone = if self.save_status.contains("失败")
                 || self.save_status.contains("无法")
@@ -11161,6 +11233,11 @@ fn spawn_local_core() -> Result<u32, String> {
     }
     let mut command = std::process::Command::new(&server);
     command.current_dir(directory);
+    if let Some(home) = std::env::var_os("CREATIVE_STUDIO_HOME") {
+        if !home.is_empty() {
+            command.env("CREATIVE_STUDIO_HOME", home);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -12134,6 +12211,8 @@ mod tests {
             results: HashMap::new(),
             core_state: "Core 已就绪".to_owned(),
             core_tone: OK,
+            core_data_dir: None,
+            core_version: None,
             font_status: String::new(),
             backdrop: theme::Backdrop::default(),
             show_connection: false,
