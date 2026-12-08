@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "studio-rig-3d"
+version = "0.1.0"
+edition = "2021"
+description = "Native 3D stylized anime glTF/GLB loader, LBS/Dual-Quaternion skinning, VRM-style SpringBone physics, and Genshin-style NPR renderer (OpenGL 3.3 + CPU SSAA software rasterizer)"
+
+[features]
+default = []
+gl-renderer = ["dep:glow"]
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+glow = { version = "0.16", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+gif = "0.14"
+
+[[example]]
+name = "render_3d_turntable"
+path = "examples/render_3d_turntable.rs"
