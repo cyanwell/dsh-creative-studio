@@ -4,12 +4,13 @@ SoulRig 2.5D NPR 本地法线与深度辅助贴图自动烘焙工具（8 GB VRAM
 
 输出严格对齐 `crates/studio-rig/src/gl_renderer.rs` (`MeshMaterialMaps`)：
   1. `normal.png` (RGBA8)：切线空间法线贴图（X 右、Y 上、Z 朝向观众，`[-1, 1] -> [0, 255]`），
-     透明背景自动填充平坦法线 `(128, 128, 255)` 防止 Mipmap 边缘污染。
+     前景边界向外执行 8px 矢量化法线扩张，更远端背景填充中性平坦法线 `(128, 128, 255)` 且 `A=255`，
+     彻底防止裁剪、双线性过滤与 Mipmap 产生暗边污染。
   2. `aux_depth.png` (RGBA8)：
-     - R: 归一化连续深度高度 (`0..255`, 供 `R16F` Depth Pass 与 SS Rim Light)
-     - G: 环境光遮蔽 AO (`0..255`, 供 Toon Ramp 暗部柔和层次)
-     - B: 镜面/发丝天使环响应权重 (`0..255`)
-     - A: 前景软掩码 (`0..255`)
+     - R: 归一化连续深度高度 (`0..255`, 供 `R16F` Depth Pass 与 SS Rim Light，含 8px 边缘扩张)
+     - G: 环境光遮蔽 AO (`0..255`, 供 Toon Ramp 暗部柔和层次，含 8px 边缘扩张)
+     - B: 镜面/发丝天使环响应权重 (`0..255`, 含 8px 边缘扩张)
+     - A: 固定 `255`（确保线性数据通道永不被 Alpha 预乘清零）
 
 后端策略 (`--backend auto|neural|analytic`)：
   - `neural` / `auto` 优先尝试本机已安装的 `Depth Anything V2`（`transformers` + `local_files_only=True`）
@@ -209,6 +210,79 @@ def scharr_gradients(field: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         - 3.0 * p[:-2, 2:]
     ) / 32.0
     return gx.astype(np.float32), gy.astype(np.float32)
+
+
+def dilate_border_field(
+    field: np.ndarray,
+    valid_mask: np.ndarray,
+    radius_px: int = 8,
+    fallback_val: Tuple[float, ...] = (0.0, 0.0, 1.0),
+    renormalize_unit: bool = False,
+) -> np.ndarray:
+    """
+    纯 NumPy 矢量化多轮边缘扩张（默认 8px）：
+    - 将前景有效像素的法线/深度/AO 值向外平滑传播 `radius_px` 像素，避免裁剪或双线性/Mipmap 采样到黑色边界；
+    - 扩张半径之外的远端空白背景统一填充 `fallback_val`（如平坦法线 `(0, 0, 1)` -> `[128, 128, 255]`）；
+    - 当 `renormalize_unit=True` 时，扩张后重新执行单位向量归一化，保证每个法线像素精确合法。
+    """
+    out = field.astype(np.float32, copy=True)
+    valid = valid_mask.astype(np.bool_, copy=True)
+    h, w, c = out.shape
+    fb = np.asarray(fallback_val, dtype=np.float32).reshape((1, 1, c))
+
+    if not np.any(valid):
+        out[:, :, :] = fb
+        return out
+
+    if radius_px > 0 and not np.all(valid):
+        # 4-正交权重 2.0，4-对角权重 1.0，保证各向同性平滑扩张
+        neighbors = [
+            (-1, 0, 2.0),
+            (1, 0, 2.0),
+            (0, -1, 2.0),
+            (0, 1, 2.0),
+            (-1, -1, 1.0),
+            (-1, 1, 1.0),
+            (1, -1, 1.0),
+            (1, 1, 1.0),
+        ]
+        for _ in range(int(radius_px)):
+            need_fill = ~valid
+            if not np.any(need_fill):
+                break
+            acc = np.zeros_like(out, dtype=np.float32)
+            wsum = np.zeros((h, w), dtype=np.float32)
+            for dy, dx, wt in neighbors:
+                sy0 = max(0, -dy)
+                sy1 = min(h, h - dy)
+                sx0 = max(0, -dx)
+                sx1 = min(w, w - dx)
+                dy0 = max(0, dy)
+                dy1 = min(h, h + dy)
+                dx0 = max(0, dx)
+                dx1 = min(w, w + dx)
+                if sy0 >= sy1 or sx0 >= sx1:
+                    continue
+                v_slice = valid[sy0:sy1, sx0:sx1]
+                if not np.any(v_slice):
+                    continue
+                wt_map = v_slice.astype(np.float32) * wt
+                acc[dy0:dy1, dx0:dx1, :] += out[sy0:sy1, sx0:sx1, :] * wt_map[:, :, None]
+                wsum[dy0:dy1, dx0:dx1] += wt_map
+
+            newly = need_fill & (wsum > 0.0)
+            if not np.any(newly):
+                break
+            out[newly] = acc[newly] / wsum[newly, None]
+            valid[newly] = True
+
+    if not np.all(valid):
+        out[~valid] = fb
+
+    if renormalize_unit:
+        n_len = np.linalg.norm(out, axis=2, keepdims=True)
+        out = out / np.maximum(n_len, 1e-6)
+    return out
 
 
 def _flood_fill_border_background(bg_candidate: np.ndarray) -> np.ndarray:
@@ -457,6 +531,7 @@ def bake_normal_and_aux_maps(
     face_smooth: float = 0.55,
     detail_strength: float = 0.32,
     neural_max_dim: int = 1024,
+    dilate_px: int = 8,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
     核心烘焙流程：输入 RGBA8 数组，输出 `(normal_rgba8, aux_depth_rgba8, metadata)`。
@@ -566,15 +641,18 @@ def bake_normal_and_aux_maps(
     fn_len = np.linalg.norm(final_normal, axis=2, keepdims=True)
     final_normal = final_normal / np.maximum(fn_len, 1e-6)
 
-    # 背景区域填充平坦法线 (0, 0, 1)，杜绝 mipmap 边缘渗色
-    flat = np.zeros_like(final_normal)
-    flat[:, :, 2] = 1.0
-    fg_w = np.clip(alpha_f * 2.0, 0.0, 1.0)[:, :, None]
-    final_normal = final_normal * fg_w + flat * (1.0 - fg_w)
-    fn_len2 = np.linalg.norm(final_normal, axis=2, keepdims=True)
-    final_normal = final_normal / np.maximum(fn_len2, 1e-6)
+    # 前景外执行 8px 边缘法线扩张 + 更远端填充中性平坦法线 (0, 0, 1) -> [128, 128, 255]，杜绝裁剪与 Mipmap 暗边
+    dilate_r = max(0, int(dilate_px))
+    dilate_valid = alpha_f > 0.15
+    final_normal = dilate_border_field(
+        final_normal,
+        dilate_valid,
+        radius_px=dilate_r,
+        fallback_val=(0.0, 0.0, 1.0),
+        renormalize_unit=True,
+    )
 
-    # 4. 构造 aux_depth.png 四通道（R=Depth, G=AO, B=Specular/HairWeight, A=Alpha）
+    # 4. 构造 aux_depth.png 四通道（R=Depth, G=AO, B=Specular/HairWeight, A=255）并同步执行 8px 边缘扩张
     # AO：内凹暗缝 + 外沿柔和衰减
     cavity = np.clip(luma_smooth - luma, 0.0, 0.5) * 1.6
     ao = np.clip(0.68 + 0.32 * macro_dome - cavity * 0.55, 0.25, 1.0)
@@ -584,18 +662,27 @@ def bake_normal_and_aux_maps(
         0.15,
         1.0,
     )
+    aux_rgb = np.stack([depth_01, ao, spec_weight], axis=2).astype(np.float32)
+    aux_rgb = dilate_border_field(
+        aux_rgb,
+        dilate_valid,
+        radius_px=dilate_r,
+        fallback_val=(0.0, 1.0, 0.5),
+        renormalize_unit=False,
+    )
 
     normal_u8 = np.empty((h, w, 4), dtype=np.uint8)
     normal_u8[:, :, 0] = np.clip(np.round((final_normal[:, :, 0] * 0.5 + 0.5) * 255.0), 0, 255)
     normal_u8[:, :, 1] = np.clip(np.round((final_normal[:, :, 1] * 0.5 + 0.5) * 255.0), 0, 255)
     normal_u8[:, :, 2] = np.clip(np.round((final_normal[:, :, 2] * 0.5 + 0.5) * 255.0), 0, 255)
-    normal_u8[:, :, 3] = np.clip(np.round(alpha_f * 255.0), 0, 255)
+    # 强制 alpha = 255，确保法线 PNG 在任意工具/滤镜/Mipmap 下都不会被 Alpha 预乘清零为黑边
+    normal_u8[:, :, 3] = 255
 
     aux_u8 = np.empty((h, w, 4), dtype=np.uint8)
-    aux_u8[:, :, 0] = np.clip(np.round(depth_01 * 255.0), 0, 255)
-    aux_u8[:, :, 1] = np.clip(np.round(ao * 255.0), 0, 255)
-    aux_u8[:, :, 2] = np.clip(np.round(spec_weight * 255.0), 0, 255)
-    aux_u8[:, :, 3] = np.clip(np.round(alpha_f * 255.0), 0, 255)
+    aux_u8[:, :, 0] = np.clip(np.round(aux_rgb[:, :, 0] * 255.0), 0, 255)
+    aux_u8[:, :, 1] = np.clip(np.round(aux_rgb[:, :, 1] * 255.0), 0, 255)
+    aux_u8[:, :, 2] = np.clip(np.round(aux_rgb[:, :, 2] * 255.0), 0, 255)
+    aux_u8[:, :, 3] = 255
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     meta = {
@@ -603,6 +690,7 @@ def bake_normal_and_aux_maps(
         "height": h,
         "backend_used": used_backend,
         "had_native_alpha": had_native_alpha,
+        "dilate_px": dilate_r,
         "fg_coverage_ratio": round(float(np.mean(fg_mask)), 4),
         "skin_smooth_coverage": round(float(np.mean(skin_weight > 0.25)), 4),
         "max_edt_px": round(max_edt, 2),
@@ -652,6 +740,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=0.32,
         help="Scharr 局部细微浮雕强度（0.0..1.5，默认 0.32）",
     )
+    parser.add_argument(
+        "--dilate-px",
+        type=int,
+        default=8,
+        help="前景边界法线/深度向外扩张像素半径（默认 8px，杜绝裁剪与 Mipmap 黑边）",
+    )
     parser.add_argument("--json", action="store_true", help="以 JSON 格式打印烘焙报告")
     args = parser.parse_args(argv)
 
@@ -684,6 +778,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         face_smooth=args.face_smooth,
         detail_strength=args.detail_strength,
         neural_max_dim=args.neural_max_dim,
+        dilate_px=args.dilate_px,
     )
 
     Image.fromarray(normal_u8, mode="RGBA").save(normal_path, format="PNG", optimize=True)
