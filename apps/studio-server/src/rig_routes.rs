@@ -41,6 +41,7 @@ use studio_rig::ir::{
     SoulRigDocument,
 };
 use studio_rig::motion::{MotionClip, MotionPlayer, builtin_motion_clips, find_builtin_motion};
+use studio_rig::multiview::{TurnaroundBuildOptions, decompose_turnaround_v5, encode_rgba_png};
 use studio_rig::physics::PhysicsSolver;
 use studio_rig::plugins::{
     ExportPluginOutcome, PluginReloadReport, RigPluginHost, RigPluginKind, RigPluginManifest,
@@ -3331,6 +3332,7 @@ pub(crate) async fn import_psd_inner(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestedDecomposeMode {
+    TurnaroundV5,
     IndustrialV4,
     IndustrialV3,
     HybridCloud,
@@ -3576,12 +3578,15 @@ impl Drop for TempDirGuard {
 fn parse_decompose_mode_str(raw: &str) -> Result<RequestedDecomposeMode, RigServiceError> {
     let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
     match norm.as_str() {
+        "turnaround_v5" | "turnaround" | "multiview_v5" | "v5" => {
+            Ok(RequestedDecomposeMode::TurnaroundV5)
+        }
         "industrial_v4" | "soulrig_v4" | "v4" => Ok(RequestedDecomposeMode::IndustrialV4),
         "industrial_v3" | "industrial" | "v3" => Ok(RequestedDecomposeMode::IndustrialV3),
         "hybrid_cloud" | "hybrid" => Ok(RequestedDecomposeMode::HybridCloud),
         "local_fast" | "local" => Ok(RequestedDecomposeMode::LocalFast),
         other => Err(RigServiceError::InvalidRequest(format!(
-            "不支持的拆层模式 '{other}'（允许 industrial_v4 / industrial_v3 / hybrid_cloud / local_fast）"
+            "不支持的拆层模式 '{other}'（允许 turnaround_v5 / industrial_v4 / industrial_v3 / hybrid_cloud / local_fast）"
         ))),
     }
 }
@@ -4477,6 +4482,7 @@ pub(crate) async fn decompose_image_inner(
     let target_max_dim = match req.target_max_dim {
         Some(dim) => dim,
         None if plugin_snap.has_explicit_max_dim => plugin_snap.default_max_dim,
+        None if matches!(req_mode, RequestedDecomposeMode::TurnaroundV5) => 1280,
         None if matches!(
             req_mode,
             RequestedDecomposeMode::IndustrialV4 | RequestedDecomposeMode::IndustrialV3
@@ -4488,6 +4494,102 @@ pub(crate) async fn decompose_image_inner(
     };
 
     let mut warnings: Vec<String> = Vec::new();
+
+    // 3A. SoulRig v5 三视图多视角融合 + 60–90 层纯本地自动拆层绑定管线
+    if req_mode == RequestedDecomposeMode::TurnaroundV5 {
+        let permit_v5 = rig
+            .try_acquire_heavy_slot()
+            .map_err(|err| map_rig_error(err, id))?;
+        let host_snapshot = plugin_snap.host;
+        let preset_id = plugin_snap.preset_id;
+        let rig_for_blocking = rig.clone();
+
+        return tokio::task::spawn_blocking(move || -> Result<DecomposeImageResponse, RigServiceError> {
+            let _permit = permit_v5;
+            let opts = TurnaroundBuildOptions {
+                project_name,
+                target_max_dim,
+                preset_id,
+                ..Default::default()
+            };
+            let output = decompose_turnaround_v5(&image_bytes, &opts, Some(&host_snapshot))?;
+
+            let front_png = encode_rgba_png(&output.views.front)?;
+
+            let cal = &output.report.side_calibration;
+            let aux_reports = vec![
+                AuxiliaryAlignReportDto {
+                    slot: "turnaround_side_calibration".to_owned(),
+                    source: "turnaround_v5_multiview".to_owned(),
+                    dx: cal.nose_protrusion_px,
+                    dy: cal.cat_ear_depth_offset_px,
+                    scale: cal.proxy_head_shell.radii[2] / cal.proxy_head_shell.radii[0].max(1.0),
+                    ncc_score: output.report.semantic_recognition_rate,
+                    note: format!(
+                        "侧面 3D 代理壳校准：rz={:.1}px, 鼻突={:.1}px, 猫耳厚={:.1}px, 尾弧深={:.1}px",
+                        cal.proxy_head_shell.radii[2],
+                        cal.nose_protrusion_px,
+                        cal.cat_ear_thickness_px,
+                        cal.tail_arc_depth_px
+                    ),
+                },
+                AuxiliaryAlignReportDto {
+                    slot: "turnaround_back_fusion".to_owned(),
+                    source: "turnaround_v5_multiview".to_owned(),
+                    dx: 0.0,
+                    dy: 0.0,
+                    scale: 1.0,
+                    ncc_score: 1.0,
+                    note: format!(
+                        "背面真实融合：后发 {} px, 背面猫耳 {} px, 3段尾巴 {} px",
+                        output.report.back_hair_coverage_px,
+                        output.report.cat_ear_back_coverage_px,
+                        output.report.tail_coverage_px
+                    ),
+                },
+            ];
+
+            let mut merged_warnings = warnings;
+            merged_warnings.extend(output.report.warnings.clone());
+
+            let report_dto = DecomposeReportDto {
+                mode: "turnaround_v5".to_owned(),
+                width: output.report.width,
+                height: output.report.height,
+                had_transparent_bg: output.report.split_metrics.had_native_alpha,
+                layer_count: output.report.layer_count,
+                cloud_profile_used: None,
+                cloud_model_used: None,
+                cloud_hits: 0,
+                cloud_fallbacks: 0,
+                aux_reports,
+                warnings: merged_warnings,
+            };
+
+            rig_for_blocking.persist_decomposed_project(
+                &output.rig_doc,
+                &front_png,
+                &output.psd_bytes,
+                &report_dto,
+            )?;
+
+            Ok(DecomposeImageResponse {
+                project: build_project_detail(&output.rig_doc),
+                decompose_report: report_dto,
+            })
+        })
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                id,
+                ApiErrorCode::InternalError,
+                "三视图 V5 自动拆层与绑定工作线程异常",
+                false,
+            )
+        })?
+        .map_err(|err| map_rig_error(err, id));
+    }
 
     // 3B. SoulRig 工业拆层管线（支持 v4 60-80 层 + 球形关节 + 6 套独立手势，与 v3 31 层并存）
     //     任一前置依赖（脚本 / SAM 权重 / Python / 云端编辑渠道）缺失或执行失败时，记录清晰诊断并无缝降级为 hybrid_cloud！
@@ -4758,7 +4860,9 @@ pub(crate) async fn decompose_image_inner(
     }
 
     let mode = match req_mode {
-        RequestedDecomposeMode::LocalFast => DecomposeMode::LocalFast,
+        RequestedDecomposeMode::LocalFast | RequestedDecomposeMode::TurnaroundV5 => {
+            DecomposeMode::LocalFast
+        }
         RequestedDecomposeMode::HybridCloud
         | RequestedDecomposeMode::IndustrialV3
         | RequestedDecomposeMode::IndustrialV4 => DecomposeMode::HybridCloud,
@@ -5901,6 +6005,7 @@ fn build_rig_routes(prefix: &str, state: RigRouterInnerState) -> Router {
     let import_router = Router::new()
         .route(&p("/rigs/import-psd"), post(import_psd_handler))
         .route(&p("/rigs/decompose-image"), post(decompose_image_handler))
+        .route(&p("/rigs/decompose-turnaround"), post(decompose_turnaround_handler))
         .route(&p("/rigs/microrig/build"), post(microrig_build_handler))
         .route(&p("/rigs/avloop/pack"), post(avloop_pack_handler))
         .layer(DefaultBodyLimit::max(MAX_RIG_LARGE_UPLOAD_HTTP_BODY_BYTES));
@@ -6161,6 +6266,47 @@ async fn decompose_image_handler(
             &state,
             "decompose_image",
             format!("单图自动拆层失败：{}", err.error.message),
+            "rig",
+            None,
+            false,
+            started,
+        ),
+    }
+    Ok((StatusCode::CREATED, success(id, res?)))
+}
+
+async fn decompose_turnaround_handler(
+    State(state): State<RigRouterInnerState>,
+    headers: HeaderMap,
+    Json(mut req): Json<DecomposeImageRequest>,
+) -> Result<(StatusCode, Json<SuccessEnvelope<DecomposeImageResponse>>), HttpApiError> {
+    req.mode = Some("turnaround_v5".to_owned());
+    let id = request_id(&headers);
+    let started = Instant::now();
+    let res = decompose_image_inner(
+        state.inner.rig.clone(),
+        state.inner.core.clone(),
+        req,
+        id,
+    )
+    .await;
+    match &res {
+        Ok(outcome) => record_activity(
+            &state,
+            "decompose_turnaround",
+            format!(
+                "三视图 V5 多视角自动拆层并完成绑定「{}」（{} 层）",
+                outcome.project.name, outcome.decompose_report.layer_count
+            ),
+            "rig",
+            Some(outcome.project.id.clone()),
+            true,
+            started,
+        ),
+        Err(err) => record_activity(
+            &state,
+            "decompose_turnaround",
+            format!("三视图 V5 自动拆层失败：{}", err.error.message),
             "rig",
             None,
             false,

@@ -1217,9 +1217,10 @@ const HAND_GESTURE_SLOTS: [(u8, &str, &str); 6] = [
     (5, "托腮", "轻托下巴思索姿态（槽位 5）"),
 ];
 
-/// 单图一键拆层运行模式：工业v4 60-80层 / 工业31层 v3 / 端云精拆 / 纯本地极速。
+/// 单图/三视图一键拆层运行模式：三视图 V5 (60-90层) / 工业v4 60-80层 / 工业31层 v3 / 端云精拆 / 纯本地极速。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecomposeModeChoice {
+    TurnaroundV5,
     IndustrialV4,
     IndustrialV3,
     HybridCloud,
@@ -1227,7 +1228,8 @@ enum DecomposeModeChoice {
 }
 
 impl DecomposeModeChoice {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::TurnaroundV5,
         Self::IndustrialV4,
         Self::IndustrialV3,
         Self::HybridCloud,
@@ -1236,6 +1238,7 @@ impl DecomposeModeChoice {
 
     const fn api_value(self) -> &'static str {
         match self {
+            Self::TurnaroundV5 => "turnaround_v5",
             Self::IndustrialV4 => "industrial_v4",
             Self::IndustrialV3 => "industrial_v3",
             Self::HybridCloud => "hybrid_cloud",
@@ -1245,6 +1248,7 @@ impl DecomposeModeChoice {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::TurnaroundV5 => "三视图 V5 (60-90层)",
             Self::IndustrialV4 => "工业v4 60-80层",
             Self::IndustrialV3 => "工业31层 v3",
             Self::HybridCloud => "端云精拆",
@@ -1254,6 +1258,7 @@ impl DecomposeModeChoice {
 
     const fn chip_label(self) -> &'static str {
         match self {
+            Self::TurnaroundV5 => "三视图V5",
             Self::IndustrialV4 => "工业v4",
             Self::IndustrialV3 => "工业v3",
             Self::HybridCloud => "端云",
@@ -1262,9 +1267,9 @@ impl DecomposeModeChoice {
     }
 
     /// 是否会产生云端图像上传与外部 API 调用费用。
-    /// `LocalFast` 为纯本地免费模式，绝不上传原图。
+    /// `LocalFast` 与 `TurnaroundV5` 为纯本地免费模式，绝不上传原图。
     const fn uses_cloud(self) -> bool {
-        !matches!(self, Self::LocalFast)
+        !matches!(self, Self::LocalFast | Self::TurnaroundV5)
     }
 }
 
@@ -1279,6 +1284,7 @@ const INDUSTRIAL_V3_PLATES_META: [(&str, &str, &str); 5] = [
 
 fn decompose_mode_label(mode: &str) -> &str {
     match mode {
+        "turnaround_v5" => "三视图 V5 (60-90层)",
         "industrial_v4" => "工业v4 60-80层",
         "industrial_v3" => "工业31层 v3",
         "hybrid_cloud" => "端云精拆",
@@ -1290,6 +1296,8 @@ fn decompose_mode_label(mode: &str) -> &str {
 
 fn decompose_slot_label(slot: &str) -> &str {
     match slot {
+        "turnaround_side_calibration" => "侧面 3D 代理壳校准",
+        "turnaround_back_fusion" => "背面真实后发/猫耳/尾巴融合",
         "hair_back_complete" => "01 后发完整底板",
         "head_clean_base" => "02 净头颅底板",
         "torso_armless_clean" => "03 无臂躯干底板",
@@ -1306,6 +1314,7 @@ fn decompose_slot_label(slot: &str) -> &str {
 
 fn decompose_source_badge(source: &str) -> (&str, Color32) {
     match source {
+        "turnaround_v5_multiview" => ("V5三视图融合", RIG_MINT),
         "industrial_v4_aligned" | "soulrig_v4_sam" => ("v4 SAM+ECC", RIG_MINT),
         "industrial_v3_aligned" | "seethrough_sam_v3" => ("SAM+ECC配准", RIG_MINT),
         "cloud_aligned" => ("云端配准", RIG_MINT),
@@ -2781,7 +2790,9 @@ impl RigStudioState {
                     self.decompose_mode = DecomposeModeChoice::LocalFast;
                 }
             }
-            DecomposeModeChoice::LocalFast | DecomposeModeChoice::HybridCloud => {}
+            DecomposeModeChoice::TurnaroundV5
+            | DecomposeModeChoice::LocalFast
+            | DecomposeModeChoice::HybridCloud => {}
         }
     }
 
@@ -2819,7 +2830,9 @@ impl RigStudioState {
                     self.selected_decomposer_plugin_id.clear();
                 }
             }
-            DecomposeModeChoice::HybridCloud | DecomposeModeChoice::LocalFast => {
+            DecomposeModeChoice::TurnaroundV5
+            | DecomposeModeChoice::HybridCloud
+            | DecomposeModeChoice::LocalFast => {
                 if !self.selected_decomposer_plugin_id.is_empty() {
                     let selected_is_ind = self.selected_decomposer_plugin_id
                         == "seethrough-industrial-v3"
@@ -2871,6 +2884,7 @@ impl RigStudioState {
             return (dim as u32).clamp(256, 2048);
         }
         match self.decompose_mode {
+            DecomposeModeChoice::TurnaroundV5 => 1280,
             DecomposeModeChoice::IndustrialV4 | DecomposeModeChoice::IndustrialV3 => {
                 INDUSTRIAL_V3_DEFAULT_TARGET_MAX_DIM
             }
@@ -3126,6 +3140,9 @@ impl RigStudioState {
             .unwrap_or("单图拆层角色")
             .to_owned();
         let progress_msg = match mode {
+            DecomposeModeChoice::TurnaroundV5 => {
+                format!("正在执行三视图 V5 多视角融合与 60-90 层自动绑定「{name}」（纯本地侧面3D校准 + 背面纹理融合），请稍候…")
+            }
             DecomposeModeChoice::IndustrialV4 => {
                 format!("正在执行工业 v4 60-80 层拆件与自动绑定「{name}」（球形关节 + 6 套独立手势 + SAM），请稍候…")
             }
@@ -4060,9 +4077,10 @@ impl RigStudioState {
                                         for mode in DecomposeModeChoice::ALL {
                                             let active = self.decompose_mode == mode;
                                             let min_w = match mode {
+                                                DecomposeModeChoice::TurnaroundV5 => 52.0,
                                                 DecomposeModeChoice::IndustrialV4
-                                                | DecomposeModeChoice::IndustrialV3 => 46.0,
-                                                _ => 38.0,
+                                                | DecomposeModeChoice::IndustrialV3 => 42.0,
+                                                _ => 34.0,
                                             };
                                             let btn = egui::Button::new(
                                                 RichText::new(mode.chip_label())
@@ -4087,6 +4105,8 @@ impl RigStudioState {
                                 ui,
                                 if decompose_in_flight {
                                     "预拆初稿中…"
+                                } else if self.decompose_mode == DecomposeModeChoice::TurnaroundV5 {
+                                    "三视图 V5 (60-90层)"
                                 } else {
                                     "单图预拆 PSD 初稿"
                                 },
@@ -4109,13 +4129,17 @@ impl RigStudioState {
                                 trigger_import_psd = true;
                             }
 
-                            let cloud_active = self.decompose_mode != DecomposeModeChoice::LocalFast;
+                            let cloud_active = self.decompose_mode.uses_cloud();
                             if !cloud_active {
-                                let hint_text = match &self.available_industrial_plugin_hint {
-                                    Some(name) => {
-                                        format!("纯本地免费 · 检测到可用高级插件「{name}」，可按需手动切换")
+                                let hint_text = if self.decompose_mode == DecomposeModeChoice::TurnaroundV5 {
+                                    "三视图 V5 纯本地 · 自动切分正/侧/背并融合 60-90 层".to_owned()
+                                } else {
+                                    match &self.available_industrial_plugin_hint {
+                                        Some(name) => {
+                                            format!("纯本地免费 · 检测到可用高级插件「{name}」，可按需手动切换")
+                                        }
+                                        None => "纯本地免费 · 默认不上传原图".to_owned(),
                                     }
-                                    None => "纯本地免费 · 默认不上传原图".to_owned(),
                                 };
                                 draw_tiny_tag(ui, &hint_text, RIG_MINT);
                             }
@@ -10359,6 +10383,7 @@ mod tests {
         });
 
         for (mode, expanded) in [
+            (DecomposeModeChoice::TurnaroundV5, true),
             (DecomposeModeChoice::IndustrialV4, true),
             (DecomposeModeChoice::IndustrialV3, true),
             (DecomposeModeChoice::HybridCloud, true),
